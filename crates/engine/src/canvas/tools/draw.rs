@@ -1,8 +1,8 @@
 use super::handles::SNAP_PX;
 use super::pen::take_enclosed;
 use super::{
-    Affine, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, StrokeCap, Targets, ToolId, Vec2, frame_at,
-    pencil_add, textedit,
+    Affine, BTreeMap, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, Sizing, StrokeCap, Targets, ToolId, Vec2,
+    frame_at, pencil_add, textedit, within_slop,
 };
 
 impl Session {
@@ -40,7 +40,7 @@ impl Session {
             p = Point::new(p.x.round(), p.y.round());
         }
         if self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl {
-            let (dx, dy, g) = targets.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
+            let (dx, dy, g) = self.visible_targets(targets).snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
             p.x += dx;
             p.y += dy;
             guides = g;
@@ -161,10 +161,48 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a drop of `moving` is undone, and why (`Some(None)`: undone without a word).
+    fn drop_refusal(&self, moving: &[NodeId]) -> Result<Option<Option<String>>> {
+        // A drop into a repeated group that would leave a repeat past the copies drawn together
+        // loses copies without a word, as `node.reparent` would.
+        let ds = self.ds()?;
+        if let Some(why) = ds.interaction.as_ref().and_then(|it| crate::session::repeat_refusal(&ds.doc, &it.doc)) {
+            return Ok(Some(Some(why)));
+        }
+        // Reordering or dragging layers out of an instance (outside its slots), or moving layers
+        // inside one, are edits only its main can make, and a slot takes only what its settings
+        // allow.
+        Ok(self.refused(moving, true).then(|| self.slot_refused(moving)))
+    }
+
+    /// Count a moved instance entering a different slot. Auto layout may have reparented it
+    /// during the preview, and an Alt-drag already counted its copy.
+    fn count_slot_drop(&mut self, moving: &[NodeId], duplicate: bool) -> Result<()> {
+        let ds = self.ds_mut()?;
+        if !duplicate
+            && !ds.doc.libraries.components.is_empty()
+            && let Some(before) = ds.interaction.as_ref().map(|it| it.doc.clone())
+        {
+            crate::library::count_slot_entries(ds.doc_mut(), &before, moving);
+        }
+        Ok(())
+    }
+
+    fn finish_transform(&mut self, ev: &PointerEvent, gesture: &Gesture) -> Result<()> {
+        // The release may be the first event back near the press, after a live preview.
+        let radius_click =
+            matches!(gesture, Gesture::Shape { handle: crate::shape_handles::ShapeHandle::Radius { .. }, start, .. } if within_slop(ev, *start));
+        // Layers inside an instance keep their main's size and rotation.
+        if radius_click || self.refused(&self.selection(), false) { self.cancel_interaction() } else { self.commit_interaction() }
+    }
+
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
-        // frame under the pointer or not, as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        // Alt or Space went down or up since the last move, or the pointer moved on before letting
+        // go: the drop is a copy or a move, into the frame under the pointer or not, and lands
+        // where the release has it.
+        let last = self.tool.last_move.take();
+        let elsewhere = last.is_none_or(|m| m.p() != ev.p());
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if elsewhere || *duplicate != ev.alt || *keep_parent != ev.space)
         {
             self.drag(ev)?;
         } else {
@@ -197,6 +235,20 @@ impl Session {
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
                     let moving = if duplicate { sel } else { ids };
                     let doc = self.doc()?.clone();
+                    // Each layer with the parent it had before the drag, for what arrives in a component
+                    // set. The preview may have moved it already (into an auto layout set's slot), so
+                    // the gesture's first document says where it was; a copy's is its source's.
+                    let first = self.ds()?.interaction.as_ref().map(|it| it.doc.clone());
+                    let was: Vec<(NodeId, Option<NodeId>)> = moving
+                        .iter()
+                        .enumerate()
+                        .map(|(k, m)| {
+                            let origin = if duplicate && sources.len() == moving.len() { sources.get(k).copied().unwrap_or(*m) } else { *m };
+                            let parent =
+                                first.as_ref().and_then(|f| f.node(origin)).map_or_else(|| doc.node(*m).and_then(|n| n.parent), |n| n.parent);
+                            (*m, parent)
+                        })
+                        .collect();
                     let in_al =
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
@@ -219,18 +271,42 @@ impl Session {
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
+                    // A layer that filled its auto layout parent keeps filling its variant: the
+                    // preview has made it fixed by now, so the sizing it began with is read from the
+                    // gesture's first document.
+                    let filled: BTreeMap<NodeId, (Sizing, Sizing)> = was
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, (m, _))| {
+                            let origin = if duplicate && sources.len() == moving.len() { sources.get(k).copied().unwrap_or(*m) } else { *m };
+                            let n = first.as_ref()?.node(origin)?;
+                            let in_layout = n.parent.and_then(|p| first.as_ref()?.node(p)).is_some_and(|p| p.layout.is_some());
+                            in_layout.then_some((*m, (n.child_layout.sizing_h, n.child_layout.sizing_v)))
+                        })
+                        .collect();
+                    // Layers let go in a component set become variants of it.
+                    let wrapped = crate::cmd::component::adopt_into_sets_sized(self.ds_mut()?.doc_mut(), &was, &filled)?;
+                    crate::normalize(self.ds_mut()?.doc_mut(), &doc);
+                    self.select_instead(&wrapped);
+                    // What is checked is the layers dropped, as they were in the document the gesture
+                    // began with, and the components that now hold them.
+                    let dropped = moving.clone();
+                    let moving: Vec<NodeId> =
+                        moving.iter().map(|m| wrapped.iter().find(|(layer, _)| layer == m).map_or(*m, |(_, component)| *component)).collect();
+                    let checked = [dropped, moving.clone()].concat();
                     // Reordering or dragging layers out of an instance (outside its slots), or
                     // moving layers inside one, are edits only its main can make, and a slot takes
                     // only what its settings allow: the gesture is undone.
-                    if self.refused(&moving, true) {
-                        refusal = self.slot_refused(&moving);
+                    if let Some(why) = self.drop_refusal(&checked)? {
+                        refusal = why;
                         self.cancel_interaction()?;
                     } else {
+                        self.count_slot_drop(&moving, duplicate)?;
                         self.select_dropped_stacks();
                         self.commit_interaction()?;
                         // Duplicate repeats a free Alt-drag's step (an auto layout places its own).
                         if duplicate && !in_al && moving.len() == sources.len() {
-                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving });
+                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving, row: Vec::new() });
                         }
                     }
                 } else {
@@ -253,13 +329,8 @@ impl Session {
                     }
                 }
             }
-            Gesture::Resize { .. } | Gesture::Rotate { .. } | Gesture::Arc { .. } | Gesture::Shape { .. } => {
-                // Layers inside an instance keep their main's size and rotation.
-                if self.refused(&self.selection(), false) {
-                    self.cancel_interaction()?;
-                } else {
-                    self.commit_interaction()?;
-                }
+            g @ (Gesture::Resize { .. } | Gesture::Rotate { .. } | Gesture::Arc { .. } | Gesture::Shape { .. }) => {
+                self.finish_transform(ev, &g)?;
             }
             Gesture::Draw { start, id, parent, .. } => {
                 let tiny = (ev.p() - start).hypot() * ev.zoom < 3.0;

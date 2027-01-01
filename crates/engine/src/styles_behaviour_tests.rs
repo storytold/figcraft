@@ -492,6 +492,11 @@ fn styles_are_organised_by_slash_names_order_and_duplicates() {
     mk(&mut s, "Brand/Siteplan/X");
     run(&mut s, "style.renameFolder", json!({"folder": "Brand/Site", "name": "Brand/News"}));
     assert_eq!(names(&s), ["Gray/100", "Brand/News/Teal", "Ink", "Brand/Siteplan/X"]);
+    // With a type, only that type's styles in the folder are renamed.
+    run(&mut s, "style.create", json!({"type": "text", "name": "Brand/News/Body", "value": {"fontFamily": "Inter"}}));
+    run(&mut s, "style.renameFolder", json!({"folder": "Brand/News", "name": "Brand/Blog", "type": "text"}));
+    assert_eq!(names(&s), ["Gray/100", "Brand/News/Teal", "Ink", "Brand/Siteplan/X", "Brand/Blog/Body"]);
+    assert!(s.execute("style.renameFolder", &json!({"folder": "Brand/News", "name": "X", "type": "colour"})).is_err());
     // A duplicate sits right below its original, with the same definition and description.
     run(&mut s, "style.update", json!({"style": c, "description": "Lightest"}));
     let d = sid(run(&mut s, "style.duplicate", json!({"style": c})));

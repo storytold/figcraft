@@ -110,8 +110,8 @@ fn two_lenses() -> VectorNetwork {
         vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(100.0, 0.0)],
         segments: vec![
             Segment::line(0, 1),
-            Segment { a: 1, b: 0, ta: (0.0, -50.0), tb: (0.0, -50.0) },
-            Segment { a: 0, b: 1, ta: (0.0, 50.0), tb: (0.0, 50.0) },
+            Segment { a: 1, b: 0, ta: (0.0, -50.0), tb: (0.0, -50.0), stroke: None },
+            Segment { a: 0, b: 1, ta: (0.0, 50.0), tb: (0.0, 50.0), stroke: None },
         ],
         regions: vec![
             Region { loops: vec![vec![0, 1]], winding: WindingRule::NonZero, ..Default::default() },
@@ -130,7 +130,7 @@ fn lensed(s: &mut Session) -> NodeId {
 fn one_shared_segment() -> VectorNetwork {
     VectorNetwork {
         vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(100.0, 0.0)],
-        segments: vec![Segment { a: 0, b: 1, ta: (0.0, -60.0), tb: (0.0, -60.0) }],
+        segments: vec![Segment { a: 0, b: 1, ta: (0.0, -60.0), tb: (0.0, -60.0), stroke: None }],
         regions: vec![
             Region { loops: vec![vec![0]], winding: WindingRule::NonZero, ..Default::default() },
             Region { loops: vec![vec![0]], winding: WindingRule::NonZero, ..Default::default() },

@@ -146,6 +146,27 @@ fn adding_or_moving_a_node_under_a_folded_node_opens_it() {
     let _ = a;
 }
 
+/// A fold hides its branches' labels: a label selected, or typed in, as it folds away gives the
+/// selection to the folded node and the typing ends.
+#[test]
+fn folding_away_a_branch_label_moves_its_selection_and_ends_its_typing() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    let label = id(&s.execute("board.label", &json!({"id": branch_to(&s, under[1]), "text": "why"})).unwrap(), "label");
+    s.set_selection(vec![label]);
+    fold(&mut s, b, true);
+    assert!(!visible(&s, label), "the label hides with its branch");
+    assert_eq!(s.selection(), vec![b]);
+    fold(&mut s, b, false);
+    assert!(visible(&s, label));
+    let text = crate::board::text_of(s.doc().unwrap(), label).unwrap();
+    s.execute("text.edit.begin", &json!({"id": text})).unwrap();
+    assert!(s.ds().unwrap().text_edit.is_some());
+    fold(&mut s, b, true);
+    assert!(s.ds().unwrap().text_edit.is_none(), "the typing ends");
+    assert_eq!(s.selection(), vec![b]);
+}
+
 #[test]
 fn folding_refuses_a_node_with_nothing_under_it_and_bad_params() {
     let mut s = board();

@@ -12,12 +12,17 @@
 //! the press ends, as while hovering does, mouse, touch or pen alike. A trigger whose actions set
 //! variables, set a variable mode or branch on a condition runs them in the page's script, its
 //! links included.
+//! Key/gamepad interactions play while their screen is shown: a key (or combination) the page
+//! hears, or a controller button read through the browser's Gamepad API, follows the link of the
+//! first layer of the screen that names it, as a click on it would (those with a hold time are
+//! left out).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use figcraft_doc::proto::{
-    Action, Device, Direction, Easing, Expr, Interaction, MAX_ACTION_DEPTH, MAX_EXPR_DEPTH, Overflow, ScrollPosition, Transition, Trigger,
+    Action, Device, Direction, Easing, Expr, GAMEPAD_BUTTONS, Interaction, KeyMods, MAX_ACTION_DEPTH, MAX_EXPR_DEPTH, Overflow, ScrollPosition,
+    Transition, Trigger, key_alias,
 };
 use figcraft_doc::{VariableType, VariableValue};
 use figcraft_geom::Rect;
@@ -298,6 +303,29 @@ impl On {
         if self == On::Press { (PRESS_LINKS, PRESS_MOTION) } else { (HOVER_LINKS, HOVER_MOTION) }
     }
 }
+
+/// Key/gamepad links: a key pressed (not held) with exactly the modifiers its trigger names clicks
+/// the shown screen's hidden link for it (`data-key`, see [`key_of`]). Keys go by the character
+/// typed (the keyboard's layout), and by their place (`KeyK`, `Digit1`, `BracketLeft` as `[`) only
+/// when a modifier changed the character, so Shift+1 and Alt+K on a Mac still name 1 and K. Keys
+/// without a character of their own (`Numpad1`, `LaunchApp1`) go by their place too. A modifier
+/// key pressed by itself (`ShiftLeft`, `MetaLeft`) sets its own flag, which isn't one of its
+/// modifiers. In a block of its own, so its names don't meet the variable script's.
+const KEY_SCRIPT: &str = "{const C={BracketLeft:'[',BracketRight:']',Equal:'=',Minus:'-',Semicolon:';',Quote:\"'\",Comma:',',Period:'.',Slash:'/',Backslash:'\\\\',Backquote:'`'};\
+addEventListener('keydown',e=>{if(e.repeat||e.isComposing)return;const o={Control:'ctrl',Alt:'alt',Shift:'shift',Meta:'cmd'}[e.key],f=(d,n)=>d&&n!==o?n+'+':'',\
+m=f(e.ctrlKey,'ctrl')+f(e.altKey,'alt')+f(e.shiftKey,'shift')+f(e.metaKey,'cmd'),s=shown(),\
+c=C[e.code]||e.code.replace(/^(Key|Digit)/,''),ks=[e.key===' '?'space':e.key];if(c===e.code||m&&!/^[a-z]$/i.test(e.key))ks.push(c);\
+if(s)for(const k of ks){const a=s.querySelector(`a[data-key=\"${CSS.escape(m+k.toLowerCase())}\"]`);if(a){e.preventDefault();a.click();return}}})}";
+
+/// Controller buttons, only in pages that use them: once a standard-mapped controller connects,
+/// its buttons are read every frame; a button that goes down while the page has the focus clicks
+/// the shown screen's link for it (one per frame; held buttons don't repeat). A slot without a
+/// controller forgets its buttons, so a reconnected one's held button counts again. `G` names the
+/// standard layout's buttons by index, as [`key_of`] does.
+const PAD_SCRIPT: &str = "function pad(){const f=document.hasFocus(),gs=navigator.getGamepads?navigator.getGamepads():[];let hit=!1;P.length=gs.length;\
+for(let j=0;j<gs.length;j++){const g=gs[j];if(!g||g.mapping!=='standard'){P[j]=0;continue}const w=P[j]||[];\
+P[j]=g.buttons.map((x,i)=>{if(x.pressed&&!w[i]&&f&&!hit&&G[i]){const a=shown()?.querySelector(`a[data-key=\"${G[i]}\"]`);if(a){hit=!0;a.click()}}return x.pressed})}requestAnimationFrame(pad)}\
+addEventListener('gamepadconnected',()=>{if(!pad.on){pad.on=1;pad()}});";
 
 /// How a navigate link changes screens: its transition, duration (ms) and easing.
 type Motion = (Transition, u32, Easing);
@@ -651,6 +679,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     // Each transition the links play: the key that tells it apart, and its CSS rules.
     let mut motions: Vec<(String, String)> = Vec::new();
     let mut programs = Programs { groups: &groups, list: Vec::new(), vars: BTreeSet::new(), colls: BTreeSet::new() };
+    // The keys some screen has a link for.
+    let mut key_names: BTreeSet<String> = BTreeSet::new();
     for (i, &(frame, mut area)) in frames.iter().enumerate() {
         if doc.subtree(frame).iter().any(|n| *n != frame && doc.node(*n).is_some_and(|n| n.overflow != Overflow::None)) {
             left_out.insert("scrolling inside screens (those frames show as they are)".into());
@@ -768,6 +798,12 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             };
             let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link, &groups, &mut motions));
         }
+        // Key/gamepad links, hidden: the script clicks them. As in the player, a key plays the
+        // first interaction for it of the first layer of the screen that has one (hidden layers too).
+        for (key, link) in key_links(&doc, frame, &index, &mut left_out) {
+            let _ = write!(s, "<a {} hidden data-key=\"{}\"></a>", link_attrs(&link, &groups, &mut motions), attr_escape(&key));
+            key_names.insert(key);
+        }
         s.push_str("</section>");
         screens.push((i, s));
     }
@@ -776,6 +812,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let body: String = screens.into_iter().map(|(_, s)| s).collect();
     let motion_css: String = motions.into_iter().map(|(_, css)| css).collect();
     let var_script = programs.script(&doc);
+    let script = nav_script(&key_names);
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
@@ -786,11 +823,26 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
-         </style></head><body>{body}<script>{var_script}{NAV_SCRIPT}</script></body></html>",
+         </style></head><body>{body}<script>{var_script}{script}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
     );
     Ok((html, frames.len(), left_out.into_iter().collect()))
+}
+
+/// The page's navigation script, with the key script when a screen has key links and the
+/// controller script when one of them is a controller button.
+fn nav_script(key_names: &BTreeSet<String>) -> String {
+    let pads: Vec<String> = GAMEPAD_BUTTONS.iter().map(|b| b.to_lowercase()).collect();
+    let mut script = NAV_SCRIPT.to_string();
+    if !key_names.is_empty() {
+        script.push_str(KEY_SCRIPT);
+    }
+    if key_names.iter().any(|k| pads.contains(k)) {
+        // In a block of its own, so its names don't meet the variable script's.
+        let _ = write!(script, "{{const G={},P=[];{PAD_SCRIPT}}}", json!(pads));
+    }
+    script
 }
 
 /// The way an on drag must go to start its directional transition, `data-drag-d` (mostly left,
@@ -869,13 +921,138 @@ fn scroll_area(doc: &Document, frame: NodeId, device: Option<&Device>) -> Option
     (view.0 > 0.0 && view.1 > 0.0 && (content.0 > view.0 || content.1 > view.1)).then_some((view, content))
 }
 
+/// The name the page's script knows a key trigger's key by: its modifiers in a fixed order and the
+/// key as a browser names it (aliases such as `Right` as `ArrowRight`, the editor's punctuation
+/// names such as `OpenBracket` as the character `[`), lower case: `shift+k`, `space`, `ctrl+[`,
+/// `gamepad a`. None for other triggers and a trigger without a key (it never fires).
+fn key_of(t: &Trigger) -> Option<String> {
+    let Trigger::KeyPress { key } = t else { return None };
+    let (mods, k) = KeyMods::split(key);
+    (!k.is_empty()).then(|| mods.combo(browser_key(k)).to_lowercase())
+}
+
+/// A key's name as a browser's key events give it: a punctuation key as its character.
+fn browser_key(k: &str) -> &str {
+    match k.to_ascii_lowercase().as_str() {
+        "plus" => "+",
+        "minus" => "-",
+        "equals" => "=",
+        "openbracket" => "[",
+        "closebracket" => "]",
+        "opencurlybracket" => "{",
+        "closecurlybracket" => "}",
+        "backslash" => "\\",
+        "pipe" => "|",
+        "slash" => "/",
+        "questionmark" => "?",
+        "exclamationmark" => "!",
+        "colon" => ":",
+        "semicolon" => ";",
+        "comma" => ",",
+        "period" => ".",
+        "quote" => "'",
+        "backtick" => "`",
+        // The toolkit's Menu key is the browser's ContextMenu.
+        "menu" => "ContextMenu",
+        // Its Super keys are the browser's Meta keys (by their place, `MetaLeft`).
+        "superleft" => "MetaLeft",
+        "superright" => "MetaRight",
+        _ => key_alias(k).unwrap_or(k),
+    }
+}
+
+/// Whether the page's script can hear the key `name` (a [`key_of`] name): a character, a key the
+/// editor records that the browser's key events name the same way (by the UI Events key or code
+/// values), or a controller button. Of the keys the editor records, browsers don't report Fn,
+/// Eject, Power and Sleep.
+fn heard(name: &str) -> bool {
+    const NAMED: &[&str] = &[
+        "space",
+        "enter",
+        "escape",
+        "tab",
+        "backspace",
+        "delete",
+        "insert",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "arrowleft",
+        "arrowright",
+        "arrowup",
+        "arrowdown",
+        "contextmenu",
+        "capslock",
+        "numlock",
+        "scrolllock",
+        "pause",
+        "printscreen",
+        "clear",
+        "copy",
+        "cut",
+        "paste",
+        "browserback",
+        "browserforward",
+        "browserrefresh",
+        "browsersearch",
+        "browserhome",
+        "browserfavorites",
+        "browserstop",
+        "mediaplaypause",
+        "mediatracknext",
+        "mediatrackprevious",
+        "mediastop",
+        "audiovolumemute",
+        "audiovolumedown",
+        "audiovolumeup",
+        "launchmail",
+        "launchapp1",
+        "launchapp2",
+        "shiftleft",
+        "shiftright",
+        "controlleft",
+        "controlright",
+        "altleft",
+        "altright",
+        "metaleft",
+        "metaright",
+        "intlbackslash",
+        "help",
+        "numpadenter",
+        "numpadadd",
+        "numpadsubtract",
+        "numpadmultiply",
+        "numpaddivide",
+        "numpaddecimal",
+        "numpadcomma",
+        "numpadequal",
+        "numpad0",
+        "numpad1",
+        "numpad2",
+        "numpad3",
+        "numpad4",
+        "numpad5",
+        "numpad6",
+        "numpad7",
+        "numpad8",
+        "numpad9",
+    ];
+    let k = KeyMods::split(name).1;
+    k.chars().count() == 1
+        || NAMED.contains(&k)
+        || k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=35).contains(&n))
+        || GAMEPAD_BUTTONS.iter().any(|b| b.eq_ignore_ascii_case(name))
+}
+
 /// The links a hotspot makes, at most one per trigger: for each of click (or mouse down / up),
 /// mouse enter, mouse leave, while hovering, on drag and while pressing, its first interaction's
 /// first navigate, back or open link action (while hovering and while pressing: navigate only). A
 /// trigger whose actions set variables or branch runs its interactions' actions as a program
 /// instead. With an on drag link comes the direction its interaction's transition moves, if it
 /// has one: only a drag that way starts it, as in the player.
-/// What the page can't play goes into `left_out`; After delay is `delayed_links`'.
+/// What the page can't play goes into `left_out`; After delay is `delayed_links`', key/gamepad
+/// `key_links`'.
 fn links_of(
     doc: &Document,
     node: NodeId,
@@ -901,7 +1078,7 @@ fn links_of(
         .filter(|on| firsts(*on).iter().any(|it| has_vars(&it.actions)))
         .collect();
     for it in &n.interactions {
-        if matches!(it.trigger, Trigger::AfterDelay { .. }) {
+        if matches!(it.trigger, Trigger::AfterDelay { .. } | Trigger::KeyPress { .. }) {
             continue;
         }
         let Some(on) = On::of(&it.trigger) else {
@@ -974,6 +1151,47 @@ fn links_of(
         }
     }
     (links, drag_way)
+}
+
+/// The key/gamepad links of `frame`: for each key (a [`key_of`] name) the first navigate, back or
+/// open link action of the first interaction for it, on the frame or the first layer in it that has
+/// one, as the player plays them. Keys a browser doesn't report, interactions with a hold time, and
+/// what the page can't play go into `left_out`.
+fn key_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(String, Link)> {
+    let mut keys = BTreeSet::new();
+    let mut out = Vec::new();
+    for node in doc.subtree(frame) {
+        let Some(n) = doc.node(node) else { continue };
+        for it in &n.interactions {
+            let Some(key) = key_of(&it.trigger) else { continue };
+            // A hold isn't played: left out whole, it leaves its key to the next interaction for it.
+            if it.hold_secs() > 0.0 {
+                left_out.insert("keys and controller buttons with a hold time".into());
+                continue;
+            }
+            if !keys.insert(key.clone()) {
+                continue;
+            }
+            if !heard(&key) {
+                if let Trigger::KeyPress { key } = &it.trigger {
+                    left_out.insert(format!("the \u{201c}{}\u{201d} key (browsers don't report it)", key.trim()));
+                }
+                continue;
+            }
+            let mut link = None;
+            for a in &it.actions {
+                match (&link, action_link(doc, it, a, index, left_out)) {
+                    (None, found) => link = found,
+                    (Some(_), Some(_)) => {
+                        left_out.insert("a key's links after its first".into());
+                    }
+                    (Some(_), None) => {}
+                }
+            }
+            out.extend(link.map(|l| (key, l)));
+        }
+    }
+    out
 }
 
 /// The After delay interactions in `frame`, on it or any layer in it (the player times them all

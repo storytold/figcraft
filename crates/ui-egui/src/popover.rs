@@ -13,7 +13,7 @@
 //! of the press closing it and the release opening it again.
 
 use egui::epaint::RectShape;
-use egui::{Align2, Color32, Context, CornerRadius, Id, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
+use egui::{Color32, Context, CornerRadius, Id, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use crate::a11y::Tip;
 use crate::i18n::tr;
@@ -31,7 +31,8 @@ const CLOSE_RIGHT: f32 = 8.0;
 /// The X's button (the icon is inset in it).
 const CLOSE: f32 = 24.0;
 /// A header tab's label is inset this far in its button, which starts this far after the title.
-const TAB_PAD: f32 = 6.0;
+const TAB_LEFT: f32 = 8.0;
+const TAB_PAD: f32 = 8.0;
 const TAB_GAP: f32 = 6.0;
 /// The slot's default margin inside the panel.
 const SLOT_PAD: f32 = 16.0;
@@ -95,6 +96,9 @@ pub struct Popover {
     /// Whether a press outside it closes it.
     outside: bool,
     place: Place,
+    /// `(anchor_y, placed_y)` once placed from an anchor, so switching tabs never bounces the
+    /// popover down while still following a moved anchor.
+    anchored_y: Option<(f32, f32)>,
     /// While the header is held down: where in the panel the pointer grabbed it.
     grab: Option<Vec2>,
     /// The panel, its header, its slot and the X, as drawn last frame.
@@ -125,6 +129,7 @@ impl Popover {
             surface: Surface::Panel,
             outside: true,
             place: Place::Auto,
+            anchored_y: None,
             grab: None,
             rect: Rect::NOTHING,
             header: Rect::NOTHING,
@@ -170,6 +175,13 @@ impl Popover {
         self
     }
 
+    /// Clear any cached anchor placement and measured size so the next frame re-measures and
+    /// repositions fresh (e.g. on retargeting).
+    pub fn clear_anchor(&mut self) {
+        self.anchored_y = None;
+        self.size = Vec2::ZERO;
+    }
+
     /// Draws the panel and fills its slot with `body`; true when it asked to close — the X,
     /// Escape or a press outside it (outside [`Hold`]'s rects) on this frame.
     pub fn show(&mut self, ctx: &Context, open: Open, hold: Hold<'_>, body: impl FnOnce(&mut Ui)) -> bool {
@@ -182,12 +194,22 @@ impl Popover {
         let pos = match self.place {
             Place::At(p) => clamp(p, self.size, screen),
             Place::Auto => {
+                let cached = match open {
+                    Open::Anchor(a) | Open::AnchorMirrored(a) => self.anchored_y.filter(|&(ay, _)| (ay - a.y).abs() < 0.5),
+                    Open::At(_) => None,
+                };
+                let cached_y = |a: Pos2| cached.map_or(a.y, |(_, py)| py);
                 let p = match open {
                     Open::At(p) => p,
-                    Open::Anchor(a) => open_pos(a, self.size, screen),
-                    Open::AnchorMirrored(a) => open_pos(a, self.size, screen) + vec2(self.size.x, 0.0),
+                    Open::Anchor(a) => open_pos(pos2(a.x, cached_y(a)), self.size, screen),
+                    Open::AnchorMirrored(a) => open_pos(pos2(a.x, cached_y(a)), self.size, screen) + vec2(self.size.x, 0.0),
                 };
-                clamp(p, self.size, screen)
+                let p = clamp(p, self.size, screen);
+                if !first && let Open::Anchor(a) | Open::AnchorMirrored(a) = open {
+                    let anchor_y = cached.map_or(a.y, |(ay, _)| ay);
+                    self.anchored_y = Some((anchor_y, p.y));
+                }
+                p
             }
         };
         let mut close = false;
@@ -208,10 +230,27 @@ impl Popover {
             let handle = Rect::from_min_max(header.min, pos2(close_rect.min.x - 6.0, header.max.y));
             let drag = ui.interact(handle, self.id.with("drag"), Sense::drag());
             let font = semibold(11.0);
-            let tab = self.tab.as_ref().map(|tab| ui.painter().layout_no_wrap(tab.clone(), font.clone(), Color32::PLACEHOLDER));
+            let tab_font = crate::theme::regular(11.0);
+            let tab = self.tab.as_ref().map(|tab| ui.painter().layout_no_wrap(tab.clone(), tab_font.clone(), Color32::PLACEHOLDER));
             let tab_w = tab.as_ref().map_or(0.0, |g| g.size().x + 2.0 * TAB_PAD + TAB_GAP);
-            let title = widgets::elide_font(ui, &self.title, (handle.width() - TITLE_LEFT - 8.0 - tab_w).max(0.0), font.clone());
-            let title = ui.painter().text(pos2(header.min.x + TITLE_LEFT, header.center().y), Align2::LEFT_CENTER, title, font, header_text(t, dark));
+            let title_x = if tab.is_some() { TAB_LEFT } else { TITLE_LEFT };
+            let title_pad = if tab.is_some() { TAB_PAD } else { 0.0 };
+            let title_str = widgets::elide_font(ui, &self.title, (handle.width() - title_x - 8.0 - tab_w - 2.0 * title_pad).max(0.0), font.clone());
+            let title_galley = ui.painter().layout_no_wrap(title_str, font, Color32::PLACEHOLDER);
+            let title = if tab.is_some() {
+                let pill = Rect::from_min_size(
+                    pos2(header.min.x + TAB_LEFT, header.center().y - CLOSE / 2.0),
+                    vec2(title_galley.size().x + 2.0 * TAB_PAD, CLOSE),
+                );
+                ui.painter().rect_filled(pill, CornerRadius::same(6), if dark { Color32::from_white_alpha(28) } else { t.hover });
+                ui.painter().galley(pos2(pill.min.x + TAB_PAD, pill.center().y - title_galley.size().y / 2.0), title_galley, header_text(t, dark));
+                pill
+            } else {
+                let pos = pos2(header.min.x + TITLE_LEFT, header.center().y - title_galley.size().y / 2.0);
+                let r = Rect::from_min_size(pos, title_galley.size());
+                ui.painter().galley(pos, title_galley, header_text(t, dark));
+                r
+            };
             self.tab_clicked = false;
             if let (Some(galley), Some(label)) = (tab, self.tab.as_deref()) {
                 // Over the drag handle, so its presses are the tab's.
@@ -220,7 +259,7 @@ impl Popover {
                 let resp = ui.interact(r, self.id.with("tab"), Sense::click());
                 crate::a11y::tab(&resp, label, false);
                 if resp.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::same(5), if dark { Color32::from_white_alpha(20) } else { t.hover });
+                    ui.painter().rect_filled(r, CornerRadius::same(6), if dark { Color32::from_white_alpha(20) } else { t.hover });
                 }
                 let color = if resp.hovered() || dark { header_text(t, dark) } else { t.text_secondary };
                 ui.painter().galley(pos2(r.min.x + TAB_PAD, r.center().y - galley.size().y / 2.0), galley, color);

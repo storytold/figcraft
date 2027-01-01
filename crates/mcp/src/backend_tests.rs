@@ -70,6 +70,84 @@ fn a_raised_timeout_is_asked_for_on_each_request() {
     assert_eq!(lines[1]["timeoutMs"], 300_000, "{:?}", lines[1]);
 }
 
+/// #3926: a call given a wait asks the app for it and gives up on an app that never answers then.
+#[test]
+fn a_bounded_call_gives_up_on_an_app_that_never_answers() {
+    let (port, done, fake) = fake_app(vec![Vec::new()]);
+    let mut app = Attached::port(port).unwrap();
+    let wait = Duration::from_millis(200);
+    let since = std::time::Instant::now();
+    assert!(app.call_within("save.status", json!({}), wait).is_err());
+    assert!(since.elapsed() < Duration::from_secs(10), "well before the connection's own 90 s: {:?}", since.elapsed());
+    finish(done, fake, 1);
+}
+
+/// #3926: a bounded call that must reconnect, to a window whose sign-in stalls, ends at its deadline
+/// too, not after the connection's own read timeout.
+#[test]
+fn a_bounded_call_gives_up_on_a_stalled_sign_in() {
+    let (port, done, fake) = fake_app(vec![Vec::new()]);
+    let mut app = Attached::unconnected(&format!("127.0.0.1:{port}"));
+    app.challenge = Some("token".into());
+    let since = std::time::Instant::now();
+    let error = app.call_within("save.status", json!({}), Duration::from_millis(200)).unwrap_err();
+    assert!(since.elapsed() < Duration::from_secs(10), "well before the connection's own 90 s: {:?}", since.elapsed());
+    assert!(error.contains("not reachable"), "{error}");
+    finish(done, fake, 1);
+}
+
+/// #3926: recovering from a dropped connection reuses the address the attachment resolved, so a
+/// stalled lookup cannot outlast the recovery deadline.
+#[test]
+fn a_reconnect_reuses_the_address_resolved_at_attachment() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut app = Attached::connect(&format!("localhost:{port}")).unwrap();
+    // The app drops the attachment's connection, and the name no longer resolves.
+    drop(listener.accept().unwrap());
+    app.addr = "figcraft-test.invalid:1".into();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        BufReader::new(stream).read_line(&mut String::new()).unwrap();
+        out.write_all(&ok_reply("fine")).unwrap();
+    });
+    let status = app.call_within("save.status", json!({}), Duration::from_secs(10));
+    server.join().unwrap();
+    assert_eq!(status.unwrap(), "fine");
+}
+
+#[test]
+fn both_sign_in_exchanges_share_the_status_deadline() {
+    use craft_automation::security::{AUTH_METHOD, ProofRole, generate_nonce, handshake_proof};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut app = Attached::unconnected(&listener.local_addr().unwrap().to_string());
+    app.challenge = Some("token".into());
+    let (done, wait) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut stream = BufReader::new(listener.accept().unwrap().0);
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        let challenge: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let nonce = generate_nonce().unwrap();
+        let proof = handshake_proof("token", ProofRole::Server, challenge["params"]["clientNonce"].as_str().unwrap(), &nonce).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        writeln!(stream.get_mut(), "{}", json!({"ok": true, "result": {"serverNonce": nonce, "serverProof": proof}})).unwrap();
+        line.clear();
+        stream.read_line(&mut line).unwrap();
+        let auth: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(auth["method"], AUTH_METHOD);
+        wait.recv_timeout(Duration::from_secs(4)).ok();
+    });
+    let since = std::time::Instant::now();
+    let error = app.call_within("save.status", json!({}), Duration::from_secs(1)).unwrap_err();
+    let elapsed = since.elapsed();
+    drop(done);
+    server.join().unwrap();
+    assert!(error.contains("not reachable"), "{error}");
+    assert!(elapsed < Duration::from_millis(1400), "the delayed challenge left only part of the budget for authentication: {elapsed:?}");
+}
+
 #[test]
 fn an_oversized_reply_is_refused_and_the_next_call_reconnects() {
     let (port, done, fake) = fake_app(vec![vec![b'x'; 200], ok_reply("fine")]);

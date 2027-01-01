@@ -13,6 +13,20 @@ pub fn label_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.node(parent)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|n| n.board == Some(BoardItem::Label { connector: id })))
 }
 
+/// A connector label's text size and its padding (top, right, bottom, left).
+const LABEL_TEXT: f64 = 12.0;
+const LABEL_PADDING: [f64; 4] = [3.0, 6.0, 3.0, 6.0];
+
+/// The width and height a label with `text` takes on a connector.
+pub fn label_size(text: &str) -> (f64, f64) {
+    let mut td =
+        TextData { characters: crate::cmd::props::normalize_line_endings(text), auto_resize: TextAutoResize::WidthAndHeight, ..TextData::default() };
+    td.style.font_size = LABEL_TEXT;
+    let l = figcraft_text::layout_cached(&td, None, None);
+    let [t, r, b, left] = LABEL_PADDING;
+    (l.width.ceil() + left + r, l.height + t + b)
+}
+
 /// Give connector `id` the label `text` (empty removes it); the label's id.
 pub(super) fn set_label(doc: &mut Document, id: NodeId, text: &str) -> Result<Option<NodeId>> {
     let existing = label_of(doc, id);
@@ -36,12 +50,12 @@ pub(super) fn set_label(doc: &mut Document, id: NodeId, text: &str) -> Result<Op
         n.fills = vec![Paint::solid(Color::WHITE)];
         n.corners.radii = [4.0; 4];
         n.clip = false;
-        n.layout = Some(AutoLayout { padding: [3.0, 6.0, 3.0, 6.0], ..AutoLayout::default() });
+        n.layout = Some(AutoLayout { padding: LABEL_PADDING, ..AutoLayout::default() });
         n.child_layout.sizing_h = Sizing::Hug;
         n.child_layout.sizing_v = Sizing::Hug;
         n.board = Some(BoardItem::Label { connector: id });
     })?;
-    let t = add_text(doc, l, text, 12.0, INK, TextAlignH::Center, 40.0)?;
+    let t = add_text(doc, l, text, LABEL_TEXT, INK, TextAlignH::Center, 40.0)?;
     if let Some(n) = doc.node_mut(t)
         && let NodeKind::Text(td) = &mut n.kind
     {

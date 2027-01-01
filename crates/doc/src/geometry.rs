@@ -88,21 +88,55 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             n.local_rect().inflate(tol_l, tol_l).contains(lp)
                 && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol_l > 0.0 && near_path(&path, lp, tol_l))))
         }
-        NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) => {
+        NodeKind::Vector { network }
+            if network.has_segment_strokes() || network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) =>
+        {
             let drawn = drawn_network(network, n.corners.smoothing);
             let net = drawn.as_ref();
-            if !outline {
+            let has_fill = net.has_visible_region(&n.fills);
+            let stroked = n.has_visible_stroke();
+            let separate = net.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some());
+            let styled_edges = net.has_segment_strokes();
+            let aligned = styled_edges && !outline && n.stroke.align != StrokeAlign::Center && !net.regions.is_empty();
+            let fill = (!outline && (aligned || !separate)).then(|| net.fill_path());
+            let inside = fill.as_ref().is_some_and(|p| net.fill_path_contains(p, lp));
+            if !outline && separate {
                 for (i, region) in net.regions.iter().enumerate().rev() {
                     let paints = region.fills.as_deref().unwrap_or(&n.fills);
                     if paints.iter().any(|p| paint_covers(p, n, lp, image)) && net.region_contains(i, lp) {
                         return true;
                     }
                 }
+            } else if inside && (if has_fill { fills_cover(n, lp, image) } else { !stroked }) {
+                // Inherited fills share a winding rule across regions, even when an edge changes colour.
+                return true;
+            }
+            let stroke_only = stroked && !has_fill;
+            let tolerance = if stroke_only { tol_l * STROKE_REACH } else { tol_l };
+            if styled_edges {
+                use figcraft_geom::kurbo::ParamCurveNearest;
+                let painted = n.has_inherited_stroke_paint();
+                let boundaries = fill
+                    .as_ref()
+                    .filter(|_| aligned)
+                    .map(|p| net.stroke_boundaries(p, &n.stroke, painted, crate::VectorNetwork::MAX_STROKE_CLIP_ELEMENTS));
+                return net.segments.iter().enumerate().any(|(i, segment)| {
+                    let style = segment.stroke.unwrap_or_default();
+                    let visible = style.color.map_or(painted, |c| c.a > 0.0);
+                    let weight = style.weight.unwrap_or(n.stroke.weight);
+                    // Only the fill boundary is stroked at twice the width and clipped to one side.
+                    let boundary = boundaries.as_ref().and_then(|edges| edges.get(i)).copied().unwrap_or(false);
+                    let clipped = boundary && inside != (n.stroke.align == StrokeAlign::Inside);
+                    let reach = if outline || !visible || weight <= 0.0 || clipped {
+                        tolerance
+                    } else {
+                        (n.stroke.max_weight_at(if boundary { weight * 2.0 } else { weight }) / 2.0).max(tolerance)
+                    };
+                    net.cubic(i).is_some_and(|c| c.nearest(lp, 0.01).distance_sq <= reach * reach)
+                });
             }
             let path = net.stroke_path();
-            let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
-            let stroke_only = n.has_visible_stroke() && !has_fill;
-            let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
+            let reach = (n.stroke.max_weight() / 2.0).max(tolerance);
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
         // Outline mode shows no border widths, so there only the outline counts.
@@ -184,6 +218,20 @@ pub type ImageCoverage<'a> = Option<&'a dyn Fn(&ImagePaint, &Node, Point) -> Opt
 /// compute results pass them in; `None` for the whole argument hit-tests operands everywhere.
 pub type BoolResult<'a> = Option<&'a dyn Fn(NodeId, &Node) -> Option<BezPath>>;
 
+/// The outline a vector mask layer masks with, in its local space, and whether it fills
+/// even-odd (`None`: no outline, nothing shows through). The renderer that draws masks lives above
+/// this crate: [`set_mask_outline`] hands its account to hit testing.
+pub type MaskOutline = fn(&Document, &Node) -> Option<(BezPath, bool)>;
+
+static MASK_OUTLINE: std::sync::OnceLock<MaskOutline> = std::sync::OnceLock::new();
+
+/// Hit testing goes through vector masks by `outline` (the renderer's, set once; later calls
+/// change nothing). Without it, this crate works the outline out itself, as near as it can
+/// (text by its box; shapes that cancel in the renderer's fill don't here).
+pub fn set_mask_outline(outline: MaskOutline) {
+    let _ = MASK_OUTLINE.set(outline);
+}
+
 /// With a result for boolean group `id`, whether `pt` hits it (`None`: no result, test operands).
 fn hits_result(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, result: BoolResult, outline: bool, image: ImageCoverage) -> Option<bool> {
     let path = result.and_then(|f| f(id, n))?;
@@ -205,50 +253,126 @@ pub fn hit_leaf(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolR
 /// [`hit_leaf`] with `opts` (a deep pick reaches through unfilled nested frames, see [`HitOpts::deep`]) and an `image` sampler (see [`ImageCoverage`]).
 pub fn hit_leaf_opts(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
     let p = doc.node(page)?;
-    p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out(doc, p, *c, pt)))
+    p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out_by(doc, p, *c, pt, result)))
 }
 
 /// Whether child `c` of `parent` is masked at `pt`: a visible mask below it (the nearest mask
 /// below it, a hidden one masks nothing) doesn't cover the point, so nothing of `c` shows there.
 pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
+    masked_out_by(doc, parent, c, pt, None)
+}
+
+/// [`masked_out`] with boolean groups in a vector mask covering where their `result` is.
+fn masked_out_by(doc: &Document, parent: &Node, c: NodeId, pt: Point, result: BoolResult) -> bool {
     if !doc.has_masks() {
         return false;
     }
     let below = parent.children.iter().position(|k| *k == c).and_then(|i| parent.children.get(..i)).unwrap_or(&[]);
     let mask = below.iter().rev().filter_map(|k| doc.node(*k).map(|n| (*k, n))).find(|(_, n)| n.is_mask);
-    mask.is_some_and(|(m, n)| n.visible && !lets_through(doc, m, n, pt, 0))
+    mask.is_some_and(|(m, n)| n.visible && !lets_through(doc, m, n, pt, 0, result))
 }
 
 /// Whether mask `id` lets what it masks show at `pt`: where it covers, unless it is fully
 /// transparent (a vector mask masks with its outline, whatever its opacity).
-fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
-    (n.mask_type == crate::MaskType::Vector || n.opacity > 0.0) && covers(doc, id, n, pt, depth)
+fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result: BoolResult) -> bool {
+    if n.mask_type == crate::MaskType::Vector {
+        // The renderer's own outline and fill rule where it was handed over, else this crate's
+        // account of it.
+        if let Some(outline) = MASK_OUTLINE.get() {
+            return outline(doc, n).is_some_and(|(path, even_odd)| {
+                let w = path.winding(doc.world_transform(id).inverse() * pt);
+                if even_odd { w % 2 != 0 } else { w != 0 }
+            });
+        }
+        return outline_covers(doc, id, n, pt, depth, result);
+    }
+    n.opacity > 0.0 && covers(doc, id, n, pt, depth, result)
+}
+
+/// The points in `n`'s coordinates of the world that each copy of its layers takes `pt` back to,
+/// where the copy's layers sit uncopied (just `pt` without a shown repeat).
+fn copy_points(doc: &Document, id: NodeId, n: &Node, pt: Point) -> Vec<Point> {
+    let world = doc.world_transform(id);
+    let mut copies = Vec::new();
+    crate::each_repeat(doc, n, |t| copies.push(world * t.inverse() * world.inverse() * pt));
+    copies
+}
+
+/// Whether `pt` is inside layer `id`'s outline as a vector mask draws it, the renderer's subtree
+/// outline: however its layers are painted or how transparent, a group, frame, component or
+/// instance with layers is the shapes of its shown layers in each copy (and a frame's own box
+/// where it is filled); anything else is its own shape (an empty frame's box, painted or not; a
+/// vector's regions that have a shown paint, or its fill under the network's rule; a boolean
+/// group's result where `result` gives it, else its operands; text by its box).
+fn outline_covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result: BoolResult) -> bool {
+    // The renderer's nesting cap for outlines.
+    if depth > 64 {
+        return false;
+    }
+    let lp = doc.world_transform(id).inverse() * pt;
+    let layers = |doc: &Document| {
+        copy_points(doc, id, n, pt).into_iter().any(|q| {
+            n.children.iter().filter_map(|c| doc.node(*c).map(|k| (*c, k))).any(|(c, k)| k.visible && outline_covers(doc, c, k, q, depth + 1, result))
+        })
+    };
+    match &n.kind {
+        NodeKind::Group | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } if !n.children.is_empty() => {
+            (n.kind.is_frame_like() && n.fills.iter().any(|f| f.visible) && shape_path(n).is_some_and(|p| p.winding(lp) != 0)) || layers(doc)
+        }
+        NodeKind::BooleanOp { .. } => match result.and_then(|f| f(id, n)) {
+            Some(path) => path.winding(lp) % 2 != 0,
+            None => layers(doc),
+        },
+        NodeKind::Text(_) => n.local_rect().contains(lp),
+        NodeKind::Vector { network } => {
+            let drawn = drawn_network(network, n.corners.smoothing);
+            let net = drawn.as_ref();
+            if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) {
+                net.regions
+                    .iter()
+                    .enumerate()
+                    .any(|(i, region)| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|p| p.visible) && net.region_contains(i, lp))
+            } else {
+                net.fill_contains(lp)
+            }
+        }
+        _ => shape_path(n).is_some_and(|p| p.winding(lp) != 0),
+    }
 }
 
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
 /// shown masks among them, and what lies over a mask only where that mask covers the point).
-fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
+fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result: BoolResult) -> bool {
     if depth >= 512 {
         return false;
+    }
+    // A boolean group draws its result, not its operands (a cutter's area is a hole in it).
+    if matches!(n.kind, NodeKind::BooleanOp { .. })
+        && let Some(hit) = hits_result(doc, id, n, pt, 0.0, result, false, None)
+    {
+        return hit;
     }
     if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
         return true;
     }
-    // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one masks
-    // nothing); each child's coverage is worked out once.
-    let mut through = true;
-    for c in &n.children {
-        let Some(k) = doc.node(*c) else { continue };
-        if k.is_mask {
-            through = !k.visible || lets_through(doc, *c, k, pt, depth + 1);
-            if k.visible && k.show_mask && k.opacity > 0.0 && through {
+    // Each copy of a repeated group's layers.
+    copy_points(doc, id, n, pt).into_iter().any(|q| {
+        // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one
+        // masks nothing); each child's coverage is worked out once.
+        let mut through = true;
+        for c in &n.children {
+            let Some(k) = doc.node(*c) else { continue };
+            if k.is_mask {
+                through = !k.visible || lets_through(doc, *c, k, q, depth + 1, result);
+                if k.visible && k.show_mask && k.opacity > 0.0 && through {
+                    return true;
+                }
+            } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, q, depth + 1, result) {
                 return true;
             }
-        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1) {
-            return true;
         }
-    }
-    false
+        false
+    })
 }
 
 /// Like [`hit_leaf`], but only within layer `root` (it included).
@@ -353,9 +477,13 @@ fn hit_rec(
     if in_result == Some(false) {
         return None;
     }
-    for c in n.paint_order().rev() {
-        if let Some(h) = hit_rec(doc, c, pt, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out(doc, n, c, pt)) {
-            return Some(h);
+    // A repeated group's copies are hit as its layers, the topmost copy first.
+    let copies = n.repeat_shown().map(|_| doc.repeat_points(n, pt));
+    for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
+        for c in n.paint_order().rev() {
+            if let Some(h) = hit_rec(doc, c, p, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out_by(doc, n, c, p, result)) {
+                return Some(h);
+            }
         }
     }
     if in_result == Some(true)
@@ -414,11 +542,22 @@ pub fn layers_at_opts(
             }
             return;
         }
-        for c in n.paint_order().rev() {
-            let before = out.len();
-            rec(doc, c, pt, tol, depth + 1, result, opts, image, out);
-            if out.len() > before && masked_out(doc, n, c, pt) {
-                out.truncate(before);
+        // A repeated group's copies are hit as its layers, top copy first: each layer listed once,
+        // in the topmost copy that hits it.
+        let copies = n.repeat_shown().map(|_| doc.repeat_points(n, pt));
+        // Only copies can list a layer again: those already listed by an earlier copy.
+        let mut listed = std::collections::HashSet::new();
+        for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
+            for c in n.paint_order().rev() {
+                let before = out.len();
+                rec(doc, c, p, tol, depth + 1, result, opts, image, out);
+                if out.len() > before && masked_out_by(doc, n, c, p, result) {
+                    out.truncate(before);
+                }
+                if copies.is_some() && out.len() > before {
+                    let hits = out.split_off(before);
+                    out.extend(hits.into_iter().filter(|(i, _)| listed.insert(*i)));
+                }
             }
         }
         if out.len() > at || hits_node_itself(doc, id, n, pt, tol, false, image) {
@@ -430,7 +569,7 @@ pub fn layers_at_opts(
         for c in p.children.iter().rev() {
             let before = out.len();
             rec(doc, *c, pt, tol, 0, result, opts, image, &mut out);
-            if out.len() > before && masked_out(doc, p, *c, pt) {
+            if out.len() > before && masked_out_by(doc, p, *c, pt, result) {
                 out.truncate(before);
             }
         }

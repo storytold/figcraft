@@ -123,6 +123,80 @@ fn the_slot_menu_steps_to_a_match_and_escape_closes_it_when_empty() {
     assert_eq!(slot_content(&u, inst), ["Glyph 10"], "the second of Glyph 1, Glyph 10…");
 }
 
+/// A temporary file path for test `tag`.
+fn temp_file(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("figcraft-slot-lib-{tag}-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()))
+}
+
+/// Publishes a library with a "Badge" component to `path`. Returns (library id, Badge's id there).
+fn publish_badge(path: &std::path::Path) -> (String, NodeId) {
+    let mut kit = Session::new();
+    let f = id(kit.execute("frame.create", &json!({"x": 0, "y": 0, "width": 24, "height": 24, "name": "Badge"})).unwrap());
+    let badge = id(kit.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let library = kit.execute("library.publish", &json!({})).unwrap()["id"].as_str().unwrap().to_string();
+    kit.execute("file.saveAs", &json!({"path": path})).unwrap();
+    (library, badge)
+}
+
+/// The only child of `slot` (failing unless it has exactly one), an instance: (it, its main, the
+/// main's library source).
+fn only_linked_child(s: &Session, slot: NodeId) -> (NodeId, NodeId, Option<(String, NodeId)>) {
+    let doc = s.doc().unwrap();
+    let [child] = doc.node(slot).unwrap().children[..] else { panic!("not exactly one child in the slot") };
+    let Some(NodeKind::Instance { component, .. }) = doc.node(child).map(|n| &n.kind) else { panic!("not an instance") };
+    (child, *component, figcraft_engine::library::library_source(doc, *component).map(|(l, k)| (l.to_string(), k)))
+}
+
+/// With the library at `path` enabled, selects the instance's empty Content slot, searches its
+/// picker for Badge and picks it. Returns (ui, slot).
+fn fill_slot_from_library(path: &std::path::Path) -> (Ui, NodeId) {
+    let (mut s, _, inst, _) = setup();
+    s.execute("library.add", &json!({"path": path})).unwrap();
+    let slot = {
+        let doc = s.doc().unwrap();
+        doc.subtree(inst).into_iter().find(|d| doc.node(*d).is_some_and(|n| n.name == "Content")).unwrap()
+    };
+    s.execute("select.set", &json!({"ids": [slot.0]})).unwrap();
+    let mut u = ui(s);
+    let combo = tree(&mut u).into_iter().find(|n| n.role() == Role::ComboBox && n.value() == Some("Empty") && n.bounds().is_some());
+    let combo = combo.expect("the selected slot's picker");
+    let before = labelled(&mut u);
+    click(&mut u, centre(&combo));
+    typed(&mut u, "badge");
+    assert!(shown(&mut u, &before, "Badge"), "the library's component, never used in this file, is offered");
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    (u, slot)
+}
+
+#[test]
+fn the_slot_picker_fills_the_slot_with_one_linked_instance_of_an_unused_library_component() {
+    let (path, file) = (temp_file("kit"), temp_file("consumer"));
+    let (library, badge) = publish_badge(&path);
+    let (mut u, slot) = fill_slot_from_library(&path);
+    assert_eq!(only_linked_child(&u.app.session, slot).2, Some((library.clone(), badge)));
+    u.app.session.execute("file.saveAs", &json!({"path": file})).unwrap();
+    let mut reopened = Session::new();
+    reopened.execute("file.open", &json!({"path": file})).unwrap();
+    assert_eq!(only_linked_child(&reopened, slot).2, Some((library, badge)), "still linked once reopened");
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn one_undo_takes_back_a_library_component_put_in_a_slot() {
+    let path = temp_file("undo");
+    publish_badge(&path);
+    let (mut u, slot) = fill_slot_from_library(&path);
+    let (_, main, _) = only_linked_child(&u.app.session, slot);
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.node(slot).unwrap().children.is_empty(), "the slot is empty again");
+    assert!(!doc.contains(main), "the imported component is gone too");
+    let _ = std::fs::remove_file(path);
+}
+
 /// The label of the widget that has the keyboard.
 fn focused(u: &mut Ui) -> Option<String> {
     let update = u.frame_output(vec![]).platform_output.accesskit_update?;
@@ -171,6 +245,13 @@ fn enter_on_select_slot_selects_the_slot_instead_of_inserting_a_match() {
 fn enter_on_reset_slot_resets_the_slot_instead_of_inserting_a_match() {
     let (u, inst, _) = enter_on_slot_command("Reset slot");
     assert!(slot_content(&u, inst).is_empty(), "back to the main's (empty) content, nothing inserted");
+}
+
+#[test]
+fn enter_on_clear_slot_empties_the_slot_instead_of_inserting_a_match() {
+    let (u, inst, slot) = enter_on_slot_command("Clear slot");
+    assert!(slot_content(&u, inst).is_empty(), "cleared, nothing inserted");
+    assert!(figcraft_engine::components::slot_edited(u.app.session.doc().unwrap(), slot), "empty on purpose");
 }
 
 fn preferred(u: &Ui, card: NodeId) -> Vec<NodeId> {

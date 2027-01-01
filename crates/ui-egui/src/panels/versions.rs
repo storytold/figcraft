@@ -5,6 +5,7 @@
 //! (read-only, with a banner to restore it or go back); clicking Current version goes back. Above
 //! the history, the file's branches: create one, open one, review and merge, archive.
 
+use crate::controls::EditorUi as _;
 use egui::{CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_engine::branches::BranchState;
 use serde_json::json;
@@ -162,6 +163,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         .map(|m| m.branches.iter().map(|b| BranchRow { id: b.id.clone(), name: b.name.clone(), time: b.time, state: b.state }).collect())
         .unwrap_or_default();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(widgets::SECTION_PAD);
         if widgets::section_header(ui, tr("Branches"), &[(Icon::Plus, tr("Create branch"))], false).is_some() {
             action = Some(Action::NewBranch);
         }
@@ -229,7 +231,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             start_row(ui, |ui| {
                 ui.add_space(16.0);
                 ui.add(
-                    egui::Label::new(
+                    crate::controls::Caption::new(
                         egui::RichText::new(tr("No saved versions yet. Save a version to mark a point in your work you can come back to."))
                             .font(regular(11.0))
                             .color(t.text_secondary),
@@ -382,8 +384,9 @@ fn form(ui: &mut Ui, f: &mut Form, submit: &str, indent: f32) -> Option<Action> 
     out
 }
 
-/// The timeline's line and dot for a row (`top`/`bottom`: the line continues above/below).
-fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool) {
+/// The timeline's line and dot for a row (`top`/`bottom`: the line continues above/below;
+/// `current`: the current version's row, with the background it is painted).
+fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: Option<egui::Color32>) {
     let t = Tokens::get(ui.ctx());
     let x = flip_x(rtl(ui), r, r.min.x + DOT_X);
     let p = ui.painter();
@@ -394,8 +397,8 @@ fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool
     if bottom {
         p.line_segment([pos2(x, dot_y), pos2(x, r.max.y)], line);
     }
-    if current {
-        p.circle_filled(pos2(x, dot_y), 4.0, t.accent);
+    if let Some(ground) = current {
+        p.circle_filled(pos2(x, dot_y), 4.0, crate::theme::accent_mark(&t, ground));
     } else {
         p.circle(pos2(x, dot_y), 3.5, t.panel, line);
     }
@@ -405,12 +408,17 @@ fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool
 fn current_row(ui: &mut Ui, more: bool, active: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-    if active {
-        ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
+    let ground = if active {
+        t.selected_row
     } else if resp.hovered() {
-        ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
+        t.hover
+    } else {
+        t.panel
+    };
+    if ground != t.panel {
+        ui.painter().rect_filled(r, CornerRadius::ZERO, ground);
     }
-    timeline(ui, r, r.center().y, false, more, true);
+    timeline(ui, r, r.center().y, false, more, Some(ground));
     let rtl = rtl(ui);
     ui.painter().text(pos2(flip_x(rtl, r, r.min.x + TEXT_X), r.center().y), start_align(rtl), tr("Current version"), semibold(11.0), t.text);
     !active && resp.on_hover_text(tr("Back to the current version")).clicked()
@@ -438,7 +446,7 @@ fn version_row(ui: &mut Ui, row: &Row, previous: Option<&str>, last: bool, previ
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
     let name_y = r.min.y + 17.0;
-    timeline(ui, r, name_y, true, !last, false);
+    timeline(ui, r, name_y, true, !last, None);
     // Mirrored, the name, time and description run from the right and the menu is on the left.
     let rtl = rtl(ui);
     let clip = flip_rect(rtl, r, Rect::from_min_max(pos2(r.min.x + TEXT_X, r.min.y), pos2(r.min.x + TEXT_X + text_w, r.max.y)));
@@ -558,8 +566,8 @@ pub fn preview_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
         let mut action = None;
         icons::paint(ui.painter(), Rect::from_center_size(ui.cursor().min + vec2(7.0, 12.0), vec2(14.0, 14.0)), Icon::Clock, t.icon_secondary);
         ui.add_space(20.0);
-        ui.label(egui::RichText::new(trf("Viewing “{name}”", &[("name", &name)])).font(semibold(11.0)).color(t.text));
-        ui.label(egui::RichText::new(crate::comments::ago_long(time)).font(regular(11.0)).color(t.text_secondary));
+        ui.caption(egui::RichText::new(trf("Viewing “{name}”", &[("name", &name)])).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(crate::comments::ago_long(time)).font(regular(11.0)).color(t.text_secondary));
         ui.add_space(4.0);
         if widgets::button(ui, tr("Back to current"), false, true).clicked() {
             action = Some(false);
@@ -589,7 +597,7 @@ fn autosave_group(ui: &mut Ui, n: usize, open: bool, last: bool) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
-    timeline(ui, r, r.center().y, true, !last, false);
+    timeline(ui, r, r.center().y, true, !last, None);
     let rtl = rtl(ui);
     let chevron = Rect::from_center_size(pos2(flip_x(rtl, r, r.min.x + TEXT_X + 6.0), r.center().y), vec2(12.0, 12.0));
     icons::paint(ui.painter(), chevron, widgets::disclosure_icon(open, rtl), t.icon_secondary);
@@ -606,7 +614,7 @@ fn inline_row(ui: &mut Ui, last: bool, add: impl FnOnce(&mut Ui) -> Option<Actio
     let a = add(ui);
     ui.add_space(8.0);
     let r = Rect::from_min_max(pos2(ui.min_rect().min.x, top), pos2(ui.min_rect().max.x, ui.cursor().min.y));
-    timeline(ui, r, top + 20.0, true, !last, false);
+    timeline(ui, r, top + 20.0, true, !last, None);
     a
 }
 
@@ -620,7 +628,7 @@ fn confirm_row(ui: &mut Ui, row: &Row) -> Option<Action> {
         let align = if rtl { egui::Align::Max } else { egui::Align::Min };
         ui.with_layout(egui::Layout::top_down(align), |ui| {
             ui.add(
-                egui::Label::new(
+                crate::controls::Caption::new(
                     egui::RichText::new(trf("Delete “{name}”? This can't be undone.", &[("name", &row.name)])).font(regular(11.0)).color(t.text),
                 )
                 .wrap(),

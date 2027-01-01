@@ -61,6 +61,23 @@ impl Vertex {
     }
 }
 
+/// Stroke settings local to one editable edge. An absent field follows the layer,
+/// including later changes to its paint or weight. Transparent ink hides only this edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SegmentStroke {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<figcraft_color::Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
+}
+
+impl SegmentStroke {
+    /// Exact paint and weight for grouping edges and comparing mirror records.
+    pub fn to_bits(self) -> (Option<[u32; 4]>, Option<u64>) {
+        (self.color.map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits)), self.weight.map(f64::to_bits))
+    }
+}
+
 /// A segment from vertex `a` to `b` with tangent handles relative to each end vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
@@ -70,11 +87,13 @@ pub struct Segment {
     pub ta: (f64, f64),
     #[serde(default)]
     pub tb: (f64, f64),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<SegmentStroke>,
 }
 
 impl Segment {
     pub fn line(a: usize, b: usize) -> Self {
-        Self { a, b, ta: (0.0, 0.0), tb: (0.0, 0.0) }
+        Self { a, b, ta: (0.0, 0.0), tb: (0.0, 0.0), stroke: None }
     }
     pub fn is_straight(&self) -> bool {
         self.ta == (0.0, 0.0) && self.tb == (0.0, 0.0)
@@ -199,6 +218,12 @@ struct CornerCurve {
     end: Point,
 }
 
+impl From<CubicBez> for CornerCurve {
+    fn from(q: CubicBez) -> Self {
+        Self { ta: (q.p1.x - q.p0.x, q.p1.y - q.p0.y), tb: (q.p2.x - q.p3.x, q.p2.y - q.p3.y), end: q.p3 }
+    }
+}
+
 /// Accuracy of arc lengths along curved segments (local units).
 const ARCLEN_ACC: f64 = 1e-6;
 
@@ -214,6 +239,9 @@ pub struct StrokeRun {
     /// at the end): `points[i]` starts its `i`th segment. Points on top of each other stay apart
     /// here, as the path alone can't keep them.
     pub points: Vec<usize>,
+    /// Original edge between each consecutive pair in `points`, in traversal order.
+    /// Two curves with the same endpoints can carry different strokes.
+    pub segments: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -302,7 +330,7 @@ impl VectorNetwork {
                     let c1 = pa + (c - pa) * (2.0 / 3.0);
                     let c2 = p + (c - p) * (2.0 / 3.0);
                     let b = push_v(&mut net, p);
-                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y) });
+                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y), stroke: None });
                     loop_segs.push(net.segments.len() - 1);
                     cur_v = Some(b);
                 }
@@ -310,7 +338,7 @@ impl VectorNetwork {
                     let Some(a) = cur_v else { continue };
                     let Some(pa) = net.vertices.get(a).map(Vertex::point) else { continue };
                     let b = push_v(&mut net, p);
-                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y) });
+                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y), stroke: None });
                     loop_segs.push(net.segments.len() - 1);
                     cur_v = Some(b);
                 }
@@ -408,6 +436,18 @@ impl VectorNetwork {
         Some(figcraft_geom::kurbo::CubicBez::new(a, c1, c2, b))
     }
 
+    /// How often each edge occurs in a region loop. For stroke alignment, see
+    /// [`Self::stroke_boundaries`], which also accounts for the fill rule.
+    pub fn loop_uses(&self) -> Vec<usize> {
+        let mut uses = vec![0usize; self.segments.len()];
+        for &i in self.regions.iter().flat_map(|r| r.loops.iter().flatten()) {
+            if let Some(u) = uses.get_mut(i) {
+                *u += 1;
+            }
+        }
+        uses
+    }
+
     /// One closed loop of segments as a path.
     pub fn loop_path(&self, lp: &[usize]) -> BezPath {
         let mut path = BezPath::new();
@@ -418,8 +458,11 @@ impl VectorNetwork {
     /// Whether the rendered fill covers `p` (the renderer fills every region with one rule: even-odd
     /// when any region asks for it).
     pub fn fill_contains(&self, p: Point) -> bool {
+        self.fill_path_contains(&self.fill_path(), p)
+    }
+
+    pub(crate) fn fill_path_contains(&self, path: &BezPath, p: Point) -> bool {
         use figcraft_geom::Shape;
-        let path = self.fill_path();
         let w = path.winding(p);
         if self.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { w % 2 != 0 } else { w != 0 }
     }
@@ -510,12 +553,27 @@ impl VectorNetwork {
             if let Some(v) = out.vertices.get_mut(c.v) {
                 (v.x, v.y) = (c.a.x, c.a.y);
             }
+            let first = self.segments.get(c.s1).and_then(|s| s.stroke);
+            let last = self.segments.get(c.s2).and_then(|s| s.stroke);
+            // Each leg keeps its paint up to the middle of the corner. Reordering
+            // the two segments must not move a colour change or hide a whole arc.
+            let mut chain = c.chain;
+            if first != last && chain.len() % 2 == 1 {
+                let mid = chain.len() / 2;
+                let start = mid.checked_sub(1).and_then(|i| chain.get(i)).map_or(c.a, |q| q.end);
+                if let Some(&CornerCurve { ta, tb, end }) = chain.get(mid) {
+                    let q = CubicBez::new(start, start + Vec2::new(ta.0, ta.1), end + Vec2::new(tb.0, tb.1), end);
+                    chain.splice(mid..=mid, [CornerCurve::from(q.subsegment(0.0..0.5)), CornerCurve::from(q.subsegment(0.5..1.0))]);
+                }
+            }
             let mut from = c.v;
-            let mut arcs = Vec::with_capacity(c.chain.len());
-            for CornerCurve { ta, tb, end } in c.chain {
+            let mut arcs = Vec::with_capacity(chain.len());
+            let half = chain.len() / 2;
+            for (i, CornerCurve { ta, tb, end }) in chain.into_iter().enumerate() {
                 out.vertices.push(Vertex::new(end.x, end.y));
                 let to = out.vertices.len() - 1;
-                out.segments.push(Segment { a: from, b: to, ta, tb });
+                let stroke = if i < half { first } else { last };
+                out.segments.push(Segment { a: from, b: to, ta, tb, stroke });
                 arcs.push(out.segments.len() - 1);
                 from = to;
             }
@@ -557,14 +615,19 @@ impl VectorNetwork {
         Some(out)
     }
 
-    /// The point loop `lp` is walked from: the end of its first segment that its second does not
-    /// share.
+    /// The point loop `lp` is walked from: the end of its first segment that its second does not share. When they share
+    /// both, it is where the renderer starts, so that rounding a hole of two segments keeps it a hole.
     fn loop_start(&self, lp: &[usize]) -> Option<usize> {
         let first = self.segments.get(*lp.first()?)?;
-        match lp.get(1).and_then(|&i| self.segments.get(i)) {
-            Some(second) if first.a == second.a || first.a == second.b => Some(first.b),
-            _ => Some(first.a),
-        }
+        let is_shared = |v: usize| lp.get(1).and_then(|&i| self.segments.get(i)).is_some_and(|second| second.a == v || second.b == v);
+        let starts_at_b = is_shared(first.a) && !(is_shared(first.b) && self.fills_by_region());
+        Some(if starts_at_b { first.b } else { first.a })
+    }
+
+    /// Whether the renderer fills the regions one by one, as fills or a paint space of their own ask for, and not all in one
+    /// path. A loop of two segments winds one way in the first and the other way in the second.
+    pub fn fills_by_region(&self) -> bool {
+        self.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some())
     }
 
     /// The lookups [`Self::closing_segment`] needs, built once for a pass over every loop.
@@ -657,10 +720,7 @@ impl VectorNetwork {
             && let (Some(first), Some(last)) = (curves.first(), curves.last())
         {
             let (a, b) = (first.p0, last.p3);
-            let chain = curves
-                .iter()
-                .map(|q| CornerCurve { ta: (q.p1.x - q.p0.x, q.p1.y - q.p0.y), tb: (q.p2.x - q.p3.x, q.p2.y - q.p3.y), end: q.p3 })
-                .collect();
+            let chain = curves.into_iter().map(CornerCurve::from).collect();
             let (cut1, cut2) = ((a - c1.p0).hypot() / l1, (b - c2.p0).hypot() / l2);
             return Some(Corner { v, s1, s1_at_a: a1, s2, s2_at_a: a2, a, chain, cut1: own(a1, cut1), cut2: own(a2, cut2) });
         }
@@ -696,6 +756,17 @@ impl VectorNetwork {
     /// The unit direction segment `seg` leaves its `a` end (`at_a`) or its `b` end in.
     pub fn tangent_out(&self, seg: usize, at_a: bool) -> Option<Vec2> {
         start_dir(&self.outward(seg, at_a)?)
+    }
+
+    /// An explicit region list replaces the layer's fills, even when empty.
+    pub fn has_visible_region(&self, layer: &[Paint]) -> bool {
+        let inherited = layer.iter().any(|p| p.visible);
+        self.regions.iter().any(|r| r.fills.as_ref().map_or(inherited, |fills| fills.iter().any(|p| p.visible)))
+    }
+
+    /// Whether painting this network needs more than the layer's stroke.
+    pub fn has_segment_strokes(&self) -> bool {
+        self.segments.iter().any(|s| s.stroke.is_some())
     }
 
     /// Whether any point has a stroke cap of its own or a join other than the layer's `layer_join`.
@@ -823,6 +894,7 @@ impl VectorNetwork {
                 path.move_to(start.point());
                 let mut cur = v0;
                 let mut points = vec![v0];
+                let mut segments = Vec::new();
                 let mut closed = false;
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
@@ -836,6 +908,7 @@ impl VectorNetwork {
                     self.push_seg(&mut path, s, r);
                     cur = if r { s.a } else { s.b };
                     points.push(cur);
+                    segments.push(i);
                     if cur == v0 && !breaks(v0) {
                         path.close_path();
                         closed = true;
@@ -843,7 +916,7 @@ impl VectorNetwork {
                     }
                     seg = if stop(cur) { None } else { next_from(cur, &used) };
                 }
-                out.push(StrokeRun { path, start: v0, end: cur, closed, points });
+                out.push(StrokeRun { path, start: v0, end: cur, closed, points, segments });
             }
         }
         out

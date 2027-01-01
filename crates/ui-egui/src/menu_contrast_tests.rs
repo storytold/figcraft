@@ -168,7 +168,9 @@ fn the_board_bars_shape_menu_shows_every_shape_in_both_themes() {
         s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0})).unwrap();
         let (mut u, t) = app(s, dark);
         let all = nodes(&mut u);
-        let button = all.iter().find(|n| n.label() == Some("Shape")).expect("the board bar's Shape button");
+        // The button, not the canvas shape the screen reader also reads as "Shape".
+        let button =
+            all.iter().find(|n| n.label() == Some("Shape") && n.role() == egui::accesskit::Role::Button).expect("the board bar's Shape button");
         click(&mut u, bounds(button).center(), PointerButton::Primary);
         let all = nodes(&mut u);
         let out = settle(&mut u);

@@ -1,6 +1,7 @@
 use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
+use super::private::{Private, way_in};
 use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status};
 use super::{
     Access, Arc, Client, EditingText, EngineError, EngineRecompute, FollowedView, Live, Result, ServerMsg, Session, Value, ViewState, bad, busy,
@@ -80,6 +81,23 @@ impl Session {
                 self.live_fail(id, format!("Couldn't sync an edit: {e}"));
                 None
             }
+        }
+    }
+
+    /// Sync the starting snapshot of session document `uid`'s open gesture as a change that is not
+    /// undoable, the gesture staying open: what was carried into that snapshot beside the gesture
+    /// (a read receipt) then stays out of the gesture's undo step.
+    pub fn live_sync_gesture_start(&mut self, uid: u64) {
+        if !self.live_doc(uid) {
+            return;
+        }
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let Some(it) = ds.interaction.take() else { return };
+        let shown = std::mem::replace(&mut ds.doc, it.doc.clone());
+        self.live_edit(uid, None);
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            ds.doc = shown;
+            ds.interaction = Some(it);
         }
     }
 
@@ -318,7 +336,8 @@ impl Session {
     }
 
     /// Show the peer followed in session `id`: their viewport (and their page, in the session's
-    /// document) on the session's tab.
+    /// document) on the session's tab. A view already showing that viewport at the canvas's
+    /// current size stays as it is (panels kept the page in place around it).
     pub(super) fn live_follow_apply(&mut self, id: SessionId) {
         let Some(live) = self.live.sessions.get_mut(&id) else { return };
         let Some(peer) = live.follow else { return };
@@ -326,26 +345,42 @@ impl Session {
             live.unfollow();
             return;
         }
-        let Some((page, x, y, w, h)) = live.presence.get(&peer).and_then(|p| p.viewport) else { return };
+        let Some(viewport @ (page, x, y, w, h)) = live.presence.get(&peer).and_then(|p| p.viewport) else { return };
         let Some(ds) = self.docs.iter_mut().find(|d| Some(d.uid) == live.tab) else { return };
-        if live.syncing() && page != ds.page && ds.doc.pages.contains(&page) {
+        let to_page = live.syncing() && page != ds.page && ds.doc.pages.contains(&page);
+        if !to_page && live.followed.is_some_and(|f| f.from == viewport && close(ds.view.vw, f.vw) && close(ds.view.vh, f.vh)) {
+            return;
+        }
+        // Typing on the page left is a step of its own (synced), never a gesture left open.
+        let left = to_page.then(|| (ds.uid, ds.doc.clone(), ds.page));
+        if to_page {
             ds.page = page;
             ds.selection.clear();
             ds.text_edit = None;
         }
-        if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite()) {
-            return;
+        if w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite() {
+            ds.view.cx = x + w / 2.0;
+            ds.view.cy = y + h / 2.0;
+            let zoom = (ds.view.vw / w).min(ds.view.vh / h);
+            if zoom.is_finite() {
+                ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+            }
+            ds.revision += 1;
+            // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
+            ds.fit_when_sized = false;
+            live.followed = Some(FollowedView {
+                from: viewport,
+                page: ds.page,
+                cx: ds.view.cx,
+                cy: ds.view.cy,
+                zoom: ds.view.zoom,
+                vw: ds.view.vw,
+                vh: ds.view.vh,
+            });
         }
-        ds.view.cx = x + w / 2.0;
-        ds.view.cy = y + h / 2.0;
-        let zoom = (ds.view.vw / w).min(ds.view.vh / h);
-        if zoom.is_finite() {
-            ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+        if let Some((uid, doc, page)) = left {
+            self.end_left_text_session(uid, &doc, page);
         }
-        ds.revision += 1;
-        // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
-        ds.fit_when_sized = false;
-        live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
     }
 
     /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
@@ -445,11 +480,27 @@ impl Session {
             live.unfollow();
         }
         if changed {
-            if let Some(link) = self.live.link.as_mut() {
+            if let Some(link) = self.live.link.unchecked() {
                 link.presence(id, &p);
             }
             live.sent = Some(p);
         }
+    }
+
+    /// The canvas moved file `uid`'s view centre by (`dx`, `dy`) page units to keep the page in
+    /// place as panels opened or closed around it: not a move of the user's, so a follow of a
+    /// person or an agent in that file goes on (the view it last applied moves along). The canvas's
+    /// new size is no window resize either: the person's view isn't fitted again until it moves.
+    pub fn view_kept_in_place(&mut self, uid: u64, dx: f64, dy: f64) {
+        let size = self.docs.iter().find(|d| d.uid == uid).map(|d| (d.view.vw, d.view.vh));
+        for live in self.live.sessions.values_mut().filter(|l| l.tab == Some(uid)) {
+            if let (Some(f), Some((vw, vh))) = (live.followed.as_mut(), size) {
+                f.cx += dx;
+                f.cy += dy;
+                (f.vw, f.vh) = (vw, vh);
+            }
+        }
+        self.agent_follow_shift(uid, dx, dy);
     }
 
     /// Stop following in the active document's session (Escape, `collab.follow {}`). False when
@@ -465,6 +516,7 @@ impl Session {
         };
         live.follow = Some(peer);
         live.followed = None;
+        live.follow_kept = false;
         let id = live.id;
         // One view follows one at a time: following a person stops following an AI agent.
         self.agent_unfollow();
@@ -506,7 +558,7 @@ impl Session {
             })
             .collect();
         let mine = synced.and_then(|d| d.text_edit.as_ref()).map(|t| editing(&editing_of(t)));
-        let (link, url) = l.invite();
+        let (link, url) = way_in(l);
         let sessions: Vec<Value> = self
             .live
             .iter()
@@ -519,9 +571,10 @@ impl Session {
                     "reason": reason(o),
                     "role": o.role(),
                     "fileName": info.map(|i| i.file_name.as_str()),
-                    "link": o.invite().0,
+                    "link": way_in(o).0,
                     "peers": o.peers.len(),
                     "upload": o.upload(),
+                    "sessionCode": o.code,
                 })
             })
             .collect();
@@ -552,8 +605,8 @@ impl Session {
                 let code = |l: Option<&SharedLink>| l.and_then(|l| l.code.as_deref()).map(code::grouped);
                 json!({
                     "via": sh.via,
-                    "access": sh.access.id(),
-                    "shared": sh.links.is_some(),
+                    "access": l.shared_access().map(Access::id),
+                    "shared": sh.is_shared(),
                     "editCode": code(edit),
                     "viewCode": code(view),
                     "commentCode": code(comment),
@@ -563,6 +616,8 @@ impl Session {
                     "expires": sh.links.as_ref().and_then(|s| s.expires),
                 })
             }),
+            "private": l.private.as_ref().map(Private::json),
+            "sessionCode": l.code,
             "hosting": l.hosting.as_ref().map(hosting_json),
             "follow": l.follow,
             "signals": l.signals,

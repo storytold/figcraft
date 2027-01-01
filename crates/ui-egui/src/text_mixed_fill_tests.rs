@@ -47,8 +47,11 @@ fn fill_section(c: &[(Role, String, String, Pos2)]) -> (Vec<String>, bool, Pos2)
         c.iter().find(|(r, l, _, _)| *r == Role::Button && l == name).map(|(_, _, _, p)| *p).unwrap_or_else(|| panic!("no {name} button: {c:?}"))
     };
     let (top, bottom) = (button("Add fill"), button("Add stroke"));
-    let mut rows: Vec<(f32, String)> =
-        c.iter().filter(|(r, _, _, p)| *r == Role::TextInput && p.y > top.y && p.y < bottom.y).map(|(_, _, v, p)| (p.y, v.clone())).collect();
+    let mut rows: Vec<(f32, String)> = c
+        .iter()
+        .filter(|(r, _, _, p)| *r == Role::TextInput && p.x > top.x - 220.0 && p.y > top.y && p.y < bottom.y)
+        .map(|(_, _, v, p)| (p.y, v.clone()))
+        .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     let note = c.iter().any(|(_, l, v, _)| l == NOTE || v == NOTE);
     (rows.into_iter().map(|(_, v)| v).collect(), note, top)
@@ -76,6 +79,8 @@ fn differently_coloured_characters_show_as_mixed_content_and_plus_replaces_them(
     let (mut u, t) = ui(1);
     let c = controls(&mut u);
     let (rows, note, plus) = fill_section(&c);
+    let stroke = c.iter().find(|(_, l, _, _)| l == "Add stroke").unwrap().3;
+    assert!(c.iter().any(|(_, l, v, at)| at.y > plus.y && at.y < stroke.y && (l == "Mixed" || v == "Mixed")), "{c:?}");
     assert!(note, "the Fill section shows the note: {c:?}");
     assert!(rows.is_empty(), "no row for the layer's own red: {rows:?}");
     // + replaces the mixed fills with one the layer and every character share (#2973).

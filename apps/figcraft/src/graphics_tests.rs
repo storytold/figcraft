@@ -11,8 +11,8 @@ use eframe::wgpu::{AdapterInfo, Backend, Backends, DeviceType, Dx12Compiler, Dx1
 
 use crate::control_server::bind;
 use crate::graphics::{
-    ATTEMPT_ENV, Attempt, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, choose, current, follow_monitors, monitor_gpu, names, next, port_wait,
-    restart_command,
+    ATTEMPT_ENV, Attempt, Display, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, choose, current, display_gpu, follow_monitors, monitor_gpu,
+    names, next, port_wait, restart_command,
 };
 
 /// What eframe offers when `WGPU_BACKEND` isn't set.
@@ -298,6 +298,39 @@ fn the_monitor_gpu_is_the_one_card_with_a_monitor_connected() {
     }
 }
 
+#[test]
+fn the_windows_monitor_gpu_is_the_one_card_with_a_display_on_the_desktop() {
+    let nvidia = "PCI\\VEN_10DE&DEV_1C03&SUBSYS_41A81458&REV_A1";
+    let amd = "PCI\\VEN_1002&DEV_1636&SUBSYS_D0001458&REV_C1";
+    // An output of a card: its device id, the card's registry GUID, the output, whether attached.
+    let output = |id: &str, card: u8, output: u8, attached: bool| Display {
+        id: id.to_owned(),
+        key: format!("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{0000000{card}-0000-0000-0000-000000000000}}\\000{output}"),
+        attached,
+    };
+    // A desktop whose card drives the monitors while the processor's graphics drive none: drawn on
+    // the processor's graphics, the canvas was black (#3812). A virtual display doesn't count.
+    let desktop = [
+        output(nvidia, 1, 0, true),
+        output(nvidia, 1, 1, false),
+        output(nvidia, 1, 2, true),
+        output(amd, 2, 0, false),
+        output("Root\\MetaVirtualScreenDriver", 3, 0, true),
+    ];
+    assert_eq!(display_gpu(&desktop), Some(NVIDIA));
+    // A laptop whose panel hangs off the power-saving GPU (#316); the ids' case doesn't matter.
+    assert_eq!(display_gpu(&[output(nvidia, 1, 0, false), output("pci\\ven_1002&dev_1636", 2, 0, true)]), Some(AMD));
+    assert_eq!(display_gpu(&[output(nvidia, 1, 0, true), output(amd, 2, 0, true)]), None, "monitors on two GPUs choose neither");
+    assert_eq!(display_gpu(&[output(nvidia, 1, 0, false), output(amd, 2, 0, false)]), None);
+    assert_eq!(display_gpu(&[output("RDPUDD Chained DD", 1, 0, true)]), None, "a remote session's display");
+    assert_eq!(display_gpu(&[]), None);
+    // Two cards of one model can't be told apart among the adapters, whichever drives the monitors.
+    let twins = [output(nvidia, 1, 0, true), output(nvidia, 2, 0, true), output(amd, 3, 0, false)];
+    assert_eq!(display_gpu(&twins), None, "two identical cards with monitors");
+    let one_twin = [output(nvidia, 1, 0, true), output(nvidia, 2, 0, false), output(amd, 3, 0, false)];
+    assert_eq!(display_gpu(&one_twin), None, "monitors on one of two identical cards");
+}
+
 fn adapter(device_type: DeviceType, backend: Backend, (vendor, device): (u32, u32)) -> AdapterInfo {
     AdapterInfo { vendor, device, ..AdapterInfo::new(device_type, backend) }
 }
@@ -334,6 +367,13 @@ fn the_start_after_a_failure_tries_the_gpu_the_first_start_did_not() {
     assert_eq!(choose(&adapters, Some(AMD), high, true), Some(1), "not the integrated GPU that just failed");
     // With only the monitors' GPU it is tried again rather than nothing.
     assert_eq!(choose(&adapters[1..], Some(NVIDIA), high, true), Some(0));
+    // Direct3D 12 also lists WARP, which draws on the processor: no other GPU to try, so the
+    // monitors' GPU again, and the attempts after it (Vulkan, OpenGL) still come.
+    let warp = adapter(DeviceType::Cpu, Backend::Dx12, (0x1414, 0x8c));
+    let one_gpu = [warp.clone(), adapter(DeviceType::DiscreteGpu, Backend::Dx12, NVIDIA)];
+    assert_eq!(choose(&one_gpu, Some(NVIDIA), high, true), Some(1), "not the processor");
+    let both = [warp, adapter(DeviceType::DiscreteGpu, Backend::Dx12, NVIDIA), adapter(DeviceType::IntegratedGpu, Backend::Dx12, AMD)];
+    assert_eq!(choose(&both, Some(NVIDIA), high, true), Some(2), "the other hardware GPU, not the processor");
 }
 
 #[test]

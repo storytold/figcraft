@@ -14,7 +14,7 @@ use figcraft_engine::Session;
 use serde_json::{Value, json};
 
 use crate::store::{MAX_USERS, Store};
-use crate::test_util::{Raw, TempDir, config, publish, session};
+use crate::test_util::{Raw, TempDir, config, join, live, publish, pump, session};
 
 fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
@@ -84,6 +84,105 @@ fn styles_and_variables_are_counted_per_layer_and_file() {
     ex(&mut b, "variable.bind", json!({"ids": [three], "field": "fill"}));
     let u = usage_when(&mut a, &mut b, |u| u["styles"][0]["layers"] == 1 && u["variables"][0]["layers"] == 0);
     assert_eq!(u["styles"].as_array().unwrap().len(), 1, "{u}");
+    server.stop();
+}
+
+#[test]
+fn published_assets_nobody_uses_are_listed_with_zero() {
+    let dir = TempDir::new("library-assets-unused");
+    let cfg = config(dir.path());
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    for (x, name) in [(0, "Brand"), (100, "Muted")] {
+        let r = rect(&mut a, x);
+        ex(&mut a, "style.create", json!({"type": "paint", "name": name, "from": r}));
+    }
+    for (y, name) in [(100, "Card"), (200, "Chip")] {
+        let f = id(&ex(&mut a, "frame.create", json!({"x": 0, "y": y, "width": 100, "height": 40, "name": name})));
+        ex(&mut a, "component.create", json!({"ids": [f]}));
+    }
+    let p = publish(&mut a, dir.path(), addr);
+    ex(&mut a, "library.publishToServer", json!({}));
+
+    let mut b = session("Bo");
+    let lid = ex(&mut b, "library.add", json!({"path": p.view}))["id"].as_str().unwrap().to_string();
+    let one = rect(&mut b, 0);
+    ex(&mut b, "library.applyStyle", json!({"library": lid, "style": "Brand", "ids": [one]}));
+    ex(&mut b, "library.place", json!({"library": lid, "component": "Card", "x": 300, "y": 0}));
+
+    let u = usage_when(&mut a, &mut b, |u| u["styles"][0]["layers"] == 1 && u["instances"] == 1);
+    let row =
+        |kind: &str, name: &str| u[kind].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap_or_else(|| panic!("no {name}: {u}"));
+    assert!(row("components", "Card")["instances"].as_u64() > Some(0), "{u}");
+    assert!(row("styles", "Brand")["layers"].as_u64() > Some(0), "{u}");
+    // The untouched pair is measured: a zero, not unknown.
+    assert_eq!((row("components", "Chip")["instances"].clone(), row("components", "Chip")["files"].clone()), (json!(0), json!(0)), "{u}");
+    assert_eq!((row("styles", "Muted")["layers"].clone(), row("styles", "Muted")["files"].clone()), (json!(0), json!(0)), "{u}");
+    server.stop();
+}
+
+#[test]
+fn late_usage_reply_keeps_the_newer_inventory_and_style_update() {
+    let dir = TempDir::new("library-assets-late");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let mut owner = session("Ada");
+    let layer = rect(&mut owner, 0);
+    let brand = ex(&mut owner, "style.create", json!({"type": "paint", "name": "Brand", "from": layer}));
+    let p = publish(&mut owner, dir.path(), server.addr());
+    ex(&mut owner, "library.publishToServer", json!({}));
+
+    let mut reader = Session::new();
+    let (wake, ready) = std::sync::mpsc::channel();
+    reader.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || {
+        let _ = wake.send(());
+    }))));
+    let library = ex(&mut reader, "library.add", json!({"path": p.view}))["id"].clone();
+    let target = rect(&mut reader, 0);
+    ex(&mut reader, "library.applyStyle", json!({"library": library, "style": "Brand", "ids": [target]}));
+    ex(&mut owner, "style.create", json!({"type": "paint", "name": "Muted", "from": layer}));
+    ex(&mut owner, "library.publishToServer", json!({}));
+
+    assert!(reader.start_background("library.usage", json!({"library": library})).unwrap().is_none());
+    // Deliver the usage, detach, asset and two activity reports. Hold the next reply (the inventory).
+    for _ in 0..5 {
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(reader.live_poll());
+    }
+    ready.recv_timeout(Duration::from_secs(20)).unwrap();
+    ex(&mut owner, "style.update", json!({"style": brand["id"], "name": "Primary"}));
+    ex(&mut owner, "library.publishToServer", json!({}));
+    assert_eq!(reader.fetch_library(&p.view, true).unwrap().manifest.version, 3);
+
+    assert!(reader.live_poll());
+    let (_, usage) = reader.take_background_done().unwrap();
+    let usage = usage.unwrap();
+    assert!(usage["styles"].as_array().unwrap().iter().any(|row| row["name"] == "Primary"), "{usage}");
+    assert_eq!(ex(&mut reader, "library.acceptUpdates", json!({"ids": [library]}))["styles"], 1);
+    server.stop();
+}
+
+#[test]
+fn show_usage_sees_another_editors_new_publication() {
+    let dir = TempDir::new("library-assets-refresh");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let mut owner = session("Ada");
+    let layer = rect(&mut owner, 0);
+    ex(&mut owner, "style.create", json!({"type": "paint", "name": "Brand", "from": layer}));
+    let p = publish(&mut owner, dir.path(), server.addr());
+    ex(&mut owner, "library.publishToServer", json!({}));
+    let before = ex(&mut owner, "library.usage", json!({}));
+    assert_eq!(before["styles"].as_array().unwrap().len(), 1);
+
+    let mut editor = join(&p.edit, "Bo");
+    pump(&mut [&mut owner, &mut editor], "the second editor to join", |s| live(s[1]));
+    ex(&mut editor, "style.create", json!({"type": "paint", "name": "Muted", "from": layer}));
+    ex(&mut editor, "library.publishToServer", json!({}));
+
+    let after = ex(&mut owner, "library.usage", json!({}));
+    let muted = after["styles"].as_array().unwrap().iter().find(|s| s["name"] == "Muted").unwrap();
+    assert_eq!(muted["layers"], 0);
+    assert_eq!(muted["files"], 0);
     server.stop();
 }
 

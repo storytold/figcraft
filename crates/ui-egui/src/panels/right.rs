@@ -1,5 +1,6 @@
 //! The right panel: Design, Prototype and Inspect tabs.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -39,7 +40,7 @@ pub use menu::{
     blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
     menu_row,
 };
-pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect, submenu};
+pub(crate) use menu::{block, menu_check_row, menu_row_lit, menu_style, row, row_menu, row_rect, submenu, submenu_check};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
 pub(crate) use stroke::open_settings as open_stroke_settings;
@@ -150,10 +151,13 @@ pub(crate) fn share_width(ui: &Ui) -> f32 {
 /// panel is hidden), with the share popover under it.
 pub(crate) fn share_button(app: &mut FigApp, ui: &mut Ui, at: Rect) {
     let t = Tokens::get(ui.ctx());
-    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
     let resp = ui.interact(at, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
-    ui.painter().rect_filled(at, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
-    ui.painter().galley(at.center() - label.size() / 2.0, label, t.accent_on);
+    let fill = if resp.hovered() { t.accent_hover } else { t.accent };
+    let ink = crate::theme::text_ink(t.tool_foreground, fill);
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), ink);
+    ui.painter().rect_filled(at, CornerRadius::same(6), fill);
+    ui.painter().rect_stroke(at, CornerRadius::same(6), egui::Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
+    ui.painter().galley(at.center() - label.size() / 2.0, label, ink);
     crate::live::share_popover(app, &resp);
 }
 
@@ -173,6 +177,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     // On the side facing the canvas (its right in a mirrored window).
     let x = if app.ui.mirrored { edge.max.x } else { edge.min.x };
     ui.painter().vline(x, edge.y_range(), Stroke::new(1.0, t.border));
+    ui.spacing_mut().item_spacing.y = 0.0;
     let w = ui.available_width();
     // Top bar: people (you and the others in a live session), present, share.
     let (top, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
@@ -190,9 +195,8 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     if presp.hovered() || mresp.hovered() {
         ui.painter().rect_filled(play, CornerRadius::same(5), t.hover);
     }
-    let tri = Rect::from_center_size(play.center() - vec2(7.0, 0.0), vec2(16.0, 16.0));
-    let c = tri.center();
-    ui.painter().add(egui::Shape::closed_line(vec![c + vec2(-5.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-5.0, 7.0)], Stroke::new(1.4, t.icon)));
+    let present_icon = Rect::from_center_size(play.center() - vec2(7.0, 0.0), vec2(16.0, 16.0));
+    icons::paint(ui.painter(), present_icon, Icon::Preview, t.icon);
     icons::paint(ui.painter(), Rect::from_center_size(play.center() + vec2(12.0, 0.0), vec2(10.0, 10.0)), Icon::Chevron, t.icon_secondary);
     crate::live::people_bar(app, ui, Rect::from_min_max(pos2(top.min.x + 12.0, top.min.y), pos2(play.min.x - 6.0, top.max.y)));
     if presp.clicked() {
@@ -209,8 +213,8 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
             ui.close();
         }
     });
-    // Tabs row.
-    let (tabs, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    // Tabs row: 41 pt leaves 40 pt clear between the top and bottom 1 pt hairlines (8 + 24 + 8).
+    let (tabs, _) = ui.allocate_exact_size(vec2(w, 41.0), Sense::hover());
     ui.painter().line_segment([tabs.left_top(), tabs.right_top()], Stroke::new(1.0, t.border));
     let mut x = tabs.min.x + 8.0;
     for (tab, label) in [(RightTab::Design, tr("Design")), (RightTab::Prototype, tr("Prototype"))] {
@@ -252,13 +256,14 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
             (tr("Zoom to 100%"), "view.zoom100"),
             (tr("Zoom to 200%"), "view.zoom200"),
             (tr("Zoom to selection"), "view.zoomSelection"),
+            (tr("Zoom to selection or fit"), "view.zoomSelectionOrFit"),
         ] {
             if menu_item(ui, label, crate::shortcuts::shortcut(cmd).unwrap_or("")) {
                 app.run(cmd, json!({}));
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         let Ok(v) = app.session.ds().map(|d| d.view.clone()) else { return };
         for (label, scale) in [(tr("Pixel preview 1x"), 1u8), (tr("Pixel preview 2x"), 2)] {
             let on = v.pixel_preview && v.pixel_scale == scale;
@@ -289,6 +294,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
             ui.add_space(80.0);
             return;
         }
+        ui.add_space(widgets::SECTION_PAD);
         match app.ui.right_tab {
             // The Frame tool shows the frame presets.
             RightTab::Design if app.session.tool.tool == figcraft_engine::ToolId::Frame => crate::frame_presets::panel(app, ui),
@@ -341,12 +347,12 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     }
     crate::selection_cache::show(&shown, &sel);
     header(app, ui, &shown, &sel);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if crate::mind_outline::section(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     if crate::markdown_panel::section(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     // Editing a vector with points selected, the points' fields stand in for the layer's position
     // and dimensions.
@@ -358,38 +364,38 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
             crate::section_panel::section(app, ui, &shown, &sel);
             if app.session.tool.tool == figcraft_engine::ToolId::Scale {
                 crate::scale_panel::section(app, ui, &shown, &sel);
-                widgets::separator(ui);
+                widgets::section_separator(ui);
             }
             position(app, ui, &doc, &shown, &sel);
         }
     }
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if !points_selected {
         crate::layout_panel::layout_section(app, ui, &shown, &sel);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     if vector_edit_none && arc_section(app, ui, &shown, &sel) || points_section(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     appearance(app, ui, &shown, &sel);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if variable_modes(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     if crate::selection_cache::with_nodes(&shown, &sel, |it| it.flatten().any(|n| matches!(n.kind, NodeKind::Text(_)))) {
         crate::typography::typography(app, ui, &shown, &sel);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     paints(app, ui, &shown, &sel, true, None);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     paints(app, ui, &shown, &sel, false, None);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     effects(app, ui, &shown, &sel);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     crate::selection_colors::section(app, ui, &shown, &sel);
     if crate::selection_cache::every(&shown, &sel, |n| n.kind.is_frame_like()) {
         grids(app, ui, &shown, &sel);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     crate::export_panel::section(app, ui, &shown, &sel);
 }
@@ -456,9 +462,9 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             }
         }
     }
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if page_variable_modes(app, ui, doc, page) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     widgets::section_header(ui, tr("Color profile"), &[], false);
     row(ui, 32.0, |ui| {
@@ -474,29 +480,29 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             }
         });
     });
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     // Local variables & styles.
     let vars = doc.variables.variables.iter().filter(|v| !figcraft_engine::library::is_remote_variable(doc, &v.id)).count();
     widgets::section_header(ui, tr("Local variables"), &[], vars == 0);
     row(ui, 32.0, |ui| {
-        let r = widgets::dropdown(ui, &trf("Open variables ({count})", &[("count", &vars)]), 200.0, Some(Icon::Styles));
+        let r = widgets::dropdown(ui, &trf("Open variables ({count})", &[("count", &vars)]), 200.0, Some(Icon::Variable));
         if r.clicked() {
             app.ui.preferences = false;
             app.ui.palette = None;
             app.ui.variables.get_or_insert_with(Default::default);
         }
     });
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Local styles"), &[], figcraft_engine::library::local_styles(doc).next().is_none());
     crate::style_picker::local_styles(app, ui, doc);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Check designs"), &[], false);
     row(ui, 32.0, |ui| {
         if widgets::button(ui, tr("Find hard-coded values"), false, true).clicked() {
             crate::check_designs::open(app);
         }
     });
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     crate::export_panel::page_section(app, ui, doc, page);
 }
 
@@ -543,7 +549,8 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let t = Tokens::get(ui.ctx());
     let named = named_component(doc, sel);
     let label = header_label(doc, sel, named);
-    let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
+    // One or several frames: the presets resize them all.
+    let is_frame = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
     let kind_items = |app: &mut FigApp, ui: &mut Ui, frame: bool| {
@@ -557,7 +564,8 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         }
     };
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(w, widgets::SECTION_HEADER_H), Sense::hover());
+    widgets::mark_section_header(ui, r.max.y);
     // Laid out left to right, then mirrored inside the header in a right-to-left window.
     let rtl = widgets::rtl(ui);
     let flip = |rect: Rect| widgets::flip_rect(rtl, r, rect);
@@ -565,12 +573,12 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     // the orientation icon floating in the middle of the header.
     // The handoff icon also fits beside the frame controls at the panel minimum.
     // A name keeps clear of the three quick actions on the right.
-    let max_label_width = if is_frame {
-        (w - 202.0).clamp(40.0, 120.0)
-    } else if named.is_some() {
-        (w - 132.0).clamp(40.0, 200.0)
-    } else {
-        92.0
+    let max_label_width = match (is_frame, sel.len(), named) {
+        (true, 1, _) => (w - 202.0).clamp(40.0, 120.0),
+        // Several frames omit the two resize buttons and status icon, but have a wider component button.
+        (true, _, _) => (w - 134.0).clamp(40.0, 120.0),
+        (_, _, Some(_)) => (w - 132.0).clamp(40.0, 200.0),
+        _ => 92.0,
     };
     let elided = is_frame || is_group || named.is_some();
     let shown = if elided { widgets::elide_font(ui, &label, max_label_width, semibold(13.0)) } else { label.clone() };
@@ -605,7 +613,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     if is_group {
         menu_popup(&resp).width(180.0).show(|ui| kind_items(app, ui, false));
     }
-    if is_frame {
+    if is_frame && sel.len() == 1 {
         let sr_ltr = Rect::from_min_size(pos2(lr_ltr.max.x + 2.0, r.center().y - 12.0), vec2(24.0, 24.0));
         let sr = flip(sr_ltr);
         let sresp = ui.interact(sr, ui.scope_id().with("swap_orient"), Sense::click()).tip(tr("Swap orientation"));
@@ -625,24 +633,59 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         if figcraft_engine::devinspect::has_status(doc, sel[0]) {
             crate::section_panel::status_icon(app, ui, doc, sel, flip(fit_ltr.translate(vec2(26.0, 0.0))));
         }
-        let ids: Vec<NodeId> = sel.to_vec();
-        menu_popup(&resp).width(260.0).show(|ui| {
+    }
+    if is_frame {
+        let search_id = ui.scope_id().with("frame_preset_search");
+        let query_id = search_id.with("query");
+        let focus_id = search_id.with("focus");
+        // Opening the menu starts a new search, typed into straight away.
+        if resp.clicked() {
+            ui.data_mut(|d| {
+                d.remove::<String>(query_id);
+                d.insert_temp(focus_id, true);
+            });
+        }
+        // A click into the search field keeps the menu open; its rows close it themselves.
+        let menu = menu_popup(&resp).width(260.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu.show(|ui| {
+            kind_items(app, ui, true);
+            ui.rule();
+            let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
+            let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search presets"));
+            a11y::text(&search, tr("Search presets"), &query);
+            // Asked for until the field has it: the menu's first, measuring pass can't take it.
+            if ui.data(|d| d.get_temp::<bool>(focus_id)).is_some() {
+                if search.has_focus() {
+                    ui.data_mut(|d| d.remove::<bool>(focus_id));
+                } else {
+                    search.request_focus();
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                kind_items(app, ui, true);
-                ui.separator();
                 let mut cat = "";
-                for (c, name, pw, ph) in figcraft_engine::cmd::create::FRAME_PRESETS {
+                let found = figcraft_engine::cmd::create::FRAME_PRESETS
+                    .iter()
+                    .filter(|(c, name, pw, ph)| crate::frame_presets::preset_matches(&query, c, name, *pw, *ph));
+                for (c, name, pw, ph) in found {
                     if *c != cat {
                         cat = c;
-                        ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
+                        ui.caption(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
                     }
                     if menu_item(ui, name, &format!("{}×{}", pw, ph)) {
-                        app.set_props(&ids, json!({"width": pw, "height": ph}));
+                        app.set_props(sel, json!({"width": pw, "height": ph}));
                         ui.close();
                     }
                 }
+                if cat.is_empty() {
+                    let message = tr("No matching presets");
+                    let row = ui.caption(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
+                    a11y::announce(&row, message);
+                }
             });
         });
+        a11y::menu_button(&resp, &label, a11y::menu_open(&resp));
     }
     // Quick actions on the right.
     let mut x = r.max.x - 8.0;
@@ -804,7 +847,6 @@ fn position(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, shown: &Arc<Docu
     ui.add_enabled_ui(!nested, |ui| position_fields(app, ui, doc, sel))
         .response
         .on_disabled_hover_text(tr("Layers in an instance take their position from the main component"));
-    ui.add_space(8.0);
 }
 
 /// What the position fields show of the selection (`None`: mixed), kept like [`in_instance`].
@@ -1136,7 +1178,7 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) 
         let name = pin.name();
         a11y::toggle(&resp, name, on);
         let stroke = if on {
-            Stroke::new(2.0, t.accent)
+            Stroke::new(2.0, crate::theme::accent_mark(&t, t.field))
         } else if resp.hovered() || resp.has_focus() {
             Stroke::new(2.0, t.text)
         } else {
@@ -1240,7 +1282,6 @@ fn arc_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) ->
         let e = field(app, ui, "arcInner", Icon::ArcRatio, tr("Arc ratio"), ratio, "%");
         app.field(&ids, "arcInner", e, |v| json!((v / 100.0).clamp(0.0, 0.99)));
     });
-    ui.add_space(8.0);
     true
 }
 
@@ -1276,7 +1317,6 @@ fn points_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId])
             app.field(&ids, "innerRadius", e, |v| json!((v / 100.0).clamp(0.001, 1.0)));
         }
     });
-    ui.add_space(8.0);
     true
 }
 

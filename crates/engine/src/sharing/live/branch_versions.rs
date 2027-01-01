@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use figcraft_collab::message::{BranchVersionEvent, BranchVersionReq, ClientMsg, SharedVersion};
-use figcraft_collab::{Access, Change, Mode, Replica, diff};
+use figcraft_collab::{Access, Change, Mode, Replica, diff_restoring};
 use figcraft_format::Version;
 
 use super::types::SessionId;
@@ -130,7 +130,11 @@ fn requests(h: &mut KnownHistory, branch: &str, local: &[Version], base: &Replic
                     h.refused.insert(v.id.clone());
                     continue;
                 };
-                let Ok(d) = diff(base, &doc) else { continue };
+                // Restoring diff (the merge-plan pattern): a version holding a layer the base
+                // lacks (kept on the branch through an update-from-main conflict) carries its
+                // token explicitly — zero included — so the server saves the layer under the
+                // branch's identity instead of deriving a fresh one from a tokenless creation.
+                let Ok(d) = diff_restoring(base, &doc) else { continue };
                 h.known.insert(v.id.clone(), (v.name.clone(), v.description.clone()));
                 let version = SharedVersion {
                     id: v.id.clone(),
@@ -148,6 +152,12 @@ fn requests(h: &mut KnownHistory, branch: &str, local: &[Version], base: &Replic
 }
 
 impl Session {
+    /// The session tracks this branch's history across reconnects and after merge or archive.
+    /// A newly shared branch has only its replica until the server confirms its creation.
+    pub(crate) fn live_branch_history_shared(&self, main_uid: u64, id: &str) -> bool {
+        self.live.doc(main_uid).is_some_and(|l| l.branch_histories.contains_key(id) || l.branch_replicas.contains_key(id))
+    }
+
     /// Send what changed in the history of the shared branches of live document `main_uid` since
     /// the server last heard (every frame, like the branches' edits).
     pub(super) fn live_branch_versions_sync(&mut self, main_uid: u64) {

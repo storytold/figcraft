@@ -5,11 +5,12 @@ use super::picker::{FontPick, font_picker};
 #[cfg(test)]
 use super::spacing::{parse_letter_spacing, parse_line_height};
 use super::{Align2, Arc, Color32, CornerRadius, FIELD_H, Icon, Id, Rect, Sense, Stroke, StrokeKind, Tokens, Ui, icons, pos2, regular, tr, vec2};
+use crate::controls::EditorUi as _;
 
 pub(super) fn caption(ui: &mut Ui, s: &str) {
     let t = Tokens::get(ui.ctx());
     ui.add_space(6.0);
-    ui.label(egui::RichText::new(s).font(regular(10.5)).color(t.text_secondary));
+    ui.caption(egui::RichText::new(s).font(regular(10.5)).color(t.text_secondary));
 }
 
 /// A segmented control with short text labels (decoration, case, list…); `tip`s are English keys
@@ -98,14 +99,14 @@ pub(super) fn feature_row(ui: &mut Ui, tag: &str, label: &str, on: Option<bool>,
     let b = Rect::from_min_size(pos2(rect.min.x + 4.0, rect.center().y - 7.0), vec2(14.0, 14.0));
     match on {
         Some(true) => {
-            ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
+            crate::theme::accent_box(ui.painter(), &t, b, CornerRadius::same(3), t.accent);
             icons::paint(ui.painter(), b.shrink(1.5), Icon::Check, t.accent_on);
         }
         Some(false) => {
             ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
         }
         None => {
-            ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
+            crate::theme::accent_box(ui.painter(), &t, b, CornerRadius::same(3), t.accent);
             ui.painter().line_segment([pos2(b.min.x + 3.5, b.center().y), pos2(b.max.x - 3.5, b.center().y)], Stroke::new(1.5, t.accent_on));
         }
     }
@@ -295,7 +296,9 @@ mod tests {
         doc.insert(Node::new(id, NodeKind::Text(td.into()), "t", 10.0, 10.0), page, None).unwrap();
         assert_eq!(target_styles(&doc, &[id], Some((id, 0, 5))).len(), 1);
         assert_eq!(target_styles(&doc, &[id], Some((id, 4, 8))).len(), 2);
-        assert_eq!(target_styles(&doc, &[id], Some((id, 3, 3))).len(), 2);
+        for (caret, size) in [(0, a.font_size), (6, a.font_size), (7, 40.0), (11, 40.0)] {
+            assert_eq!(uniform(&target_styles(&doc, &[id], Some((id, caret, caret))), |s| s.font_size), Some(size));
+        }
         assert_eq!(target_styles(&doc, &[id], None).len(), 2);
     }
 }

@@ -66,7 +66,7 @@ fn overlap(a: Context, b: Context) -> bool {
 fn no_two_commands_share_a_chord_where_both_are_live() {
     for p in PLATFORMS {
         for (i, a) in KEYS.iter().enumerate() {
-            for b in KEYS.iter().skip(i + 1).filter(|b| b.id != a.id && overlap(a.context, b.context)) {
+            for b in KEYS.iter().skip(i + 1).filter(|b| b.id != a.id && overlap(a.context, b.context) && a.scope.overlaps(b.scope)) {
                 for ka in a.keys(p) {
                     for kb in b.keys(p) {
                         assert_ne!(chord(p, ka), chord(p, kb), "{p:?}: `{ka}` ({}) and `{kb}` ({}) collide", a.id, b.id);

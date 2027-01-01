@@ -595,6 +595,18 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
     Some(pix)
 }
 
+/// Composite the pixels over opaque white, as a JPG (which has no alpha) shows them.
+pub fn flatten_over_white(p: &mut Pixmap) {
+    // Premultiplied: white under a pixel adds what its alpha leaves uncovered.
+    for [r, g, b, a] in p.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+        let under = 255 - *a;
+        *r = r.saturating_add(under);
+        *g = g.saturating_add(under);
+        *b = b.saturating_add(under);
+        *a = 255;
+    }
+}
+
 /// Un-premultiply into straight RGBA8 bytes.
 pub fn to_rgba8(p: &Pixmap) -> Vec<u8> {
     let mut out = Vec::with_capacity(p.data().len());

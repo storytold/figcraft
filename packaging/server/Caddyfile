@@ -39,7 +39,7 @@ figcraft.example.com {
 # 	@entry path /app/ /app/index.html /app/embed
 # 	header @entry Cache-Control "no-cache"
 #
-# 	@release_assets path /app/figcraft-web-*.js /app/figcraft-web-*_bg.wasm
+# 	@release_assets path /app/figcraft-web-*.js /app/figcraft-web-*_bg.wasm /app/figcraft-web-*_bg.wasm.bin
 # 	# Defer so a missing asset does not receive the one-year cache header.
 # 	header @release_assets Cache-Control "public, max-age=31536000, immutable" {
 # 		defer

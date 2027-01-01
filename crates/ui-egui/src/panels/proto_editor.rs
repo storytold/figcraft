@@ -4,6 +4,7 @@
 //! set variable values given as expressions. Every edit runs a `proto.action.*` or
 //! `proto.conditional.*` command (one undo step each).
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::proto::{Action, ConditionalBlock, Expr, ExprOp};
 use figcraft_doc::{Document, NodeId, VariableType, VariableValue, Variables};
@@ -56,16 +57,28 @@ pub struct VarSlot {
 
 /// Run `cmd` on the action at `slot` (for every layer edited together), with `extra` params.
 pub fn run_at(app: &mut FigApp, slot: &Slot, cmd: &str, extra: Value) -> Option<Value> {
+    let p = params_at(app, slot, extra);
+    app.run(cmd, p)
+}
+
+/// The params of a command on the action at `slot` (for every layer edited together), with `extra`.
+fn params_at(app: &FigApp, slot: &Slot, extra: Value) -> Value {
     let mut p = json!({"ids": targets_for(app, slot.node), "index": slot.k, "path": slot.path});
     if let (Some(o), Value::Object(x)) = (p.as_object_mut(), extra) {
         o.extend(x);
     }
-    app.run(cmd, p)
+    p
+}
+
+/// The command and params that replace the action at `slot` with `a`.
+pub(crate) fn set_action_command(app: &FigApp, slot: &Slot, a: &Action) -> (&'static str, Value) {
+    ("proto.action.set", params_at(app, slot, json!({ "action": a })))
 }
 
 /// Replace the action at `slot`.
 pub fn set_action(app: &mut FigApp, slot: &Slot, a: Action) {
-    run_at(app, slot, "proto.action.set", json!({ "action": a }));
+    let (cmd, p) = set_action_command(app, slot, &a);
+    app.run(cmd, p);
 }
 
 fn set_condition(app: &mut FigApp, slot: &Slot, block: usize, e: &Expr) {
@@ -120,7 +133,7 @@ fn action_menu(ui: &mut Ui) -> Option<&'static str> {
     let mut picked = None;
     for (i, l) in ACTIONS.iter().enumerate() {
         if GROUPS.contains(&i) {
-            ui.separator();
+            ui.rule();
         }
         if menu_item(ui, tr(l), "") {
             picked = Some(*l);
@@ -309,7 +322,7 @@ fn action_item(app: &mut FigApp, ui: &mut Ui, item: ActionItem<'_, '_>) -> (Rect
                 }
                 if removable {
                     if count > 1 {
-                        ui.separator();
+                        ui.rule();
                     }
                     if menu_item(ui, tr("Remove"), "") {
                         if run_at(app, &slot, "proto.action.remove", json!({})).is_some() {

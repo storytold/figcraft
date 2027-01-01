@@ -1,9 +1,9 @@
 use super::cycles::{contains_itself_error, would_contain_itself};
-use super::diff::{VALUE_FIELDS, binding_group, bindings_of, own_layers, shown_value};
+use super::diff::{VALUE_FIELDS, binding_group, bindings_of, own_layers, same_edges, segment_strokes_differ, shown_value};
 use super::sync::{insert_linked, sync_instance_depth};
 use super::{
-    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeId, NodeKind, Sizing, Value, default_instance_name, default_props, holds_content,
-    is_slot, slot_edited,
+    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeGuid, NodeId, NodeKind, Sizing, Value, default_instance_name, default_props,
+    holds_content, is_slot, slot_edited,
 };
 
 /// Create an instance of `component` under `parent` at `(x, y)` (parent space).
@@ -23,6 +23,8 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     let id = doc.alloc_id();
     let mut root = comp.clone();
     root.id = id;
+    // A new instance is a new layer, not the main: it gets a token of its own (see `NodeGuid`).
+    root.guid = NodeGuid::fresh();
     root.name = default_instance_name(doc, component);
     root.kind = NodeKind::Instance { component, props: start_props(doc, &comp) };
     root.children.clear();
@@ -154,6 +156,9 @@ pub(super) enum Carry {
 
 /// Copy the overridden property groups of `from` onto `to`.
 pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry) {
+    if what != Carry::Geometry {
+        to.overrides = from.overrides.clone();
+    }
     for g in &from.overrides {
         let geo = matches!(g.as_str(), "size" | "position");
         match what {
@@ -163,9 +168,6 @@ pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry) {
             _ => {}
         }
         copy_group(from, to, g);
-    }
-    if what != Carry::Geometry {
-        to.overrides = from.overrides.clone();
     }
 }
 
@@ -206,6 +208,17 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
             to.stroke = from.stroke.clone();
             to.styles.stroke = from.styles.stroke.clone();
         }
+        "segmentStrokes" => {
+            if let (NodeKind::Vector { network: a }, NodeKind::Vector { network: b }) = (&from.kind, &mut to.kind)
+                && same_edges(a, b)
+            {
+                for (src, dst) in a.segments.iter().zip(&mut b.segments) {
+                    dst.stroke = src.stroke;
+                }
+            } else {
+                to.overrides.remove(g);
+            }
+        }
         "effects" => {
             to.effects = from.effects.clone();
             to.styles.effect = from.styles.effect.clone();
@@ -216,7 +229,14 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         }
         "visible" => to.visible = from.visible,
         "locked" => to.locked = from.locked,
-        "name" => to.name = from.name.clone(),
+        "name" => {
+            to.name = from.name.clone();
+            // Whether the name was given by hand goes with it.
+            match from.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY) {
+                Some(v) => to.plugin_data.insert(figcraft_doc::NAMED_BY_HAND_KEY.into(), v.clone()),
+                None => to.plugin_data.remove(figcraft_doc::NAMED_BY_HAND_KEY),
+            };
+        }
         "corners" => to.corners = from.corners,
         "characters" => {
             if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {
@@ -479,6 +499,9 @@ fn drop_scale_overrides(doc: &mut Document, inst: NodeId, shown: &Document) {
             && all_near(&l.stroke.dashes, &src.stroke.dashes)
         {
             drop.push("strokes");
+        }
+        if l.overrides.contains("segmentStrokes") && !segment_strokes_differ(l, src, near) {
+            drop.push("segmentStrokes");
         }
         let mut corners = l.corners;
         corners.radii = src.corners.radii;

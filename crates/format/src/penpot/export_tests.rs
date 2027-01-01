@@ -736,7 +736,7 @@ fn prototype_interactions_and_flows_round_trip() {
         },
     ];
     if let NodeKind::Page { flows, .. } = &mut doc.node_mut(p).unwrap().kind {
-        flows.push(Flow { name: "Main".into(), start: home, description: String::new() });
+        flows.push(Flow { name: "Main".into(), start: home, description: String::new(), formatted: false });
     }
     let (back, e, _) = roundtrip(&doc);
     let items = shape(&e, "Go")["interactions"].as_array().unwrap().clone();

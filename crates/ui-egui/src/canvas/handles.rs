@@ -16,6 +16,9 @@ use crate::{FigApp, RightTab};
 
 pub(crate) const PINK: Color32 = Color32::from_rgb(0xF2, 0x48, 0x8C);
 
+/// The outline of a progressive blur's filled end: heavier than its hollow start's.
+const BLUR_END_EDGE: f32 = 2.5;
+
 pub(crate) fn pink_label(painter: &egui::Painter, label: String, center: Pos2) {
     let galley = painter.layout_no_wrap(label, semibold(10.0), Color32::WHITE);
     let rect = Rect::from_center_size(center, galley.size() + vec2(8.0, 4.0));
@@ -623,8 +626,11 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         // The start is hollow (least blur), the end filled (most blur by default).
         painter.circle_filled(a, 5.0, Color32::WHITE);
         painter.circle_stroke(a, 5.0, Stroke::new(1.5, crate::theme::canvas_accent(painter.ctx())));
-        painter.circle_filled(b, 5.0, crate::theme::canvas_accent(painter.ctx()));
-        painter.circle_stroke(b, 5.0, Stroke::new(1.5, Color32::WHITE));
+        // Filled apart from the hollow start's white, whatever the accent, and with a heavier
+        // edge, so the two ends differ by more than colour (a near-white accent fills it close
+        // to white).
+        painter.circle_filled(b, 5.0, crate::theme::selected_point(crate::theme::canvas_accent(painter.ctx())));
+        painter.circle_stroke(b, 5.0, Stroke::new(BLUR_END_EDGE, Color32::WHITE));
         return;
     }
     if let Some((id, _, _, img, r)) = crop_target(app) {
@@ -727,6 +733,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
             {
                 ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 if pressed {
+                    crate::colorpicker::flush_pending_stop_edits(app, ctx);
                     let _ = app.session.begin_interaction("Edit gradient");
                     ctx.data_mut(|d| d.insert_temp(drag_id(), Drag::Gradient { id, fills, index, which }));
                 }
@@ -743,6 +750,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         }
         ctx.set_cursor_icon(if stop_hit.is_some() { egui::CursorIcon::Grab } else { egui::CursorIcon::Copy });
         if pressed {
+            crate::colorpicker::flush_pending_stop_edits(app, ctx);
             let stop = match stop_hit {
                 Some(i) => {
                     let _ = app.session.begin_interaction("Edit gradient");
@@ -750,11 +758,12 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
                 }
                 None => {
                     let pos01 = t.map(|(t, _)| t).unwrap_or(0.5) as f32;
-                    let mut g2 = g.clone();
-                    g2.stops.push(figcraft_color::ColorStop { position: pos01, color: g.sample(pos01) });
+                    let mut g2 = gradient_target(app).map_or_else(|| g.clone(), |(_, _, _, fresh)| fresh);
+                    let new_idx = g2.stops.len();
+                    g2.stops.push(figcraft_color::ColorStop { position: pos01, color: g2.sample(pos01) });
                     let _ = app.session.begin_interaction("Add gradient stop");
                     set_gradient(app, id, fills, index, g2);
-                    g.stops.len()
+                    new_idx
                 }
             };
             ctx.data_mut(|d| d.insert_temp(crate::colorpicker::stop_id(), stop));

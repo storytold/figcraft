@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 fn main() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
+    let dir = std::path::Path::new("../../contributors");
     let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
         serde_json::from_str::<Value>(t).map_err(|e| e.to_string())
     })
@@ -57,7 +57,7 @@ fn locales() -> String {
         // A regional catalog ("es-419") overlays its language's ("es"), if there is one.
         let parent = code.split_once('-').and_then(|(base, _)| langs.iter().position(|(c, ..)| c == base)).unwrap_or(0);
         let mut raw = Vec::new();
-        for name in ["ui", "commands", "menu"] {
+        for name in ["ui", "commands", "menu", "engine"] {
             table(&mut raw, path, t.get(name));
         }
         let packed_path = out_dir.join(format!("locale-{code}.br"));

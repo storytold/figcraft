@@ -1016,6 +1016,10 @@ pub struct Flow {
     pub start: NodeId,
     #[serde(default)]
     pub description: String,
+    /// The description is Markdown (bold, italics, lists, links), shown formatted when presenting;
+    /// otherwise, as in files from before it could be, it shows exactly as written.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub formatted: bool,
 }
 
 /// How the prototype device is held.

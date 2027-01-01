@@ -366,3 +366,46 @@ fn wrapping_errors_name_the_command_that_was_run() {
     let err = s.execute("object.wrapInSection", &json!({"ids": [inner, r]})).unwrap_err().to_string();
     assert!(err.contains("`object.wrapInSection`"), "{err}");
 }
+
+#[test]
+fn imported_svg_group_matches_converting_the_frame() {
+    use base64::Engine as _;
+
+    let mut s = Session::new();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect x="15" y="8" width="30" height="20"/></svg>"#;
+    let import = json!({"data": base64::engine::general_purpose::STANDARD.encode(svg), "name": "Mark.svg", "x": 200, "y": 150, "center": true});
+    let frame = id(ex(&mut s, "file.import", import.clone()));
+    assert_eq!(kind(&s, frame), NodeKind::Frame);
+    let child = s.doc().unwrap().get(frame).unwrap().children[0];
+    let placed = page_box(&s, child);
+    ex(&mut s, "object.convertToGroup", json!({"ids": [frame]}));
+
+    ex(&mut s, "pref.importAssetsAsGroups", json!({"on": true}));
+    // Reload saved preferences before importing again.
+    s.prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(s.prefs.import_assets_as_groups);
+    let group = id(ex(&mut s, "file.import", import));
+    let root = s.doc().unwrap().get(group).unwrap();
+    assert_eq!(root.kind, NodeKind::Group);
+    assert_eq!(root.name, "Mark");
+    assert!(!root.clip);
+    assert_eq!(page_box(&s, group), page_box(&s, frame));
+    assert_eq!(page_box(&s, root.children[0]), placed);
+
+    let replaced = ex(&mut s, "edit.pasteReplace", json!({"svg": svg, "ids": [group]}));
+    let pasted = id_of(&replaced["ids"][0]).unwrap();
+    assert_eq!(kind(&s, pasted), NodeKind::Group);
+    assert_eq!(page_box(&s, pasted), page_box(&s, frame));
+}
+
+#[test]
+fn empty_svg_keeps_its_frame_when_importing_as_groups() {
+    use base64::Engine as _;
+
+    let mut s = Session::new();
+    ex(&mut s, "pref.importAssetsAsGroups", json!({"on": true}));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#;
+    let data = base64::engine::general_purpose::STANDARD.encode(svg);
+    let empty = id(ex(&mut s, "file.import", json!({"data": data, "name": "Empty.svg"})));
+    assert_eq!(kind(&s, empty), NodeKind::Frame);
+}

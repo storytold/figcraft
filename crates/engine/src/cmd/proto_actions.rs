@@ -334,8 +334,11 @@ fn edit(cmd: &str, s: &mut Session, p: &Value, f: impl Fn(&mut Vec<Action>) -> R
         if actions.is_empty() {
             return Err(bad(cmd, "an interaction needs an action: remove the interaction instead"));
         }
-        if let Some(it) = s.doc_mut()?.get_mut(i)?.interactions.get_mut(k) {
+        let start = super::proto::new_flow_start(s.doc()?, i, &actions);
+        let doc = s.doc_mut()?;
+        if let Some(it) = doc.get_mut(i)?.interactions.get_mut(k) {
             it.actions = actions;
+            super::proto::start_first_flow(doc, start)?;
         }
         out = Some(r);
     }

@@ -96,7 +96,6 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) ->
             move_to(app, row.id, target);
         }
     }
-    ui.add_space(8.0);
     true
 }
 

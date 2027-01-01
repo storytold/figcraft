@@ -81,6 +81,7 @@ pub(super) fn view_at(c: (f64, f64), scale: f64, w: u32, h: u32) -> View {
 
 pub(super) fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Job {
     Job {
+        scale_hint: None,
         doc: doc.clone(),
         page,
         view,
@@ -760,6 +761,30 @@ fn an_edit_while_drawing_shows_in_what_comes() {
     let edited = job(&s.ds().unwrap().doc, page, uid, v);
     let (d, _) = stepped(&mut r, &edited);
     assert!(close_pixels(&d.expect("drawn"), &render_now(&edited).unwrap()), "the edit shows");
+}
+
+#[test]
+fn an_offscreen_scale_while_drawing_updates_geometry_on_the_same_frame() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let ids = [-1000, 1000].map(|x| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+        id_of(&made["id"]).unwrap()
+    });
+    // Only the selection box crosses the view, both before and after scaling about its centre.
+    let ds = s.ds().unwrap();
+    let before = job(&ds.doc, ds.page, ds.uid, view_at((10.0, 10.0), 1.0, 200, 200));
+    let mut r = Renders::default();
+    assert!(matches!(r.refine_for(&before, 0.0, None), Refined::More));
+    let hint = figcraft_engine::tools::ScaleHint { gesture: 1, factor: 2.0, pivot: [10.0, 10.0] };
+    s.execute("transform.scale", &json!({"ids": ids, "factor": hint.factor, "cx": hint.pivot[0], "cy": hint.pivot[1]})).unwrap();
+    let scaled = Job { doc: s.ds().unwrap().doc.clone(), scale_hint: Some(hint), ..before.clone() };
+    let (d, _) = stepped(&mut r, &scaled);
+    let d = d.expect("completed banded render");
+    assert_eq!(d.frame, 1, "the original banded image was reused");
+    assert!(same_pixels(&d, &render_now(&before).unwrap()));
+    assert!(Arc::ptr_eq(&d.doc, &scaled.doc));
+    assert_eq!(d.scale_hint, scaled.scale_hint);
 }
 
 #[test]

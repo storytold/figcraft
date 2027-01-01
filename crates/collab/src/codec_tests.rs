@@ -10,7 +10,7 @@ use crate::message::{
     Peer, PluginEntry, PluginReads, PluginReply, PluginReq, Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION,
     WeekActions, client_version, decode, decode_json, encode, encode_json, plugin_reads, reads_plugin_hosts,
 };
-use crate::message::{NO_PLUGIN_RATINGS, PLUGIN_RATINGS, PluginRating, reads_plugin_ratings};
+use crate::message::{NO_PLUGIN_RATINGS, PLUGIN_INSTALLS, PLUGIN_RATINGS, PluginRating, reads_plugin_ratings};
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
 
@@ -143,7 +143,7 @@ fn plugin_ratings_go_only_to_clients_that_read_them() {
     assert_eq!(PluginReply::Removed(Vec::new()).listing(), None);
     assert_eq!(rating.average(), Some(3.5));
     assert_eq!(PluginRating::default().average(), None);
-    assert_eq!(plugin_reads(&client_version()), PluginReads::Ratings);
+    assert!(plugin_reads(&client_version()) >= PluginReads::Ratings);
     assert!(
         reads_plugin_ratings(&client_version()) && !reads_plugin_ratings(&format!("0.20.0 plugin-hosts {PLUGIN_RATINGS}")),
         "only beside the team libraries"
@@ -155,6 +155,42 @@ fn plugin_ratings_go_only_to_clients_that_read_them() {
     assert_eq!(rate.unshown_by(PluginReads::TeamLibraries), Some(NO_PLUGIN_RATINGS));
     assert_eq!(PluginReq::ClearRatings { id: String::new() }.unshown_by(PluginReads::Hosts), Some(NO_PLUGIN_RATINGS));
     assert_eq!(rate.unshown_by(PluginReads::Ratings), None);
+}
+
+/// Install counts go only to clients that read them, beside the entry as ratings are: a count never
+/// changes the older answers' bytes, a client reads a counted bundle or listing as entries carrying
+/// their counts, and a counted answer handed to an older client falls back to what it reads.
+#[test]
+fn plugin_install_counts_go_only_to_clients_that_read_them() {
+    let entry = PluginEntry { id: "org.example.p".into(), version: "1.0.0".into(), hosts: vec!["api.example.org".into()], ..PluginEntry::default() };
+    let counted = PluginEntry { installs: Some(2), ..entry.clone() };
+    let rating = PluginRating { count: 1, stars: 5 };
+    let wire = |r: &PluginReply| encode(&ServerMsg::Plugins(Box::new(r.clone()))).unwrap();
+    let back = |r: &PluginReply| match decode::<ServerMsg>(&wire(r), 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("{other:?}"),
+    };
+    let bundle = PluginReply::Bundle { entry: counted.clone(), bundle: vec![7] };
+    let uncounted = PluginReply::BundleWithTeamLibraries { entry: entry.clone(), bundle: vec![7] };
+    assert_eq!(wire(&bundle.clone().for_client(PluginReads::Ratings)), wire(&uncounted), "the older answer's bytes");
+    // A reader of counts gets them with a bundle and in a listing.
+    let sent = bundle.clone().for_client(PluginReads::Installs);
+    assert_eq!(sent, PluginReply::BundleWithInstalls { entry: counted.clone(), installs: 2, bundle: vec![7] });
+    assert_eq!(back(&sent).plain(), bundle);
+    let listed = PluginReply::ListWithInstalls(vec![(entry.clone(), rating, 2)]);
+    assert_eq!(listed.clone().for_client(PluginReads::Installs), listed);
+    assert_eq!(back(&listed).listing(), Some((vec![PluginEntry { rating: Some(rating), ..counted }], true)));
+    // Older readers get what they read, without counts; a bundle without a count goes as before.
+    assert_eq!(listed.clone().for_client(PluginReads::Ratings), PluginReply::ListWithRatings(vec![(entry.clone(), rating)]));
+    assert_eq!(listed.for_client(PluginReads::Hosts), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(PluginReply::Bundle { entry, bundle: vec![7] }.for_client(PluginReads::Installs), uncounted);
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(PluginReads::Installs), PluginReply::ReadyWithRatings { publisher: true });
+    assert_eq!(plugin_reads(&client_version()), PluginReads::Installs);
+    assert_eq!(
+        plugin_reads(&format!("0.21.0 plugin-hosts plugin-team-libraries {PLUGIN_INSTALLS}")),
+        PluginReads::TeamLibraries,
+        "only beside the ratings"
+    );
 }
 
 #[test]
@@ -169,6 +205,8 @@ fn legacy_welcome_without_secret_preserves_access_and_snapshot() {
             peers: vec![],
             access,
             secret: 0,
+            guid_capable: false,
+            repeat_capable: false,
         };
         let mut legacy = encode(&welcome).unwrap();
         assert_eq!(legacy.pop(), Some(0), "omit only the final reconnect secret");
@@ -182,6 +220,21 @@ fn legacy_welcome_without_secret_preserves_access_and_snapshot() {
         legacy[0] = WIRE_VERSION + 1;
         assert!(crate::message::decode_server(&legacy, usize::MAX).is_err(), "keep the wire version check");
     }
+}
+
+/// A welcome to a client that reads layer tokens but not repeats (or from a server older than
+/// repeats) ends at the token flag: it still reads, as not reading repeats.
+#[test]
+fn a_welcome_without_the_repeat_flag_reads_as_not_reading_repeats() {
+    let Some(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, .. }) =
+        samples().1.into_iter().find(|m| matches!(m, ServerMsg::Welcome { .. }))
+    else {
+        panic!("no welcome sample")
+    };
+    let welcome =
+        ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable: true, repeat_capable: false };
+    let bytes = encode(&welcome).unwrap();
+    assert_eq!(crate::message::decode_server(&bytes, bytes.len()).unwrap(), welcome);
 }
 
 #[test]
@@ -267,6 +320,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ClientMsg::Plugins(PluginReq::Unpublish { id: "org.example.p".into(), version: None }),
         ClientMsg::Plugins(PluginReq::PublishWithHosts { bundle: vec![b'F', b'C'] }),
         ClientMsg::Plugins(PluginReq::PublishWithTeamLibraries { bundle: vec![b'F', b'C'] }),
+        ClientMsg::Plugins(PluginReq::Received { id: "org.example.p".into() }),
         ClientMsg::OpenHosting(OpenHosting { protocol: PROTOCOL, client_version: "0.3.2 hosting".into(), file: "f".into(), owner: "o".into() }),
         ClientMsg::Admin(Admin::Rename { file: "f".into(), name: "Café 2".into() }),
         ClientMsg::Admin(Admin::Listing),
@@ -303,6 +357,8 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             peers: vec![peer.clone()],
             access: Access::Edit,
             secret: 0x5EC2E7,
+            guid_capable: true,
+            repeat_capable: true,
         },
         ServerMsg::Welcome {
             session: 77,
@@ -313,6 +369,8 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             peers: vec![],
             access: Access::View,
             secret: 1,
+            guid_capable: true,
+            repeat_capable: true,
         },
         ServerMsg::Changes(Accepted { seq: 11, author: 4, batch_id: 2, changes: vec![set.clone(), Change::Delete { id: NodeId(5) }] }),
         ServerMsg::Reject { batch_id: 3, reason: "no".into(), fixes: vec![set] },
@@ -379,8 +437,12 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         })),
         ServerMsg::Plugins(Box::new(PluginReply::PublishedWithTeamLibraries(PluginEntry {
             team_libraries: vec![TeamLibrary { server: "ws://h:1/".into(), file: Some("f".into()) }],
-            ..entry
+            ..entry.clone()
         }))),
+        ServerMsg::Plugins(Box::new(PluginReply::ListWithInstalls(vec![(entry.clone(), PluginRating { count: 1, stars: 4 }, 12)]))),
+        ServerMsg::Plugins(Box::new(PluginReply::BundleWithInstalls { entry, installs: 3, bundle: vec![4] })),
+        ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: Some(7) })),
+        ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: None })),
         ServerMsg::Plugins(Box::new(PluginReply::Removed(vec!["1.0.0".into()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Failed { reason: "no".into() })),
         ServerMsg::Admin(Box::new(AdminReply::Hosted {

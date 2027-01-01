@@ -5,7 +5,7 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, Pos2, vec2};
 use figcraft_doc::{BoardItem, NodeId, Stamp};
-use figcraft_engine::board::{Emote, EmoteBurst};
+use figcraft_engine::board::{EMOTE_GAP, Emote, EmoteBurst};
 use serde_json::json;
 
 use crate::board_ui_tests::board;
@@ -122,6 +122,169 @@ fn letting_go_over_an_emote_plays_it_and_leaves_the_board_as_it_was() {
     let ds = u.app.session.ds().unwrap();
     assert_eq!(ds.emotes.iter().map(|b| b.emote).collect::<Vec<_>>(), [Emote::Heart]);
     assert!(std::sync::Arc::ptr_eq(&ds.doc, &doc) && undo_steps(&u) == steps, "an emote is no edit");
+}
+
+/// Let a stream's gap pass, on the wall clock (the command's cap) and the input clock (the stream's
+/// schedule).
+fn wait_gap(u: &mut Ui) {
+    std::thread::sleep(std::time::Duration::from_secs_f64(EMOTE_GAP));
+    let now = u.ctx.input(|i| i.time);
+    u.advance_clock(now + EMOTE_GAP);
+}
+
+/// The wheel opened at `at` and the heart emote pressed and held: a stream has started.
+fn start_stream(u: &mut Ui, at: Pos2) {
+    point(u, at);
+    tap(u, KEY);
+    u.button(at - vec2(0.0, 50.0), true);
+    assert!(!crate::stamp_wheel::open(&u.app) && u.app.canvas.emote_stream.is_some());
+}
+
+fn emote_count(u: &Ui) -> usize {
+    u.app.session.ds().unwrap().emotes.len()
+}
+
+#[test]
+fn an_emote_clicked_streams_from_the_pointer_until_the_button_goes_up() {
+    let (mut u, _, at) = board_with_sticky();
+    let (steps, doc) = (undo_steps(&u), u.app.session.ds().unwrap().doc.clone());
+    start_stream(&mut u, at);
+    let mut want = vec![u.app.to_page(at)];
+    // Held, moving right.
+    for k in 1..=3 {
+        wait_gap(&mut u);
+        let p = at + vec2(40.0 * k as f32, 0.0);
+        point(&mut u, p);
+        want.push(u.app.to_page(p));
+    }
+    let got: Vec<_> = u.app.session.ds().unwrap().emotes.iter().map(|b| (b.emote, b.x, b.y)).collect();
+    assert_eq!(got.len(), want.len(), "a burst where it was picked, then one per gap at the pointer: {got:?}");
+    for ((e, x, y), w) in got.iter().zip(&want) {
+        assert!(*e == Emote::Heart && (x - w.x).abs() < 1e-6 && (y - w.y).abs() < 1e-6, "{got:?} follows {want:?}");
+    }
+    // Let go: no more.
+    let end = at + vec2(120.0, 0.0);
+    u.button(end, false);
+    wait_gap(&mut u);
+    point(&mut u, end + vec2(10.0, 0.0));
+    assert_eq!(emote_count(&u), want.len(), "letting go stops it");
+    assert!(std::sync::Arc::ptr_eq(&u.app.session.ds().unwrap().doc, &doc) && undo_steps(&u) == steps, "the drag edited nothing");
+}
+
+#[test]
+fn a_stream_sends_nothing_until_its_next_burst_is_due() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    let journal = u.app.session.journal.clone();
+    // The command would play again (the wall clock has passed the gap), but the stream's schedule
+    // hasn't: these frames send nothing.
+    std::thread::sleep(std::time::Duration::from_secs_f64(EMOTE_GAP));
+    for k in 1..=3 {
+        point(&mut u, at + vec2(5.0 * k as f32, 0.0));
+    }
+    assert_eq!(emote_count(&u), 1);
+    assert!(u.app.session.journal == journal, "no commands between bursts");
+    wait_gap(&mut u);
+    point(&mut u, at + vec2(30.0, 0.0));
+    assert_eq!(emote_count(&u), 2, "then one when it's due");
+}
+
+#[test]
+fn a_stream_the_command_holds_back_waits_for_the_commands_cap() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    // The stream's clock passes the gap while the command's (the wall clock) hasn't: the try is
+    // held back, and the stream waits for the rest of the command's gap rather than every frame.
+    let now = u.ctx.input(|i| i.time);
+    u.advance_clock(now + EMOTE_GAP);
+    point(&mut u, at + vec2(10.0, 0.0));
+    let journal = u.app.session.journal.clone();
+    for k in 2..=4 {
+        point(&mut u, at + vec2(10.0 * k as f32, 0.0));
+    }
+    assert_eq!(emote_count(&u), 1);
+    assert!(u.app.session.journal == journal, "no tries until the command's gap is over");
+    wait_gap(&mut u);
+    point(&mut u, at + vec2(50.0, 0.0));
+    assert_eq!(emote_count(&u), 2, "then it plays");
+}
+
+#[test]
+fn a_wheel_click_let_go_in_its_frame_streams_nothing_into_the_next_press() {
+    let (mut u, _, at) = board_with_sticky();
+    point(&mut u, at);
+    tap(&mut u, KEY);
+    // The emote pressed and let go within one frame, then an unrelated press.
+    let on = at - vec2(0.0, 50.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(on), button(on, true), button(on, false)]);
+    assert_eq!(emote_count(&u), 1, "the click plays it once");
+    // (egui may hand the release to the next frame, ahead of that frame's own events.)
+    let elsewhere = at + vec2(200.0, 0.0);
+    u.button(elsewhere, true);
+    wait_gap(&mut u);
+    point(&mut u, elsewhere + vec2(10.0, 0.0));
+    assert!(u.app.canvas.emote_stream.is_none());
+    assert_eq!(emote_count(&u), 1, "the new press streams nothing");
+}
+
+#[test]
+fn a_release_and_press_in_one_frame_ends_the_stream() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    let p = at + vec2(60.0, 0.0);
+    let button = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(p), button(false), button(true)]);
+    assert!(u.app.canvas.emote_stream.is_none(), "the press that picked it is over");
+    wait_gap(&mut u);
+    point(&mut u, p + vec2(10.0, 0.0));
+    assert_eq!(emote_count(&u), 1, "the new press streams nothing");
+}
+
+#[test]
+fn the_canvas_has_the_pointer_in_the_frame_a_stream_ends() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    let p = at + vec2(60.0, 0.0);
+    point(&mut u, p);
+    assert_ne!(u.app.canvas.last_pointer, Some(u.app.to_page(p)), "the stream has the pointer while it lasts");
+    let q = p + vec2(20.0, 0.0);
+    u.button(q, false);
+    assert_eq!(u.app.canvas.last_pointer, Some(u.app.to_page(q)), "the frame it ends in already reaches the canvas");
+}
+
+#[test]
+fn a_press_on_an_emote_that_moves_on_in_its_frame_streams_that_emote() {
+    let (mut u, _, at) = board_with_sticky();
+    point(&mut u, at);
+    tap(&mut u, KEY);
+    // Pressed on the heart, and in the same frame moved over the first stamp.
+    let (heart, stamp) = (at - vec2(0.0, 50.0), at - vec2(0.0, 100.0));
+    let press = Event::PointerButton { pos: heart, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(heart), press, Event::PointerMoved(stamp)]);
+    assert!(stamps(&u).is_empty(), "no stamp placed");
+    assert!(u.app.canvas.emote_stream.is_some(), "the heart streams");
+    wait_gap(&mut u);
+    let p = stamp + vec2(10.0, 0.0);
+    point(&mut u, p);
+    let want = u.app.to_page(p);
+    let bursts: Vec<_> = u.app.session.ds().unwrap().emotes.iter().map(|b| (b.emote, b.x, b.y)).collect();
+    assert_eq!(bursts.len(), 2, "{bursts:?}");
+    assert!(bursts.iter().all(|b| b.0 == Emote::Heart), "{bursts:?}");
+    assert!((bursts[1].1 - want.x).abs() < 1e-6 && (bursts[1].2 - want.y).abs() < 1e-6, "at the pointer: {bursts:?}");
+}
+
+#[test]
+fn losing_the_window_focus_ends_the_stream() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    // The button goes up in another window: this one never hears the release.
+    u.frame(vec![Event::WindowFocused(false)]);
+    u.frame(vec![Event::WindowFocused(true)]);
+    wait_gap(&mut u);
+    point(&mut u, at + vec2(20.0, 0.0));
+    assert!(u.app.canvas.emote_stream.is_none());
+    assert_eq!(emote_count(&u), 1, "no bursts after the focus went");
 }
 
 #[test]

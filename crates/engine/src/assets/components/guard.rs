@@ -1,3 +1,5 @@
+use figcraft_doc::AutoLayout;
+
 use super::diff::geometry_derived;
 use super::rebase::rebase_instance;
 use super::variants::instance_issues;
@@ -204,7 +206,8 @@ pub fn check_override_edit(before: &Document, after: &Document) -> Result<(), St
 /// auto layout of an instance or a layer in one but its padding, gap and alignment, or the
 /// position (rotation too), constraints or place in auto layout (absolute, grid cell) of a layer
 /// inside an instance (its size and resizing are overrides). `None` when the edit is fine, also
-/// when the main changed the same way in this edit (a library update).
+/// when the main changed the same way in this edit (a library update). A grid's fixed tracks may
+/// grow with the instance.
 pub fn refused_override(before: &Document, after: &Document, id: NodeId) -> Option<&'static str> {
     let (n, b) = (after.node(id)?, before.node(id)?);
     if after.is_remote(id) || n.source != b.source || owning_instance(before, id).is_none() || owning_instance(after, id).is_none() {
@@ -229,7 +232,9 @@ pub fn refused_override(before: &Document, after: &Document, id: NodeId) -> Opti
     if mode(n) != mode(b) && mode(ma) == mode(mb) {
         return Some("The auto layout direction");
     }
-    if settings(n) != settings(b) && settings(ma) == settings(mb) {
+    let grown = crate::cmd::styles::scale_of(after, id) / crate::cmd::styles::scale_of(before, id);
+    let unscaled = settings(n).map(|l| with_tracks_before(l, b, grown));
+    if unscaled != settings(b) && settings(ma) == settings(mb) {
         return Some("This auto layout setting");
     }
     if !inside_instance(after, id) || !inside_instance(before, id) {
@@ -245,4 +250,16 @@ pub fn refused_override(before: &Document, after: &Document, id: NodeId) -> Opti
         return Some("A layer's place in auto layout");
     }
     None
+}
+
+/// `layout` with the fixed tracks that only grew by `grown` since layer `was` back at their size there.
+fn with_tracks_before(mut layout: AutoLayout, was: &Node, grown: f64) -> AutoLayout {
+    let Some(old) = was.layout.as_ref().filter(|_| grown != 1.0) else { return layout };
+    let columns = layout.column_tracks.iter_mut().zip(&old.column_tracks);
+    for (track, old) in columns.chain(layout.row_tracks.iter_mut().zip(&old.row_tracks)) {
+        if track.sizing == Sizing::Fixed && (track.value - old.value * grown).abs() <= 1e-9 * track.value.abs() {
+            track.value = old.value;
+        }
+    }
+    layout
 }

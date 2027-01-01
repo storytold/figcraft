@@ -2,6 +2,7 @@ use super::{
     Arc, CJK_CHANGES, FigApp, LEFT_PANEL, MobilePanel, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TOAST_SECS, ToastClock, Value, a11y, cjk, i18n, icons,
     json, repaint_in, theme,
 };
+use crate::controls::EditorUi as _;
 
 impl FigApp {
     /// Show what `command params` would do on the canvas as a live preview (`text.preview`) while
@@ -65,6 +66,7 @@ impl FigApp {
     pub fn picker_control(&mut self, target: crate::colorpicker::PickerTarget, response: &egui::Response) {
         self.refresh_picker_control(&target, response);
         if response.clicked() {
+            crate::colorpicker::flush_pending_edits(self, &response.ctx);
             self.toggle_picker(target, Some(response.rect));
             if self.ui.picker.is_some() {
                 self.ui.picker_button_id = Some(response.id);
@@ -93,6 +95,7 @@ impl FigApp {
             Some(
                 crate::colorpicker::PickerTarget::Paint { .. }
                     | crate::colorpicker::PickerTarget::Effect { .. }
+                    | crate::colorpicker::PickerTarget::Grid { .. }
                     | crate::colorpicker::PickerTarget::TextRange { .. }
                     | crate::colorpicker::PickerTarget::SelectionColor { .. }
             )
@@ -100,21 +103,21 @@ impl FigApp {
         if !edits_selection {
             return false;
         }
-        // The picker draws after the canvas, so its card comes from the previous frame.
-        let card = self.ui.picker_popover.as_ref();
+        // The picker draws after the canvas, so its cards come from the previous frame.
+        let cards: [Option<&crate::popover::Popover>; 2] = [self.ui.picker_popover.as_ref(), self.ui.stop_picker_popover.as_ref()];
+        let is_header_drag = |id| cards.iter().flatten().any(|c| c.header_drag_id() == id);
+        let in_any_card = |p| cards.iter().flatten().any(|c| c.rect.contains(p));
+        let rect_in_any_card = |r| cards.iter().flatten().any(|c| c.rect.contains_rect(r));
         // A drag changes the colour live; a press alone does not. Buttons, menus, swatches and the
         // paint-type switches are clicks and must not hide the selection while held (they used to,
         // which flickered it). Dragging the card by its header moves the popover, not the colour.
-        let header_drag = card.map(|c| c.header_drag_id());
-        let dragging = ctx.dragged_id().is_some_and(|id| header_drag != Some(id))
-            && ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(|p| card.is_some_and(|c| c.rect.contains(p))));
+        let dragging = ctx.dragged_id().is_some_and(|id| !is_header_drag(id))
+            && ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(in_any_card));
         // A value field keeps the keyboard after its click: hide until focus leaves the picker.
         // Only a text edit counts: every clicked control takes focus in egui, and a focused
         // palette square or swatch must not keep the selection hidden after the drag.
-        let typing = ctx.text_edit_focused()
-            && ctx
-                .memory(|m| m.focused())
-                .is_some_and(|id| ctx.read_response(id).is_some_and(|r| card.is_some_and(|c| c.rect.contains_rect(r.rect))));
+        let typing =
+            ctx.text_edit_focused() && ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_some_and(|r| rect_in_any_card(r.rect)));
         dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(self, ctx)
     }
 
@@ -214,8 +217,28 @@ impl FigApp {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());
+        self.toast_as(msg.into(), None);
+    }
+
+    /// Toast engine error `e` in the UI language ([`i18n::engine_error`]); the notifications the
+    /// control channel reads keep the engine's English.
+    pub fn toast_engine(&mut self, e: &figcraft_engine::EngineError) {
+        self.toast_translated(i18n::engine_error(e), e.to_string());
+    }
+
+    /// Toast an engine refusal's reason `why` (its English, as [`figcraft_engine::MESSAGES`] has
+    /// it) in the UI language ([`i18n::engine_reason`]); the notifications keep the English.
+    pub(crate) fn toast_reason(&mut self, why: &str) {
+        self.toast_translated(i18n::engine_reason(why).to_owned(), why.to_owned());
+    }
+
+    fn toast_translated(&mut self, shown: String, english: String) {
+        let english = (shown != english).then_some(english);
+        self.toast_as(shown, english);
+    }
+
+    fn toast_as(&mut self, msg: String, english: Option<String>) {
+        self.ui.notices.push_translated(&msg, english.as_deref(), figcraft_engine::cmd::comment::now_secs());
         self.ui.toast = Some((msg, ToastClock::Raised));
     }
 
@@ -299,7 +322,14 @@ impl FigApp {
         let resp = ui.interact(rect, id, egui::Sense::CLICK | egui::Sense::DRAG);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            ui.painter().vline(x, rows, egui::Stroke::new(2.0, theme::ACCENT));
+            ui.painter().vline(
+                x,
+                rows,
+                egui::Stroke::new(2.0, {
+                    let t = theme::Tokens::get(ui.ctx());
+                    theme::accent_over(&t, t.panel)
+                }),
+            );
         }
         if resp.double_clicked() {
             return Some(PANEL_DEFAULT);
@@ -372,7 +402,6 @@ impl FigApp {
 
     /// A narrow window's two buttons for the side panels (touch-sized); the open one closes again.
     pub(super) fn mobile_buttons(&mut self, ctx: &egui::Context, at: egui::Pos2) {
-        use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);
         egui::Area::new(egui::Id::unique("mobile_panel_buttons")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
             for (side, icon, name) in
@@ -380,9 +409,16 @@ impl FigApp {
             {
                 let open = self.ui.mobile_panel == Some(side);
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                let resp = resp.tip(name);
-                let fill = if open { t.accent } else { t.panel };
-                ui.painter().rect(r, 8.0, fill, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                let resp = resp.on_hover_text(name);
+                a11y::toggle(&resp, name, open);
+                // Open: the accent fill and a heavier edge that reads on the panel, so the state shows
+                // even when the accent is the panel's own colour.
+                let (fill, edge) = if open {
+                    (t.accent, egui::Stroke::new(2.0, theme::accent_over(&t, t.panel)))
+                } else {
+                    (t.panel, egui::Stroke::new(1.0, t.border))
+                };
+                ui.painter().rect(r, 8.0, fill, edge, egui::StrokeKind::Inside);
                 icons::paint(ui.painter(), r.shrink(10.0), icon, if open { t.accent_on } else { t.icon });
                 if resp.clicked() {
                     if side == MobilePanel::Left && !open {
@@ -396,11 +432,32 @@ impl FigApp {
         });
     }
 
+    /// What the navigation bar, when `docked`, leaves of `room` for the side panels and the canvas.
+    /// Worked out before the bar draws, so it keeps clear of the toolbar as the panels do.
+    pub(super) fn beside_rail(room: egui::Rect, docked: bool, mirrored: bool) -> egui::Rect {
+        match (docked, mirrored) {
+            (false, _) => room,
+            (true, false) => room.with_min_x(room.min.x + crate::layers::RAIL_WIDTH),
+            (true, true) => room.with_max_x(room.max.x - crate::layers::RAIL_WIDTH),
+        }
+    }
+
+    /// The navigation bar in its place at the window's edge (`side`), its controls clear of what
+    /// the `toolbar` covers.
+    pub(super) fn docked_rail(&mut self, ui: &mut egui::Ui, side: egui::Panel, toolbar: Option<egui::Rect>) {
+        let t = theme::Tokens::get(ui.ctx());
+        side.exact_size(crate::layers::RAIL_WIDTH).resizable(false).frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
+            a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
+            self.above_toolbar(ui, toolbar, crate::layers::rail);
+        });
+    }
+
     /// The navigation bar when it hides itself (`view.autoHideNavBar`): it comes out over the layers
     /// panel (the canvas keeps its width) when the pointer reaches the window's edge in `room`, and
     /// stays while the pointer is on it, the main menu it opened is open or one of its controls has
-    /// the keyboard. Pointer moves already draw frames, so this asks for none.
-    pub(super) fn nav_bar_peek(&mut self, ctx: &egui::Context, room: egui::Rect, mirrored: bool) {
+    /// the keyboard. Its controls keep clear of what the `toolbar` covers. Pointer moves already draw
+    /// frames, so this asks for none.
+    pub(super) fn nav_bar_peek(&mut self, ctx: &egui::Context, room: egui::Rect, mirrored: bool, toolbar: Option<egui::Rect>) {
         /// How far in from the window's edge the pointer brings the bar out.
         const EDGE: f32 = 4.0;
         let at_edge = |w: f32| if mirrored { room.with_min_x(room.max.x - w) } else { room.with_max_x(room.min.x + w) };
@@ -420,7 +477,7 @@ impl FigApp {
             ui.set_max_size(bar.size());
             ui.painter().rect(bar, 0.0, t.panel, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
             a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-            self.ui.nav_bar_focus = crate::layers::rail(self, ui);
+            self.ui.nav_bar_focus = self.above_toolbar(ui, toolbar, crate::layers::rail);
         });
     }
 
@@ -494,8 +551,8 @@ impl FigApp {
                     .show(ui, |ui| {
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
-                        let galley = ui.painter().layout(msg, theme::regular(12.0), egui::Color32::WHITE, width);
-                        ui.label(galley);
+                        let galley = ui.painter().layout(msg.clone(), theme::regular(12.0), egui::Color32::WHITE, width);
+                        crate::a11y::announce(&ui.caption(galley), &msg);
                     });
             });
     }

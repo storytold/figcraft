@@ -31,15 +31,20 @@ const OUTPUT_CAP: u32 = 32_768;
 /// What one image counts as against the budget: providers scale an image down and charge it by
 /// its pixels, about 1,600 tokens at most, however many bytes its encoding takes.
 const IMAGE_CHARS: usize = 1_600 * CHARS_PER_TOKEN;
+/// Maximum byte length of the formatted Details payload (`<command>\n<output>`).
+pub const RAW_DETAILS_MAX_BYTES: usize = 8_192;
+const OMIT_PREFIX: &str = "\n…[";
+const OMIT_SUFFIX: &str = " bytes left out]…\n";
+
 /// Tool output longer than this is clipped before the model sees it.
-const TOOL_TEXT_MAX: usize = 60_000;
+pub(crate) const TOOL_TEXT_MAX: usize = 60_000;
 /// Characters of request the panel sizes what it attaches to, so a request also fits a model with
 /// a small context window; a request longer than its model's budget is refused.
 pub const MIN_REQUEST: usize = 60_000;
 /// The name every command runs as in the app (its avatar, its comment signature).
 pub const AGENT_NAME: &str = "FigCraft Agent";
 /// What the agent is told when it is handed the canvas to check its own work.
-const REVIEW_PROMPT: &str = "Automatic self-review: the canvas after your changes is attached. \
+pub(crate) const REVIEW_PROMPT: &str = "Automatic self-review: the canvas after your changes is attached. \
 Compare it with what the user asked for. Fix anything wrong with the tools (overlap, clipping, \
 spacing, hierarchy, contrast, text that does not fit). If it looks right, reply to the user in one \
 or two sentences; do not take another screenshot for review.
@@ -51,10 +56,18 @@ pub enum ChatEvent {
     Text(String),
     /// A tool call started.
     ToolStart { id: String, name: String, args: Value },
-    /// A tool call finished (`text` is a short summary for the card).
-    ToolEnd { id: String, name: String, ok: bool, title: String, text: String },
+    /// A tool call finished (`text` is the clipped output for Details; `summary` is the structured
+    /// summary computed from the full output before clipping, when available).
+    ToolEnd { id: String, name: String, ok: bool, title: String, text: String, summary: Option<StepSummary> },
     /// The agent wants to do something outside the canvas; `reply` takes the person's answer.
     Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
+    /// The call `id` stopped waiting for its Allow (its run ended, or no answer in time): its card goes.
+    PermissionExpired { id: String },
+    /// Assets the agent offers to export (Developer Mode): written only when the person confirms.
+    ExportOffer(crate::readonly::Offer),
+    /// Code a layer's `inspect.code` returned (Developer Mode), whole: shown as it is, however
+    /// much of it the model was sent.
+    Code { language: String, code: String },
     /// Tokens used so far.
     Usage(Usage),
     /// The request failed (network, provider, a bad answer).
@@ -71,6 +84,9 @@ pub struct Agent {
     backend: crate::bridge::Remote,
     system: String,
     tools: Vec<Value>,
+    /// The instructions and tools of a turn in Developer Mode ([`crate::readonly`]).
+    read_system: String,
+    read_tools: Vec<Value>,
     session: String,
     usage: Usage,
     /// 0: ask before file and network tools, 1: auto. Shared with the panel's toggle, so changing
@@ -78,6 +94,14 @@ pub struct Agent {
     pub permission: Arc<AtomicU8>,
     /// Whether a turn that changed the canvas ends with the agent looking at it once.
     pub review: Arc<AtomicBool>,
+    /// Developer Mode, shared with the panel: a turn started while it is set gets the read-only
+    /// tools, and any other call is refused while it is set or the turn started with it.
+    pub read_only: Arc<AtomicBool>,
+    /// The running turn started in Developer Mode (shared with a command-line agent's endpoint).
+    turn_read_only: Arc<AtomicBool>,
+    /// Developer Mode for the request being made ([`Self::instructions`]): the turn started in it
+    /// or the window is in it now, read once so its budget and body agree.
+    request_read_only: bool,
     did_edit: bool,
     reviewed: bool,
     /// The panel's event stream, for tool calls a command-line agent makes over MCP (they arrive
@@ -85,12 +109,12 @@ pub struct Agent {
     pub sink: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
     /// Where a command-line agent runs (beside the saved chats); a temporary folder without one.
     pub workdir: Option<PathBuf>,
-    /// The command-line agent's conversation to resume, and which program it belongs to.
-    cli_session: Option<(ApiKind, String)>,
-    /// FigCraft's tools served to a command-line agent, started on its first turn.
-    endpoint: Option<crate::mcp_http::Endpoint>,
-    /// Set by the endpoint when the command-line agent changed the document this turn.
-    cli_edited: Arc<AtomicBool>,
+    /// The command-line agents' conversation (craft-agent): the program it runs, its session to
+    /// resume and the endpoint that serves it FigCraft's tools.
+    cli: craft_agent::Agent,
+    /// The UI end of `cli`'s tool calls, until the first command-line turn starts the thread that
+    /// answers them ([`crate::tools::serve`]).
+    tool_bridge: Option<craft_agent::bridge::Bridge>,
     /// The skills `load_skill` answers from.
     pub skills: crate::skills::SkillBook,
     /// The limits the endpoint reports for the selected model, and the connection they were
@@ -132,7 +156,11 @@ impl Agent {
         let mut tools = figcraft_mcp::tool_definitions();
         tools.push(crate::skills::tool_definition());
         tools.push(crate::brief::tool_definition());
+        let read_tools = crate::readonly::tool_definitions(&tools);
         let session = format!("figcraft-{}", now_id());
+        // The thread that answers it waits for the window itself, so the remote needs no wake.
+        let (tool_bridge, tool_remote) = craft_agent::bridge::pair(Arc::new(|| {}));
+        let cli = craft_agent::Agent::new(cli_connection(&provider), Arc::new(crate::tools::FigContext), tool_remote);
         Self {
             provider,
             messages: Vec::new(),
@@ -140,17 +168,21 @@ impl Agent {
             backend,
             system: system_prompt(),
             tools,
+            read_system: format!("{}\n\n---\n{}", system_prompt(), crate::readonly::NOTE),
+            read_tools,
             session,
             usage: Usage::default(),
             permission: Arc::new(AtomicU8::new(0)),
             review: Arc::new(AtomicBool::new(true)),
+            read_only: Arc::new(AtomicBool::new(false)),
+            turn_read_only: Arc::new(AtomicBool::new(false)),
+            request_read_only: false,
             did_edit: false,
             reviewed: false,
             sink: None,
             workdir: None,
-            cli_session: None,
-            endpoint: None,
-            cli_edited: Arc::new(AtomicBool::new(false)),
+            cli,
+            tool_bridge: Some(tool_bridge),
             skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
             limits: None,
             max_steps: max_steps_from_env(),
@@ -160,8 +192,10 @@ impl Agent {
     /// Switch the model or the connection. A command-line agent's conversation lives in that
     /// program, so moving to another one starts a new conversation there.
     pub fn set_provider(&mut self, provider: Provider) {
-        if self.cli_session.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
-            self.cli_session = None;
+        if provider.kind.cli_kind().is_some() {
+            self.cli.set_connection(cli_connection(&provider));
+        } else {
+            self.cli.set_resume(None);
         }
         self.provider = provider;
     }
@@ -179,7 +213,7 @@ impl Agent {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.usage = Usage::default();
-        self.cli_session = None;
+        self.cli.clear();
     }
 
     /// Run one request to completion. Reports everything through `out`; returns the error the
@@ -197,7 +231,24 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let read_only = self.read_only.load(Ordering::Relaxed);
+        self.run_turn_as(text, context, images, read_only, out, cancel)
+    }
+
+    /// [`run_turn_with`](Self::run_turn_with) for a turn that reads only (`read_only`: sent in
+    /// Developer Mode) or not, as decided when it was sent, not by the live flag now.
+    pub fn run_turn_as(
+        &mut self,
+        text: &str,
+        context: Option<String>,
+        images: Vec<crate::neutral::Image>,
+        read_only: bool,
+        out: &dyn Fn(ChatEvent),
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
         let context = context.filter(|c| !c.trim().is_empty());
+        self.turn_read_only.store(read_only, Ordering::Relaxed);
+        self.request_read_only = self.reading_only();
         if self.provider.kind.is_cli() {
             let prompt = context.map_or_else(|| text.to_string(), |c| format!("{c}\n\n{text}"));
             return self.run_cli_turn(&prompt, &images, out, cancel);
@@ -316,8 +367,32 @@ impl Agent {
         Err(format!("the agent stopped after {max_steps} steps without finishing; ask it to continue (set {MAX_STEPS_ENV} for a higher limit)"))
     }
 
-    /// One turn through an installed command-line agent: it runs its own loop and calls
-    /// FigCraft's tools over MCP; the tool cards reach the panel from the MCP side.
+    /// Start the thread that answers the command-line agent's tool calls, once. A failed start
+    /// keeps the bridge, so the next turn tries again.
+    fn serve_tools(&mut self) -> Result<(), String> {
+        if self.tool_bridge.is_none() {
+            return Ok(());
+        }
+        let slot = Arc::new(std::sync::Mutex::new(self.tool_bridge.take()));
+        let (theirs, remote) = (slot.clone(), self.backend.clone());
+        let started = std::thread::Builder::new().name("figcraft-agent-tools".into()).spawn(move || {
+            let bridge = theirs.lock().ok().and_then(|mut b| b.take());
+            if let Some(bridge) = bridge {
+                crate::tools::serve(bridge, remote);
+            }
+        });
+        match started {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.tool_bridge = slot.lock().ok().and_then(|mut b| b.take());
+                Err(format!("can't serve FigCraft's tools: {e}"))
+            }
+        }
+    }
+
+    /// One turn through an installed command-line agent: craft-agent starts the program, which
+    /// runs its own loop and calls FigCraft's tools over MCP; the tool cards reach the panel from
+    /// the MCP side.
     fn run_cli_turn(
         &mut self,
         prompt: &str,
@@ -325,101 +400,50 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
-        self.cli_edited.store(false, Ordering::Relaxed);
-        if self.cli_pass(prompt, images, out, cancel)? {
-            out(ChatEvent::Done { stopped: true });
-            return Ok(());
-        }
-        // One look at the canvas after a turn that changed it, as the API connections do: the
-        // program gets the picture in the same conversation and fixes what it sees.
-        if self.review.load(Ordering::Relaxed)
-            && self.cli_edited.load(Ordering::Relaxed)
-            && !cancel.load(Ordering::Relaxed)
-            && let Some(image) = self.look(out)
-        {
-            // The request itself is done; a model that can't take the picture leaves it at that.
-            match self.cli_pass(REVIEW_PROMPT, &[image], out, cancel) {
-                Ok(true) => {
-                    out(ChatEvent::Done { stopped: true });
-                    return Ok(());
-                }
-                Ok(false) => {}
-                Err(e) => out(ChatEvent::Text(format!("(The check of the result did not run: {})", crate::neutral::clip(&e, 200)))),
+        let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
+        self.serve_tools()?;
+        // The panel's switches and skills are the same for both kinds of connection.
+        self.cli.permission = self.permission.clone();
+        self.cli.review = self.review.clone();
+        self.cli.read_only = self.read_only.clone();
+        self.cli.skills = self.skills.clone();
+        self.cli.workdir = self.workdir.clone();
+        self.cli.sink = Some(Arc::new(move |event| {
+            if let Some(event) = from_cli(event) {
+                sink(event);
             }
-        }
-        out(ChatEvent::Done { stopped: false });
+        }));
+        self.cli.set_connection(cli_connection(&self.provider));
+        // One count of tokens for the conversation, whichever connection used them.
+        self.cli.set_usage(craft_agent::Usage { input: self.usage.input, output: self.usage.output });
+        let images: Vec<craft_agent::Image> = images.iter().map(|i| craft_agent::Image { mime: i.mime.clone(), data: i.data.clone() }).collect();
+        let read_only = self.turn_read_only.load(Ordering::Relaxed);
+        let forward = |event| {
+            if let Some(event) = from_cli(event) {
+                out(event);
+            }
+        };
+        let ran = self.cli.run_turn(prompt, None, &images, read_only, &forward, cancel);
+        let used = self.cli.usage();
+        self.usage = Usage { input: used.input, output: used.output };
+        out(ChatEvent::Done { stopped: ran? });
         Ok(())
     }
 
-    /// Run the command-line agent once; `true` when the person stopped it.
-    fn cli_pass(
-        &mut self,
-        prompt: &str,
-        images: &[crate::neutral::Image],
-        out: &dyn Fn(ChatEvent),
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<bool, String> {
-        let kind = self.provider.kind;
-        let program = crate::cli::locate(kind)
-            .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", kind.label()))?;
-        if self.endpoint.is_none() {
-            let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
-            let gate = crate::mcp_http::Gate {
-                permission: self.permission.clone(),
-                sink,
-                cancel: cancel.clone(),
-                edited: self.cli_edited.clone(),
-                skills: self.skills.clone(),
-            };
-            let endpoint = crate::mcp_http::start(self.backend.clone(), gate).map_err(|e| format!("can't serve FigCraft's tools: {e}"))?;
-            self.endpoint = Some(endpoint);
-        }
-        let endpoint = self.endpoint.as_ref().ok_or_else(|| "can't serve FigCraft's tools".to_string())?;
-        let workdir = self.workdir.clone().unwrap_or_else(|| std::env::temp_dir().join("figcraft-agent"));
-        let session = self.cli_session.as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());
-        let system = app_rules();
-        let turn = crate::cli::Turn {
-            kind,
-            program: &program,
-            model: &self.provider.model,
-            session: session.as_deref(),
-            prompt,
-            system: &system,
-            mcp_url: &endpoint.url,
-            mcp_token: &endpoint.token,
-            workdir: &workdir,
-            images,
-        };
-        let mut on_text = |t: &str| out(ChatEvent::Text(t.to_string()));
-        let outcome = crate::cli::run(&turn, &mut on_text, cancel);
-        if let Some(s) = outcome.session {
-            self.cli_session = Some((kind, s));
-        }
-        self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
-        self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
-        out(ChatEvent::Usage(self.usage));
-        if outcome.stopped {
-            return Ok(true);
-        }
-        match outcome.error {
-            Some(e) => Err(e),
-            None => Ok(false),
-        }
-    }
-
     fn stream(&mut self, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Result<Step, String> {
+        // One mode for this request's budget, instructions and tools, as the window is now.
+        self.request_read_only = self.reading_only();
         let mut on_text = |t: &str| {
             out(ChatEvent::Text(t.to_string()));
         };
         let messages = self.sendable()?;
         // Sized by the model's own limits where its endpoint reports them.
         let provider = self.sized_provider();
+        let (system, tools) = self.instructions();
         let result = match self.provider.kind {
-            ApiKind::OpenAiCompletions => {
-                crate::openai::stream(&self.http, &provider, &self.system, &messages, &self.tools, &self.session, &mut on_text, cancel)
-            }
+            ApiKind::OpenAiCompletions => crate::openai::stream(&self.http, &provider, system, &messages, tools, &self.session, &mut on_text, cancel),
             ApiKind::AnthropicMessages => {
-                crate::anthropic::stream(&self.http, &provider, &self.system, &messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::anthropic::stream(&self.http, &provider, system, &messages, tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => Err("a command-line agent runs its own loop".to_string()),
         };
@@ -444,29 +468,49 @@ impl Agent {
         if call.args.is_null() {
             return denied("the model sent arguments that are not valid JSON; try again".into());
         }
+        if self.reading_only()
+            && let Some(reason) = crate::readonly::refusal(&call.name, &call.args)
+        {
+            out(ChatEvent::ToolEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: false,
+                title: tool_title(&call.name, &call.args),
+                text: summarize(&reason),
+                summary: None,
+            });
+            return denied(reason);
+        }
+        if call.name == crate::readonly::OFFER_TOOL {
+            let (result, offer) = crate::readonly::offer(&mut self.backend, &call.args);
+            let text = crate::neutral::tool_output(&result).0;
+            let title = tool_title(&call.name, &call.args);
+            let ok = !result.is_error;
+            let summary = Some(step_summary(&title, &text, ok));
+            let details = clip_tool_end_details(&call.name, &text);
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
+            if !offer.assets.is_empty() {
+                out(ChatEvent::ExportOffer(offer));
+            }
+            return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
+        }
         if call.name == crate::brief::TOOL_NAME {
             let (text, ok) = crate::brief::call(&mut self.backend, &call.args);
             if ok && (call.args.get("spec").is_some() || call.args.get("brief").is_some()) {
                 self.did_edit = true;
             }
-            out(ChatEvent::ToolEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                ok,
-                title: tool_title(&call.name, &call.args),
-                text: summarize(&text),
-            });
+            let title = tool_title(&call.name, &call.args);
+            let summary = Some(step_summary(&title, &text, ok));
+            let details = clip_tool_end_details(&call.name, &text);
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if call.name == crate::skills::TOOL_NAME {
             let (text, ok) = crate::skills::call(&self.skills, &call.args);
-            out(ChatEvent::ToolEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                ok,
-                title: tool_title(&call.name, &call.args),
-                text: summarize(&text),
-            });
+            let title = tool_title(&call.name, &call.args);
+            let summary = Some(step_summary(&title, &text, ok));
+            let details = clip_tool_end_details(&call.name, &text);
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if let Some(reason) = approval(&call.name, &call.args)
@@ -484,8 +528,9 @@ impl Agent {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     ok: false,
-                    title: call.name.clone(),
+                    title: tool_title(&call.name, &call.args),
                     text: "Denied by the user".into(),
+                    summary: None,
                 });
                 return result;
             }
@@ -493,7 +538,11 @@ impl Agent {
         if cancel.load(Ordering::Relaxed) {
             return denied("the user stopped the agent".into());
         }
-        let result = figcraft_mcp::call_tool(&mut self.backend, &call.name, &call.args);
+        let result = if call.name == crate::readonly::READ_TOOL {
+            crate::readonly::read(&mut self.backend, &call.args)
+        } else {
+            figcraft_mcp::call_tool(&mut self.backend, &call.name, &call.args)
+        };
         if !result.is_error && mutating(&call.name, &call.args) {
             self.did_edit = true;
         }
@@ -503,14 +552,17 @@ impl Agent {
         if !self.provider.vision {
             images.clear();
         }
+        let title = tool_title(&call.name, &call.args);
+        let ok = !result.is_error;
+        // Compute the structured summary and Details payload from the full result before clipping for the model.
+        let summary = Some(step_summary(&title, &text, ok));
+        let details = clip_tool_end_details(canonical_tool_id(&call.name, &call.args), &text);
         let text = crate::neutral::clip(&text, TOOL_TEXT_MAX);
-        out(ChatEvent::ToolEnd {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            ok: !result.is_error,
-            title: tool_title(&call.name, &call.args),
-            text: summarize(&text),
-        });
+        out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
+        // The person gets the code whole; the model only what fits.
+        if let Some((language, code)) = crate::readonly::shown_code(&call.name, &call.args, &result) {
+            out(ChatEvent::Code { language, code });
+        }
         Block::ToolResult { id: call.id, name: call.name, ok: !result.is_error, text, images }
     }
 
@@ -536,23 +588,26 @@ impl Agent {
         let result = figcraft_mcp::call_tool(&mut self.backend, "screenshot", &json!({}));
         let (text, images) = crate::neutral::tool_output(&result);
         let image = images.into_iter().next().filter(|_| !result.is_error);
+        let ok = image.is_some();
+        let summary = Some(step_summary("screenshot", &text, ok));
         out(ChatEvent::ToolEnd {
             id,
             name: "screenshot".into(),
-            ok: image.is_some(),
+            ok,
             title: "Checking the result".into(),
-            text: if image.is_some() { "Looking at the canvas".into() } else { crate::neutral::clip(&text, 200) },
+            text: clip_tool_end_details("screenshot", &text),
+            summary,
         });
         image
     }
 
     /// Save the model's conversation beside the document's chat.
     pub fn save_history(&self, path: &Path) -> Result<(), String> {
-        let (cli_kind, cli_session) = match &self.cli_session {
-            Some((k, s)) => (Some(*k), Some(s.clone())),
-            None => (None, None),
-        };
-        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session };
+        let resume = self.cli.resume();
+        let cli_kind = resume.as_ref().map(|r| ApiKind::from(r.kind));
+        let cli_read_only = resume.as_ref().and_then(|r| r.read_only);
+        let cli_session = resume.map(|r| r.session);
+        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session, cli_read_only };
         let bytes = serde_json::to_vec(&file).map_err(|e| format!("can't encode the conversation: {e}"))?;
         crate::config::write_private(path, &bytes)
     }
@@ -566,7 +621,8 @@ impl Agent {
         }
         self.messages = file.messages;
         self.usage = file.usage;
-        self.cli_session = file.cli_kind.zip(file.cli_session);
+        let resume = file.cli_kind.and_then(ApiKind::cli_kind).zip(file.cli_session);
+        self.cli.set_resume(resume.map(|(kind, session)| craft_agent::Resume::new(kind, session, file.cli_read_only)));
         // Not trimmed here: the next request trims it once the model's own limits are known, so
         // a conversation the model has room for keeps its older steps.
         Ok(())
@@ -619,10 +675,22 @@ impl Agent {
         budget_chars(self.context_window(), self.output_limit(), self.overhead())
     }
 
+    /// The instructions and tools the next request sends: the read-only ones while Developer Mode
+    /// holds ([`Self::reading_only`], taken once per request).
+    fn instructions(&self) -> (&str, &[Value]) {
+        if self.request_read_only { (self.read_system.as_str(), self.read_tools.as_slice()) } else { (self.system.as_str(), self.tools.as_slice()) }
+    }
+
+    /// Developer Mode holds for this call: the turn started in it, or the person turned it on since.
+    fn reading_only(&self) -> bool {
+        self.turn_read_only.load(Ordering::Relaxed) || self.read_only.load(Ordering::Relaxed)
+    }
+
     /// Characters every API request carries besides the conversation: the instructions and the
     /// tool definitions.
     fn overhead(&self) -> usize {
-        self.system.len() + serde_json::to_string(&self.tools).map_or(0, |t| t.len())
+        let (system, tools) = self.instructions();
+        system.len() + serde_json::to_string(tools).map_or(0, |t| t.len())
     }
 
     /// Ask the endpoint for the selected model's limits, once per connection (dialect, endpoint,
@@ -699,31 +767,45 @@ impl Agent {
     /// never more than half the context window, nor half of what the instructions and tools
     /// leave of it, so the request keeps room.
     fn output_limit(&self) -> u32 {
-        let wanted = match self.reported().max_output {
-            Some(reported) => reported.min(self.provider.max_tokens.max(OUTPUT_CAP)),
-            None => self.provider.max_tokens,
-        };
-        // At most half of what the instructions and tools leave, so a small window keeps room for
-        // the request.
-        let fixed = u32::try_from(self.overhead() / CHARS_PER_TOKEN).unwrap_or(u32::MAX);
-        let window = self.context_window();
-        wanted.min(window / 2).min(window.saturating_sub(fixed) / 2).max(1)
+        output_limit(&self.provider, self.reported(), self.overhead())
     }
 
     /// The connection with the limits a request is sized by.
     fn sized_provider(&self) -> Provider {
-        let mut provider = self.provider.clone();
-        provider.context_window = self.context_window();
-        provider.max_tokens = self.output_limit();
-        provider.output_limit = self.reported().max_output.map(|_| provider.max_tokens);
-        provider
+        sized(&self.provider, self.reported(), self.overhead())
     }
+}
+
+/// The most output tokens a request on `provider` asks for, with `reported` the limits its
+/// endpoint gave for the model and `overhead` the characters every request carries besides its
+/// messages: see [`Agent::output_limit`].
+fn output_limit(provider: &Provider, reported: ModelLimits, overhead: usize) -> u32 {
+    let wanted = match reported.max_output {
+        Some(reported) => reported.min(provider.max_tokens.max(OUTPUT_CAP)),
+        None => provider.max_tokens,
+    };
+    // At most half of what the instructions and tools leave, so a small window keeps room for
+    // the request.
+    let fixed = u32::try_from(overhead / CHARS_PER_TOKEN).unwrap_or(u32::MAX);
+    let window = reported.context_window.unwrap_or(provider.context_window);
+    wanted.min(window / 2).min(window.saturating_sub(fixed) / 2).max(1)
+}
+
+/// `provider` with the limits a request is sized by: the context window its endpoint reported
+/// for the model (else the connection's) and the output limit [`output_limit`] gives, which the
+/// request also asks for where the endpoint reported one.
+pub(crate) fn sized(provider: &Provider, reported: ModelLimits, overhead: usize) -> Provider {
+    let mut sized = provider.clone();
+    sized.context_window = reported.context_window.unwrap_or(provider.context_window);
+    sized.max_tokens = output_limit(provider, reported, overhead);
+    sized.output_limit = reported.max_output.map(|_| sized.max_tokens);
+    sized
 }
 
 /// How long a failed lookup of the model's limits stands before the next request tries again.
 const LIMITS_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a request waits for the model's limits before going on with the connection's.
-const LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the endpoint reported for one connection, or when asking it failed.
 struct LimitsLookup {
@@ -835,6 +917,30 @@ fn trim_messages(messages: &mut [Message], budget: usize) {
     }
 }
 
+/// The program and model a command-line connection runs (Claude Code for an API connection, which
+/// runs no program).
+fn cli_connection(provider: &Provider) -> craft_agent::Connection {
+    craft_agent::Connection::new(provider.kind.cli_kind().unwrap_or_default(), provider.model.clone())
+}
+
+/// A craft-agent event as the panel takes it.
+pub(crate) fn from_cli(event: craft_agent::ChatEvent) -> Option<ChatEvent> {
+    use craft_agent::ChatEvent as Cli;
+    Some(match event {
+        Cli::Text(t) => ChatEvent::Text(t),
+        Cli::ToolStart { id, name, args } => ChatEvent::ToolStart { id, name, args },
+        Cli::ToolEnd { id, name, ok, title, text } => ChatEvent::ToolEnd { id, name, ok, title, text, summary: None },
+        Cli::Permission { id, name, args, reason, reply } => ChatEvent::Permission { id, name, args, reason, reply },
+        Cli::PermissionExpired { id } => ChatEvent::PermissionExpired { id },
+        Cli::Shown(craft_agent::Shown::Code { language, code }) => ChatEvent::Code { language, code },
+        Cli::Shown(craft_agent::Shown::App(card)) => ChatEvent::ExportOffer(serde_json::from_value(card).ok()?),
+        Cli::Usage(u) => ChatEvent::Usage(Usage { input: u.input, output: u.output }),
+        Cli::Error(e) => ChatEvent::Error(e),
+        Cli::Done { stopped } => ChatEvent::Done { stopped },
+        _ => return None,
+    })
+}
+
 /// What attached context becomes when there is no room left for any of it.
 const CONTEXT_LEFT_OUT: &str = "[design context left out: no room]";
 
@@ -848,6 +954,9 @@ struct ContextFile {
     cli_kind: Option<ApiKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cli_session: Option<String>,
+    /// Whether its last turn read only (Developer Mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_read_only: Option<bool>,
 }
 
 /// Whether a tool call can change what the canvas looks like (so a look at it is worth a review).
@@ -902,18 +1011,668 @@ pub(crate) fn tool_title(name: &str, args: &Value) -> String {
         return format!("Skill: {}", args.get("name").and_then(Value::as_str).unwrap_or(""));
     }
     if name == crate::brief::TOOL_NAME {
-        return if args.get("spec").is_some() || args.get("brief").is_some() {
+        return if args.get("skip").is_some() {
+            "Design system: keep whether this file goes without one".into()
+        } else if args.get("spec").is_some() || args.get("brief").is_some() {
             "Design system: make the 00 · Design System page".into()
         } else {
             "Design system: read the 00 · Design System page".into()
         };
     }
-    if name == "run_command"
+    if (name == "run_command" || name == crate::readonly::READ_TOOL)
         && let Some(cmd) = args.get("command").and_then(Value::as_str)
     {
         return cmd.to_string();
     }
     name.to_string()
+}
+
+/// Structured human-readable title for a tool step, keeping template arguments separate so the UI
+/// can translate every variant through its string catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepTitle {
+    ReadComments,
+    AddedComment,
+    RepliedToComment,
+    ResolvedComment,
+    ReopenedComment,
+    DeletedComment,
+    CheckedFilteredCommands(String),
+    CheckedAvailableCommands,
+    InspectedLayerById(u64),
+    InspectedLayer,
+    InspectedDocument,
+    ReadDesignContext,
+    ReadDesignDocuments,
+    TookScreenshot,
+    CreatedLayerNamed { kind: String, name: String },
+    CreatedLayer { kind: String },
+    UpdatedLayerProperties,
+    DeletedLayer,
+    MovedLayer,
+    BatchCommands(usize),
+    Batch,
+    ListedAvailableFonts,
+    ReadStyles,
+    ReadVariables,
+    SwitchedPage,
+    AddedPage,
+    RanDesignAudit,
+    AppliedDesignFixes,
+    PreviewedDesignFixes,
+    DesignFixes,
+    UpdatedDesignReviewSettings,
+    UndidChange,
+    RedidChange,
+    Undo,
+    Redo,
+    CheckingResult,
+    ExportedSelection,
+    ExportedAssets,
+    ListedAssets,
+    LoadedSkillNamed(String),
+    LoadedSkill,
+    DesignSystemSkip,
+    DesignSystemCreate,
+    DesignSystemRead,
+    Raw(String),
+}
+
+impl StepTitle {
+    /// Adjust a step title once its outcome is known so no-op undo/redo and incomplete,
+    /// previewed, or unconfirmed `design.fix` calls do not claim applied changes.
+    pub fn for_outcome(self, summary: &StepSummary) -> Self {
+        match (&self, summary) {
+            (Self::UndidChange, StepSummary::NothingToUndo) => Self::Undo,
+            (Self::RedidChange, StepSummary::NothingToRedo) => Self::Redo,
+            (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, StepSummary::DesignFixesPreview(_)) => Self::PreviewedDesignFixes,
+            (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, StepSummary::DesignFixesApplied(n)) if *n > 0 => Self::AppliedDesignFixes,
+            (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, _) => Self::DesignFixes,
+            (Self::ExportedAssets | Self::ListedAssets, StepSummary::AssetsListed(_)) => Self::ListedAssets,
+            (Self::ExportedAssets | Self::ListedAssets, StepSummary::AssetsExported { .. }) => Self::ExportedAssets,
+            _ => self,
+        }
+    }
+
+    /// English rendering of the step title (used by headless callers and unit tests).
+    pub fn to_english(&self) -> String {
+        match self {
+            Self::ReadComments => "Read comments".into(),
+            Self::AddedComment => "Added comment".into(),
+            Self::RepliedToComment => "Replied to comment".into(),
+            Self::ResolvedComment => "Resolved comment".into(),
+            Self::ReopenedComment => "Reopened comment".into(),
+            Self::DeletedComment => "Deleted comment".into(),
+            Self::CheckedFilteredCommands(q) => format!("Checked {q} commands"),
+            Self::CheckedAvailableCommands => "Checked available commands".into(),
+            Self::InspectedLayerById(id) => format!("Inspected layer #{id}"),
+            Self::InspectedLayer => "Inspected layer".into(),
+            Self::InspectedDocument => "Inspected document".into(),
+            Self::ReadDesignContext => "Read design context".into(),
+            Self::ReadDesignDocuments => "Read design documents".into(),
+            Self::TookScreenshot => "Took screenshot".into(),
+            Self::CreatedLayerNamed { kind, name } => format!("Created {kind} \"{name}\""),
+            Self::CreatedLayer { kind } => format!("Created {kind}"),
+            Self::UpdatedLayerProperties => "Updated layer properties".into(),
+            Self::DeletedLayer => "Deleted layer".into(),
+            Self::MovedLayer => "Moved layer".into(),
+            Self::BatchCommands(1) => "Batch (1 command)".into(),
+            Self::BatchCommands(n) => format!("Batch ({n} commands)"),
+            Self::Batch => "Batch commands".into(),
+            Self::ListedAvailableFonts => "Listed available fonts".into(),
+            Self::ReadStyles => "Read styles".into(),
+            Self::ReadVariables => "Read variables".into(),
+            Self::SwitchedPage => "Switched page".into(),
+            Self::AddedPage => "Added page".into(),
+            Self::RanDesignAudit => "Ran design audit".into(),
+            Self::AppliedDesignFixes => "Applied design fixes".into(),
+            Self::PreviewedDesignFixes => "Previewed design fixes".into(),
+            Self::DesignFixes => "Design fixes".into(),
+            Self::UpdatedDesignReviewSettings => "Updated design review settings".into(),
+            Self::UndidChange => "Undid change".into(),
+            Self::RedidChange => "Redid change".into(),
+            Self::Undo => "Undo".into(),
+            Self::Redo => "Redo".into(),
+            Self::CheckingResult => "Checking the result".into(),
+            Self::ExportedSelection => "Exported selection".into(),
+            Self::ExportedAssets => "Exported assets".into(),
+            Self::ListedAssets => "Listed assets".into(),
+            Self::LoadedSkillNamed(n) => format!("Loaded skill \"{n}\""),
+            Self::LoadedSkill => "Loaded skill".into(),
+            Self::DesignSystemSkip => "Design system: keep whether this file goes without one".into(),
+            Self::DesignSystemCreate => "Design system: make the 00 · Design System page".into(),
+            Self::DesignSystemRead => "Design system: read the 00 · Design System page".into(),
+            Self::Raw(s) => s.clone(),
+        }
+    }
+}
+
+/// Structured summary of a tool result, keeping counts and names separate from templates so the UI
+/// can translate every variant and compute summaries before clipping oversized raw payloads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepSummary {
+    Empty,
+    BatchOutcomes { succeeded: usize, failed: usize },
+    Commands(usize),
+    DesignFixesPreview(usize),
+    DesignFixesApplied(usize),
+    DesignFixesTruncated,
+    AssetsListed(usize),
+    AssetsExported { written: usize, reused: usize },
+    Fonts(usize),
+    Items(usize),
+    Comments(usize),
+    Screenshot { width: u64, height: u64 },
+    Layer { name: String, dims: Option<(i64, i64)>, children: usize },
+    StepsCompleted(usize),
+    Styles(usize),
+    Variables(usize),
+    Score(i64),
+    LayerId(u64),
+    NothingToUndo,
+    NothingToRedo,
+    LoadedComments,
+    LoadedLayerDetails,
+    LoadedFontList,
+    Completed,
+    Text(String),
+}
+
+impl StepSummary {
+    /// English rendering of the step summary (used by headless callers and unit tests).
+    pub fn to_english(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::BatchOutcomes { succeeded: 0, failed: 0 } => "No commands".into(),
+            Self::BatchOutcomes { succeeded, failed: 0 } => plural_nonzero(*succeeded, "command succeeded", "commands succeeded"),
+            Self::BatchOutcomes { succeeded: 0, failed } => plural_nonzero(*failed, "command failed", "commands failed"),
+            Self::BatchOutcomes { succeeded, failed } => format!("{succeeded} succeeded, {failed} failed"),
+            Self::Commands(n) => plural(*n, "command", "commands"),
+            Self::DesignFixesPreview(0) => "No fixes to apply".into(),
+            Self::DesignFixesPreview(1) => "1 fix previewed".into(),
+            Self::DesignFixesPreview(n) => format!("{n} fixes previewed"),
+            Self::DesignFixesApplied(0) => "No fixes applied".into(),
+            Self::DesignFixesApplied(1) => "1 fix applied".into(),
+            Self::DesignFixesApplied(n) => format!("{n} fixes applied"),
+            Self::DesignFixesTruncated => "Review incomplete (layer limit reached)".into(),
+            Self::AssetsListed(0) => "No assets listed".into(),
+            Self::AssetsListed(1) => "1 asset listed".into(),
+            Self::AssetsListed(n) => format!("{n} assets listed"),
+            Self::AssetsExported { written: 0, reused: 0 } => "No assets exported".into(),
+            Self::AssetsExported { written: 1, reused: 0 } => "1 asset exported".into(),
+            Self::AssetsExported { written, reused: 0 } => format!("{written} assets exported"),
+            Self::AssetsExported { written: 0, reused: 1 } => "1 asset already up to date".into(),
+            Self::AssetsExported { written: 0, reused } => format!("{reused} assets already up to date"),
+            Self::AssetsExported { written, reused } => format!("{written} exported, {reused} up to date"),
+            Self::Fonts(n) => plural(*n, "font", "fonts"),
+            Self::Items(n) => plural(*n, "item", "items"),
+            Self::Comments(n) => plural(*n, "comment", "comments"),
+            Self::Screenshot { width, height } => format!("{width}×{height} screenshot"),
+            Self::Layer { name, dims, children } => match (dims, *children) {
+                (Some((w, h)), c) if c > 0 => format!("\"{name}\" ({w}×{h}, {})", plural(c, "child", "children")),
+                (Some((w, h)), _) => format!("\"{name}\" ({w}×{h})"),
+                (None, c) if c > 0 => format!("\"{name}\" ({})", plural(c, "child", "children")),
+                _ => format!("\"{name}\""),
+            },
+            Self::StepsCompleted(0) => "No steps completed".into(),
+            Self::StepsCompleted(n) => plural_nonzero(*n, "step completed", "steps completed"),
+            Self::Styles(n) => plural(*n, "style", "styles"),
+            Self::Variables(n) => plural(*n, "variable", "variables"),
+            Self::Score(s) => format!("Score {s}"),
+            Self::LayerId(id) => format!("Layer #{id}"),
+            Self::NothingToUndo => "Nothing to undo".into(),
+            Self::NothingToRedo => "Nothing to redo".into(),
+            Self::LoadedComments => "Loaded comments".into(),
+            Self::LoadedLayerDetails => "Loaded layer details".into(),
+            Self::LoadedFontList => "Loaded font list".into(),
+            Self::Completed => "Completed".into(),
+            Self::Text(t) => t.clone(),
+        }
+    }
+}
+
+fn canonical_tool_id<'a>(name: &'a str, args: &'a Value) -> &'a str {
+    if (name == "run_command" || name == crate::readonly::READ_TOOL)
+        && let Some(cmd) = args.get("command").and_then(Value::as_str)
+        && !cmd.is_empty()
+    {
+        cmd
+    } else {
+        name
+    }
+}
+
+fn clip_tool_end_details(canonical: &str, text: &str) -> String {
+    let trimmed = text.trim();
+    let body_max = RAW_DETAILS_MAX_BYTES.saturating_sub(canonical.len().saturating_add(1));
+    let limit = if body_max == 0 { RAW_DETAILS_MAX_BYTES } else { body_max };
+    clip_raw_details(trimmed, limit)
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn split_omission_marker(text: &str) -> Option<(&str, usize, &str)> {
+    let mut found = None;
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(OMIT_PREFIX) {
+        let start = search_from + rel;
+        let num_start = start + OMIT_PREFIX.len();
+        let Some(suffix_rel) = text[num_start..].find(OMIT_SUFFIX) else {
+            break;
+        };
+        let num_str = &text[num_start..num_start + suffix_rel];
+        let end = num_start + suffix_rel + OMIT_SUFFIX.len();
+        if !num_str.is_empty()
+            && num_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(prev) = num_str.parse::<usize>()
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((&text[..start], prev, &text[end..]));
+            search_from = end;
+        } else {
+            search_from = num_start;
+        }
+    }
+    found
+}
+
+/// Clip `text` so the returned UTF-8 string is strictly at most `max_bytes` bytes including the
+/// omission marker, preserving both the beginning and end of the payload. When `text` already
+/// contains a single omission marker produced by an earlier clip, its byte count is accumulated so
+/// `kept_body_bytes + omitted == original_unclipped_bytes`.
+pub fn clip_raw_details(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if let Some((head, prev, tail)) = split_omission_marker(text)
+        && let Some(original_len) = head.len().checked_add(prev).and_then(|n| n.checked_add(tail.len()))
+        && let Some(budget) = max_bytes.checked_sub(format!("{OMIT_PREFIX}{original_len}{OMIT_SUFFIX}").len())
+    {
+        let head_budget = (budget / 2).min(head.len());
+        let tail_budget = (budget - head_budget).min(tail.len());
+        let head_budget = (budget - tail_budget).min(head.len());
+        let mut head_end = head_budget;
+        while head_end > 0 && !head.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let mut tail_offset = tail.len().saturating_sub(tail_budget);
+        while tail_offset < tail.len() && !tail.is_char_boundary(tail_offset) {
+            tail_offset += 1;
+        }
+        let total_omitted = prev.saturating_add(head.len().saturating_sub(head_end)).saturating_add(tail_offset);
+        return format!("{}{OMIT_PREFIX}{total_omitted}{OMIT_SUFFIX}{}", &head[..head_end], &tail[tail_offset..]);
+    }
+    let worst_marker = format!("{OMIT_PREFIX}{}{OMIT_SUFFIX}", text.len());
+    let Some(budget) = max_bytes.checked_sub(worst_marker.len()) else {
+        return truncate_utf8(text, max_bytes);
+    };
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let mut start = head_budget;
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = text.len().saturating_sub(tail_budget);
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    if start >= end {
+        return truncate_utf8(text, max_bytes);
+    }
+    let omitted = end - start;
+    format!("{}{OMIT_PREFIX}{omitted}{OMIT_SUFFIX}{}", &text[..start], &text[end..])
+}
+
+/// Format a Details payload (`<header>\n<body>`) strictly within `max_bytes`, clipping `body` to
+/// the remaining room so pre-clipped tool outputs preserve their actual omitted-byte count.
+pub fn format_raw_details(header: &str, body: &str, max_bytes: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return truncate_utf8(header, max_bytes);
+    }
+    let body_max = max_bytes.saturating_sub(header.len().saturating_add(1));
+    if body_max == 0 {
+        return truncate_utf8(header, max_bytes);
+    }
+    let clipped = clip_raw_details(trimmed, body_max);
+    format!("{header}\n{clipped}")
+}
+
+/// Structured label for a tool step in the Agent tab, while keeping the canonical command id for
+/// expandable details.
+pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
+    let cmd = match tool_or_cmd {
+        "run_command" | "read_command" => args.and_then(|a| a.get("command").and_then(Value::as_str)).unwrap_or(tool_or_cmd),
+        other => other,
+    };
+    if let Some(rest) = cmd.strip_prefix("Skill:") {
+        let name = rest.trim();
+        return if name.is_empty() { StepTitle::LoadedSkill } else { StepTitle::LoadedSkillNamed(name.to_string()) };
+    }
+    match cmd {
+        "Checking the result" => return StepTitle::CheckingResult,
+        "Design system: keep whether this file goes without one" => return StepTitle::DesignSystemSkip,
+        "Design system: make the 00 · Design System page" => return StepTitle::DesignSystemCreate,
+        "Design system: read the 00 · Design System page" => return StepTitle::DesignSystemRead,
+        _ => {}
+    }
+    if cmd == crate::brief::TOOL_NAME {
+        return if args.and_then(|a| a.get("skip")).is_some() {
+            StepTitle::DesignSystemSkip
+        } else if args.and_then(|a| a.get("spec").or_else(|| a.get("brief"))).is_some() {
+            StepTitle::DesignSystemCreate
+        } else {
+            StepTitle::DesignSystemRead
+        };
+    }
+    let str_arg = |k: &str| args.and_then(|a| a.get(k).and_then(Value::as_str)).filter(|s| !s.trim().is_empty());
+    let param_str = |k: &str| {
+        str_arg(k).or_else(|| args.and_then(|a| a.get("params").and_then(|p| p.get(k)).and_then(Value::as_str)).filter(|s| !s.trim().is_empty()))
+    };
+    match cmd {
+        "comment.list" => StepTitle::ReadComments,
+        "comment.add" => StepTitle::AddedComment,
+        "comment.reply" => StepTitle::RepliedToComment,
+        "comment.resolve" => {
+            let resolved = args.and_then(|a| a.get("resolved").or_else(|| a.pointer("/params/resolved")).and_then(Value::as_bool)).unwrap_or(true);
+            if resolved { StepTitle::ResolvedComment } else { StepTitle::ReopenedComment }
+        }
+        "comment.delete" => StepTitle::DeletedComment,
+        "list_commands" => match str_arg("filter").or_else(|| str_arg("prefix")).or_else(|| str_arg("query")) {
+            Some(q) => StepTitle::CheckedFilteredCommands(q.to_string()),
+            None => StepTitle::CheckedAvailableCommands,
+        },
+        "get_node" => match args.and_then(|a| a.get("id").and_then(Value::as_u64)) {
+            Some(id) => StepTitle::InspectedLayerById(id),
+            None => StepTitle::InspectedLayer,
+        },
+        "inspect_document" => StepTitle::InspectedDocument,
+        "design_context" => StepTitle::ReadDesignContext,
+        "design_documents" => StepTitle::ReadDesignDocuments,
+        "screenshot" => StepTitle::TookScreenshot,
+        "create_node" | "node.create" => {
+            let kind = param_str("type").unwrap_or("layer").to_string();
+            match param_str("name") {
+                Some(n) => StepTitle::CreatedLayerNamed { kind, name: n.to_string() },
+                None => StepTitle::CreatedLayer { kind },
+            }
+        }
+        "set_properties" | "node.set" => StepTitle::UpdatedLayerProperties,
+        "node.delete" => StepTitle::DeletedLayer,
+        "node.move" | "object.moveToPage" => StepTitle::MovedLayer,
+        "batch" | "command.batch" => {
+            let count = args.and_then(|a| a.get("commands").or_else(|| a.pointer("/params/commands")).and_then(Value::as_array)).map(Vec::len);
+            match count {
+                Some(n) if n > 0 => StepTitle::BatchCommands(n),
+                _ => StepTitle::Batch,
+            }
+        }
+        "text.fonts" => StepTitle::ListedAvailableFonts,
+        "style.list" => StepTitle::ReadStyles,
+        "variable.list" => StepTitle::ReadVariables,
+        "page.select" => StepTitle::SwitchedPage,
+        "page.add" => StepTitle::AddedPage,
+        "design.audit" => StepTitle::RanDesignAudit,
+        "design.fix" => {
+            let dry_run = args.and_then(|a| a.get("dryRun").or_else(|| a.pointer("/params/dryRun")).and_then(Value::as_bool)).unwrap_or(false);
+            if dry_run { StepTitle::PreviewedDesignFixes } else { StepTitle::AppliedDesignFixes }
+        }
+        "design.configure" => StepTitle::UpdatedDesignReviewSettings,
+        "undo" => StepTitle::UndidChange,
+        "redo" => StepTitle::RedidChange,
+        "export" => StepTitle::ExportedSelection,
+        "export_assets" | "file.exportAssets" => {
+            let dry_run = args.and_then(|a| a.get("dryRun").or_else(|| a.pointer("/params/dryRun")).and_then(Value::as_bool)).unwrap_or(false);
+            let missing_dir = cmd == "file.exportAssets" && args.is_some() && param_str("dir").is_none();
+            if dry_run || missing_dir { StepTitle::ListedAssets } else { StepTitle::ExportedAssets }
+        }
+        c if c == crate::skills::TOOL_NAME || c == "load_skill" => match str_arg("name") {
+            Some(n) => StepTitle::LoadedSkillNamed(n.to_string()),
+            None => StepTitle::LoadedSkill,
+        },
+        other => {
+            let words: Vec<String> = other.split(['.', '_', '-']).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase()).collect();
+            if words.is_empty() {
+                StepTitle::Raw(other.to_string())
+            } else {
+                let mut joined = words.join(" ");
+                if let Some(first) = joined.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                StepTitle::Raw(joined)
+            }
+        }
+    }
+}
+
+/// Human-readable English label for a tool step in the Agent tab.
+pub fn human_step_title(tool_or_cmd: &str, args: Option<&Value>) -> String {
+    step_title(tool_or_cmd, args).to_english()
+}
+
+/// Count `(succeeded, failed)` when every element of `items` is a batch outcome object carrying a
+/// boolean `"ok"` field (as `command.batch` with `onError: "continue"` returns).
+fn batch_outcomes(items: &[Value]) -> Option<(usize, usize)> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for item in items {
+        match item.as_object().and_then(|o| o.get("ok")).and_then(Value::as_bool) {
+            Some(true) => succeeded += 1,
+            Some(false) => failed += 1,
+            None => return None,
+        }
+    }
+    Some((succeeded, failed))
+}
+
+/// Structured summary of a tool result (parsing structured JSON instead of dumping raw braces/keys).
+/// The caller keeps `raw` separately for the expandable Details view.
+pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return StepSummary::Empty;
+    }
+    if !ok {
+        return StepSummary::Text(summarize(trimmed));
+    }
+    if tool_or_cmd == "list_commands" {
+        if trimmed.starts_with("no command matches ") {
+            return StepSummary::Commands(0);
+        }
+        if let Some(first) = trimmed.lines().next()
+            && let Some((head, _)) = first.split_once(" (")
+        {
+            let head = head.trim();
+            if let Some(n) = head.strip_suffix(" commands").or_else(|| head.strip_suffix(" command")).and_then(|s| s.parse::<usize>().ok()) {
+                return StepSummary::Commands(n);
+            }
+            return StepSummary::Text(head.to_string());
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(arr) = v.as_array() {
+            if tool_or_cmd == "batch" || tool_or_cmd == "command.batch" {
+                if let Some((succeeded, failed)) = batch_outcomes(arr) {
+                    return StepSummary::BatchOutcomes { succeeded, failed };
+                }
+                return StepSummary::BatchOutcomes { succeeded: arr.len(), failed: 0 };
+            }
+            if arr.iter().all(|item| item.as_object().is_some_and(|o| o.get("step").and_then(Value::as_u64).is_some()))
+                && let Some((succeeded, failed)) = batch_outcomes(arr)
+            {
+                return StepSummary::BatchOutcomes { succeeded, failed };
+            }
+            if tool_or_cmd == "text.fonts" {
+                return StepSummary::Fonts(arr.len());
+            }
+            return StepSummary::Items(arr.len());
+        }
+        if let Some(obj) = v.as_object() {
+            if let Some(comments) = obj.get("comments").and_then(Value::as_array) {
+                return StepSummary::Comments(comments.len());
+            }
+            if let (Some(w), Some(h)) = (obj.get("width").and_then(Value::as_u64), obj.get("height").and_then(Value::as_u64))
+                && (tool_or_cmd == "screenshot" || obj.contains_key("source"))
+            {
+                return StepSummary::Screenshot { width: w, height: h };
+            }
+            // `create_node` wraps the created layer under `node` (`{"id": N, "node": {...}}`),
+            // while `get_node` returns the layer object directly.
+            let node_obj = obj.get("node").and_then(Value::as_object).unwrap_or(obj);
+            if let Some(name) = node_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let dims = node_obj
+                    .get("absoluteBounds")
+                    .and_then(|b| {
+                        let w = b.get("width")?.as_f64()?.round();
+                        let h = b.get("height")?.as_f64()?.round();
+                        (w.is_finite() && h.is_finite()).then_some((w as i64, h as i64))
+                    })
+                    .or_else(|| {
+                        let w = node_obj.get("width")?.as_f64()?.round();
+                        let h = node_obj.get("height")?.as_f64()?.round();
+                        (w.is_finite() && h.is_finite()).then_some((w as i64, h as i64))
+                    });
+                // Paged `get_node` responses slice `children` to the requested window while
+                // reporting the full count under `truncated.children.total` (and `childCount`).
+                let children = node_obj
+                    .get("truncated")
+                    .and_then(|t| t.pointer("/children/total"))
+                    .and_then(Value::as_u64)
+                    .filter(|&c| c > 0)
+                    .and_then(|c| usize::try_from(c).ok())
+                    .or_else(|| {
+                        obj.get("truncated")
+                            .and_then(|t| t.pointer("/children/total"))
+                            .and_then(Value::as_u64)
+                            .filter(|&c| c > 0)
+                            .and_then(|c| usize::try_from(c).ok())
+                    })
+                    .or_else(|| node_obj.get("childCount").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()))
+                    .or_else(|| obj.get("childCount").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()))
+                    .or_else(|| node_obj.get("children").and_then(Value::as_array).map(Vec::len))
+                    .or_else(|| obj.get("children").and_then(Value::as_array).map(Vec::len))
+                    .unwrap_or(0);
+                return StepSummary::Layer { name: name.to_string(), dims, children };
+            }
+            if let Some(results) = obj.get("results").and_then(Value::as_array) {
+                if let Some((succeeded, failed)) = batch_outcomes(results) {
+                    return StepSummary::BatchOutcomes { succeeded, failed };
+                }
+                return StepSummary::StepsCompleted(results.len());
+            }
+            if let Some(styles) = obj.get("styles").and_then(Value::as_array) {
+                return StepSummary::Styles(styles.len());
+            }
+            if let Some(vars) = obj.get("variables").and_then(Value::as_array) {
+                return StepSummary::Variables(vars.len());
+            }
+            if obj.get("undone").and_then(Value::as_bool) == Some(false) {
+                return StepSummary::NothingToUndo;
+            }
+            if obj.get("redone").and_then(Value::as_bool) == Some(false) {
+                return StepSummary::NothingToRedo;
+            }
+            if tool_or_cmd == "design.fix" {
+                if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    return StepSummary::DesignFixesTruncated;
+                }
+                if let Some(changed) = obj.get("changed").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) {
+                    let dry_run = obj.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+                    return if dry_run { StepSummary::DesignFixesPreview(changed) } else { StepSummary::DesignFixesApplied(changed) };
+                }
+            }
+            if (tool_or_cmd == "export_assets" || tool_or_cmd == "file.exportAssets")
+                && let Some(assets) = obj.get("assets").and_then(Value::as_array)
+            {
+                let written = obj.get("written").and_then(Value::as_u64);
+                if written.is_some() || obj.get("dir").and_then(Value::as_str).is_some() {
+                    let written = usize::try_from(written.unwrap_or(0)).unwrap_or(usize::MAX);
+                    let reused = usize::try_from(obj.get("reused").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(usize::MAX);
+                    return StepSummary::AssetsExported { written, reused };
+                }
+                return StepSummary::AssetsListed(assets.len());
+            }
+            if let Some(score) = obj.get("score").and_then(Value::as_f64).filter(|s| s.is_finite()) {
+                return StepSummary::Score(score.round() as i64);
+            }
+            if let Some(id) = obj.get("id").and_then(Value::as_u64)
+                && is_layer_result(tool_or_cmd, obj)
+            {
+                return StepSummary::LayerId(id);
+            }
+            if let Some(msg) = obj.get("message").or_else(|| obj.get("status")).and_then(Value::as_str) {
+                return StepSummary::Text(summarize(msg));
+            }
+            return StepSummary::Completed;
+        }
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if trimmed.contains("\"comments\"") {
+            return StepSummary::LoadedComments;
+        }
+        if trimmed.contains("\"absoluteBounds\"") {
+            return StepSummary::LoadedLayerDetails;
+        }
+        if tool_or_cmd == "text.fonts" {
+            return StepSummary::LoadedFontList;
+        }
+        return StepSummary::Completed;
+    }
+    StepSummary::Text(summarize(trimmed))
+}
+
+/// Whether a tool response object's numeric `"id"` field identifies a canvas layer rather than
+/// another resource (such as a comment, style, variable, or version).
+fn is_layer_result(tool_or_cmd: &str, obj: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        tool_or_cmd,
+        "create_node"
+            | "get_node"
+            | "set_properties"
+            | "node.create"
+            | "node.set"
+            | "node.move"
+            | "node.delete"
+            | "frame.create"
+            | "rect.create"
+            | "ellipse.create"
+            | "text.create"
+            | "component.create"
+            | "instance.place"
+            | "library.place"
+            | "object.moveToPage"
+    ) || obj.contains_key("node")
+        || obj.contains_key("absoluteBounds")
+}
+
+/// Short human-readable English summary of a tool result.
+pub fn human_step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> String {
+    step_summary(tool_or_cmd, raw, ok).to_english()
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 0 {
+        format!("No {many}")
+    } else if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn plural_nonzero(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
 /// Why a tool needs the person's Allow, or `None` when it only changes the canvas.
@@ -963,6 +1722,7 @@ fn command_reason(cmd: &str) -> Option<String> {
         "file.exportSvg",
         "file.exportLayers",
         "file.exportFramesPdf",
+        "motion.export",
         "file.openRecent",
         "file.reopenClosed",
     ];
@@ -1016,10 +1776,11 @@ means the frames on it.\n\
 - If a tool is denied or fails, say so plainly and continue with what you can do.\n\
 \n\
 How you work on a design request (new screens, pages, flows or components; not small edits to existing layers):\n\
-1. Foundations first. The file must have the page '00 · Design System'. If the request's page list has none, call `design_system` (no arguments) to check, \
-then propose a design system from what the user said: product and platform, primary colour (and secondary or accent if it helps), greys, light/dark, \
+1. Foundations first. The file must have the page '00 · Design System'. If the request's page list has none, call `design_system` (no arguments) to check; \
+when it says the user chose to go without one, skip this step and design with what the file has. Otherwise propose a design system from what the user said: product and platform, primary colour (and secondary or accent if it helps), greys, light/dark, \
 heading and body fonts, corners, shadows, an open-source icon set and its style, tone and copy language. Give it in a few short lines and ask the user \
-to confirm or change it; stop there. When the user confirms (or asked you to go ahead without asking), call `design_system` with the spec: it makes \
+to confirm or change it, or to say this file needs none; stop there. When the user declines it (or says to stop asking in this file), call \
+`design_system` with skip: true so later conversations don't ask again, and go on with the request without one. When the user confirms (or asked you to go ahead without asking), call `design_system` with the spec: it makes \
 the page, the variables, the styles and the guidelines. Then lay out the foundations and base components on that page (the `Design system setup` skill). \
 When the page exists, read it first (`design_system` with no arguments for its guidelines, design_context for its frames).\n\
 2. Design with the system: Theme colours as {$var: name}, Sizes for spacing and corners, the text and shadow styles, existing components; \
@@ -1649,5 +2410,645 @@ mod tests {
     fn a_card_title_names_the_command() {
         assert_eq!(tool_title("run_command", &json!({"command": "frame.create"})), "frame.create");
         assert_eq!(tool_title("screenshot", &json!({})), "screenshot");
+    }
+
+    #[test]
+    fn human_step_titles_cover_tools_args_and_fallback_ids() {
+        assert_eq!(human_step_title("comment.list", None), "Read comments");
+        assert_eq!(human_step_title("create_node", Some(&json!({"type": "frame", "name": "Card"}))), "Created frame \"Card\"");
+        assert_eq!(
+            human_step_title("run_command", Some(&json!({"command": "node.create", "params": {"type": "text", "name": "Title"}}))),
+            "Created text \"Title\""
+        );
+        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}]}))), "Batch (1 command)");
+        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}, {}]}))), "Batch (2 commands)");
+        assert_eq!(human_step_title("batch", None), "Batch commands");
+        assert_eq!(human_step_title("get_node", Some(&json!({"id": 42}))), "Inspected layer #42");
+        assert_eq!(human_step_title("list_commands", Some(&json!({"filter": "export"}))), "Checked export commands");
+        assert_eq!(step_title("Skill: Design review", None), StepTitle::LoadedSkillNamed("Design review".into()));
+        assert_eq!(human_step_title("Skill: Design review", None), "Loaded skill \"Design review\"");
+        assert_eq!(step_title("Skill:", None), StepTitle::LoadedSkill);
+        assert_eq!(step_title("design_system", Some(&json!({"skip": true}))), StepTitle::DesignSystemSkip);
+        assert_eq!(step_title("design_system", Some(&json!({"spec": {}}))), StepTitle::DesignSystemCreate);
+        assert_eq!(step_title("design_system", Some(&json!({}))), StepTitle::DesignSystemRead);
+        assert_eq!(step_title("Design system: make the 00 · Design System page", None), StepTitle::DesignSystemCreate);
+        assert_eq!(step_title("Design system: read the 00 · Design System page", None), StepTitle::DesignSystemRead);
+        assert_eq!(step_title("Design system: keep whether this file goes without one", None), StepTitle::DesignSystemSkip);
+        assert_eq!(human_step_title("frame.create", None), "Frame create");
+        assert_eq!(human_step_title("é.step", None), "é step");
+    }
+
+    #[test]
+    fn human_step_summaries_parse_json_errors_and_truncated_payloads() {
+        assert_eq!(human_step_summary("comment.list", "", true), "");
+        assert_eq!(human_step_summary("comment.list", r#"{"comments":[{"id":1},{"id":2}]}"#, true), "2 comments");
+        assert_eq!(human_step_summary("comment.list", r#"{"comments":[]}"#, true), "No comments");
+        assert_eq!(human_step_summary("screenshot", r#"{"width":1440,"height":810,"source":"layers"}"#, true), "1440×810 screenshot");
+        assert_eq!(human_step_summary("text.fonts", r#"["Inter","Roboto","SF Pro"]"#, true), "3 fonts");
+        assert_eq!(human_step_summary("list_commands", "27 commands (id — label [menu]):\n...", true), "27 commands");
+        assert_eq!(
+            human_step_summary("get_node", r#"{"name":"Concept D","absoluteBounds":{"width":1440.0,"height":810.0},"children":[{},{}]}"#, true),
+            "\"Concept D\" (1440×810, 2 children)"
+        );
+        // Paged `get_node` returns a single window of children alongside `truncated.children.total`.
+        assert_eq!(
+            human_step_summary(
+                "get_node",
+                r#"{"name":"Card","absoluteBounds":{"width":320.0,"height":180.0},"children":[{"id":2}],"truncated":{"children":{"from":1,"shown":1,"total":2,"nextOffset":null}}}"#,
+                true
+            ),
+            "\"Card\" (320×180, 2 children)"
+        );
+        // `depth: 0` with a positive offset can emit `truncated.children.total: 0` alongside a positive `childCount`.
+        assert_eq!(
+            human_step_summary(
+                "get_node",
+                r#"{"name":"Card","absoluteBounds":{"width":320.0,"height":180.0},"childCount":2,"truncated":{"children":{"from":1,"shown":0,"total":0,"nextOffset":null}}}"#,
+                true
+            ),
+            "\"Card\" (320×180, 2 children)"
+        );
+        assert_eq!(
+            human_step_summary("get_node", r#"{"name":"Wide","absoluteBounds":{"width":600.0,"height":400.0},"childCount":64}"#, true),
+            "\"Wide\" (600×400, 64 children)"
+        );
+        // `create_node` returns `{"id": N, "node": {...}}`, not a bare node.
+        assert_eq!(
+            human_step_summary("create_node", r#"{"id":12,"node":{"id":12,"name":"Card","absoluteBounds":{"width":320.0,"height":180.0}}}"#, true),
+            "\"Card\" (320×180)"
+        );
+        assert_eq!(
+            human_step_summary(
+                "create_node",
+                r#"{"id":12,"node":{"id":12,"name":"Card","absoluteBounds":{"width":320.0,"height":180.0}},"children":[{"id":13},{"id":14}]}"#,
+                true
+            ),
+            "\"Card\" (320×180, 2 children)"
+        );
+        assert_eq!(human_step_summary("create_node", r#"{"id":12,"node":{"id":12}}"#, true), "Layer #12");
+        // Batch outcomes distinguish succeeded vs failed steps (never reporting rolled-back failures as applied).
+        assert_eq!(
+            human_step_summary(
+                "batch",
+                r#"[{"step":0,"command":"node.set","ok":false,"error":"no such layer"},{"step":1,"command":"node.set","ok":false,"error":"no such layer"}]"#,
+                true
+            ),
+            "2 commands failed"
+        );
+        assert_eq!(
+            human_step_summary(
+                "batch",
+                r#"[{"step":0,"command":"node.set","ok":true,"result":{}},{"step":1,"command":"node.set","ok":false,"error":"bad"}]"#,
+                true
+            ),
+            "1 succeeded, 1 failed"
+        );
+        assert_eq!(
+            human_step_summary(
+                "command.batch",
+                r#"[{"step":0,"command":"node.set","ok":true,"result":{}},{"step":1,"command":"node.set","ok":true,"result":{}}]"#,
+                true
+            ),
+            "2 commands succeeded"
+        );
+        assert_eq!(human_step_summary("batch", r#"[{"id":1},{"id":2}]"#, true), "2 commands succeeded");
+        assert_eq!(human_step_summary("batch", "step 1 (node.set): no such layer", false), "step 1 (node.set): no such layer");
+        assert_eq!(human_step_summary("get_node", r#"{"comments": [{"id": 1"#, true), "Loaded comments");
+        assert_eq!(human_step_summary("save_file", "permission denied", false), "permission denied");
+        // Non-layer numeric IDs (e.g. comment.add) must not be summarized as a canvas Layer #N.
+        assert_eq!(step_summary("comment.add", r#"{"id":7,"link":"figcraft://comment/7"}"#, true), StepSummary::Completed);
+        assert_eq!(step_summary("create_node", r#"{"id":7}"#, true), StepSummary::LayerId(7));
+        // No-op undo/redo must report nothing to undo/redo rather than "Completed".
+        assert_eq!(step_summary("undo", r#"{"undone":false}"#, true), StepSummary::NothingToUndo);
+        assert_eq!(step_summary("redo", r#"{"redone":false}"#, true), StepSummary::NothingToRedo);
+        assert_eq!(step_title("undo", None).for_outcome(&StepSummary::NothingToUndo), StepTitle::Undo);
+        assert_eq!(step_title("redo", None).for_outcome(&StepSummary::NothingToRedo), StepTitle::Redo);
+    }
+
+    #[test]
+    fn list_commands_summaries_use_structured_counts() {
+        assert_eq!(step_summary("list_commands", "27 commands (id — label [menu]):\n...", true), StepSummary::Commands(27));
+        assert_eq!(step_summary("list_commands", "1 commands (id — label [menu]):\n...", true), StepSummary::Commands(1));
+        assert_eq!(human_step_summary("list_commands", "1 commands (id — label [menu]):\n...", true), "1 command");
+        assert_eq!(step_summary("list_commands", "no command matches `bogus`", true), StepSummary::Commands(0));
+        assert_eq!(human_step_summary("list_commands", "no command matches `bogus`", true), "No commands");
+    }
+
+    #[test]
+    fn design_fix_distinguishes_previews_and_no_ops() {
+        assert_eq!(step_title("design.fix", Some(&json!({"dryRun": true}))), StepTitle::PreviewedDesignFixes);
+        assert_eq!(step_title("run_command", Some(&json!({"command": "design.fix", "params": {"dryRun": true}}))), StepTitle::PreviewedDesignFixes);
+        assert_eq!(step_title("design.fix", Some(&json!({"dryRun": false}))), StepTitle::AppliedDesignFixes);
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"changed":3}"#, true), StepSummary::DesignFixesPreview(3));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":true,"changed":3}"#, true), "3 fixes previewed");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"changed":1}"#, true), StepSummary::DesignFixesPreview(1));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":true,"changed":1}"#, true), "1 fix previewed");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"changed":0}"#, true), StepSummary::DesignFixesPreview(0));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":true,"changed":0}"#, true), "No fixes to apply");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"changed":0}"#, true), StepSummary::DesignFixesApplied(0));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":false,"changed":0}"#, true), "No fixes applied");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"changed":1}"#, true), StepSummary::DesignFixesApplied(1));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":false,"changed":1}"#, true), "1 fix applied");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"changed":4}"#, true), StepSummary::DesignFixesApplied(4));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":false,"changed":4}"#, true), "4 fixes applied");
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::DesignFixesPreview(2)), StepTitle::PreviewedDesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(0)), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(0)), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(2)), StepTitle::AppliedDesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesPreview(0)), StepTitle::PreviewedDesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::Completed), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::Completed), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::Empty), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::Text("done".into())), StepTitle::DesignFixes);
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"truncated":true,"changed":0}"#, true), StepSummary::DesignFixesTruncated);
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"truncated":true,"changed":0}"#, true), StepSummary::DesignFixesTruncated);
+        assert_eq!(StepSummary::DesignFixesTruncated.to_english(), "Review incomplete (layer limit reached)");
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::DesignFixesTruncated), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesTruncated), StepTitle::DesignFixes);
+    }
+
+    #[test]
+    fn design_fix_handles_real_truncated_and_cli_shortened_responses() {
+        let mut s = figcraft_engine::Session::new();
+        let page = s.page().expect("page");
+        let _off_grid = s
+            .execute(
+                "node.create",
+                &json!({"type": "frame", "name": "Off grid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 40.0, "props": {"layout": "vertical", "gap": 13}}),
+            )
+            .expect("off-grid frame");
+        let zero = s.execute("design.fix", &json!({"scope": "page", "limit": 1_000, "rules": ["radius.off-scale"]})).expect("zero-change design.fix");
+        let zero_json = serde_json::to_string(&zero).expect("json");
+        assert!(zero_json.chars().count() > 160, "expected >160 chars: {zero_json}");
+        let shortened = summarize(&zero_json);
+        let shortened_summary = step_summary("design.fix", &shortened, true);
+        assert_eq!(shortened_summary, StepSummary::Completed);
+        assert_eq!(step_title("design.fix", None).for_outcome(&shortened_summary), StepTitle::DesignFixes);
+
+        {
+            let doc = s.doc_mut().expect("doc");
+            for i in 0..1_002 {
+                doc.create(page, figcraft_doc::NodeKind::Rectangle, &format!("Filler {i}"), 0.0, 0.0, 1.0, 1.0).expect("filler");
+            }
+        }
+        let trunc = s
+            .execute("design.fix", &json!({"scope": "page", "limit": 1_000, "rules": ["spacing.off-grid"], "dryRun": true}))
+            .expect("truncated dryRun design.fix");
+        assert_eq!(trunc["truncated"], true, "{trunc}");
+        assert_eq!(trunc["changed"], 0, "{trunc}");
+        let trunc_json = serde_json::to_string(&trunc).expect("json");
+        let trunc_summary = step_summary("design.fix", &trunc_json, true);
+        assert_eq!(trunc_summary, StepSummary::DesignFixesTruncated);
+        assert_eq!(step_title("design.fix", Some(&json!({"dryRun": true}))).for_outcome(&trunc_summary), StepTitle::DesignFixes);
+    }
+
+    #[test]
+    fn reclipping_raw_details_preserves_exact_omitted_byte_count() {
+        fn parse_kept_and_omitted(text: &str) -> (usize, usize) {
+            let (head, prev, tail) = split_omission_marker(text).expect("single omission marker");
+            (head.len() + tail.len(), prev)
+        }
+
+        // Pre-clipped 20,000-byte ASCII body re-clipped under a command header keeps exact total.
+        let original = "a".repeat(20_000);
+        let pre_clipped = clip_raw_details(&original, RAW_DETAILS_MAX_BYTES);
+        let formatted = format_raw_details("get_node", &pre_clipped, RAW_DETAILS_MAX_BYTES);
+        assert!(formatted.len() <= RAW_DETAILS_MAX_BYTES, "{}", formatted.len());
+        let body = formatted.strip_prefix("get_node\n").expect("header");
+        let (kept, omitted) = parse_kept_and_omitted(body);
+        assert_eq!(kept + omitted, 20_000);
+
+        // Multibyte UTF-8 characters stay on valid boundaries and preserve exact byte totals.
+        let multibyte = "é🎉".repeat(3_000);
+        let pre_mb = clip_raw_details(&multibyte, RAW_DETAILS_MAX_BYTES);
+        let formatted_mb = format_raw_details("get_node", &pre_mb, RAW_DETAILS_MAX_BYTES);
+        assert!(formatted_mb.len() <= RAW_DETAILS_MAX_BYTES, "{}", formatted_mb.len());
+        let body_mb = formatted_mb.strip_prefix("get_node\n").expect("header");
+        let (kept_mb, omitted_mb) = parse_kept_and_omitted(body_mb);
+        assert_eq!(kept_mb + omitted_mb, multibyte.len());
+
+        // Ambiguous duplicate markers are treated as literal content instead of corrupting counts.
+        let dup_prefix = format!("{OMIT_PREFIX}10{OMIT_SUFFIX}middle{OMIT_PREFIX}20{OMIT_SUFFIX}");
+        let dup = format!("{dup_prefix}{}", "z".repeat(10_000));
+        assert!(split_omission_marker(&dup).is_none());
+        let clipped_dup = clip_raw_details(&dup, RAW_DETAILS_MAX_BYTES);
+        assert!(clipped_dup.len() <= RAW_DETAILS_MAX_BYTES);
+        assert!(clipped_dup.starts_with(&dup_prefix), "literal markers remain intact");
+        let last_start = clipped_dup.rfind(OMIT_PREFIX).expect("new omission marker");
+        let num_start = last_start + OMIT_PREFIX.len();
+        let suffix_rel = clipped_dup[num_start..].find(OMIT_SUFFIX).expect("new marker suffix");
+        let omitted_dup = clipped_dup[num_start..num_start + suffix_rel].parse::<usize>().expect("omitted count");
+        let kept_dup = last_start + (clipped_dup.len() - (num_start + suffix_rel + OMIT_SUFFIX.len()));
+        assert_eq!(kept_dup + omitted_dup, dup.len());
+
+        // End-to-end `Agent::run_tool` computes Details before `TOOL_TEXT_MAX` clipping.
+        for total_len in [20_000usize, 100_000usize] {
+            let payload_value = json!({"payload": "x".repeat(total_len - 14)});
+            let expected_len = serde_json::to_string(&payload_value).expect("json").len();
+            assert_eq!(expected_len, total_len);
+            let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+            let reply_value = payload_value.clone();
+            let server = std::thread::spawn(move || {
+                let call = bridge.calls.recv_timeout(std::time::Duration::from_secs(5)).expect("tool call");
+                let _ = call.reply.send(Ok(reply_value));
+            });
+            let mut agent = agent_for("https://example.test/v1", "m");
+            agent.backend = remote;
+            let ended = std::sync::Mutex::new(None::<String>);
+            let call = Invocation { id: "c1".into(), name: "run_command".into(), args: json!({"command": "long.payload"}), args_raw: String::new() };
+            agent.run_tool(
+                call,
+                &|e| {
+                    if let ChatEvent::ToolEnd { text, .. } = e
+                        && let Ok(mut out) = ended.lock()
+                    {
+                        *out = Some(text);
+                    }
+                },
+                &Arc::new(AtomicBool::new(false)),
+            );
+            server.join().expect("server thread");
+            let details = ended.into_inner().expect("ended").expect("ToolEnd received");
+            let full = format_raw_details("long.payload", &details, RAW_DETAILS_MAX_BYTES);
+            assert!(full.len() <= RAW_DETAILS_MAX_BYTES, "len={}", full.len());
+            let body = full.strip_prefix("long.payload\n").expect("header");
+            let (kept, omitted) = parse_kept_and_omitted(body);
+            assert_eq!(kept + omitted, total_len, "original={total_len}, kept={kept}, omitted={omitted}");
+        }
+    }
+
+    #[test]
+    fn api_key_tool_end_keeps_raw_payload_up_to_8kib_and_summarizes_before_clipping() {
+        let mut s = figcraft_engine::Session::new();
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let server = std::thread::spawn(move || {
+            let call = bridge.calls.recv_timeout(std::time::Duration::from_secs(5)).expect("tool call");
+            let command = call.params["command"].as_str().unwrap_or_default().to_string();
+            let result = if command == "long.output" {
+                let children: Vec<Value> = (0..180).map(|i| json!({"id": i + 2, "name": format!("Child {i:03} {}", "x".repeat(48))})).collect();
+                Ok(json!({
+                    "id": 1,
+                    "node": {
+                        "id": 1,
+                        "name": "Hero Card",
+                        "absoluteBounds": {"width": 640.0, "height": 360.0},
+                        "children": children,
+                    }
+                }))
+            } else {
+                s.execute(&command, &call.params["params"]).map_err(|e| e.to_string())
+            };
+            let _ = call.reply.send(result);
+        });
+        let mut agent = agent_for("https://example.test/v1", "m");
+        agent.backend = remote;
+        let ended = std::sync::Mutex::new(None::<(String, Option<StepSummary>)>);
+        let call = Invocation { id: "c1".into(), name: "run_command".into(), args: json!({"command": "long.output"}), args_raw: String::new() };
+        agent.run_tool(
+            call,
+            &|e| {
+                if let ChatEvent::ToolEnd { text, summary, .. } = e
+                    && let Ok(mut out) = ended.lock()
+                {
+                    *out = Some((text, summary));
+                }
+            },
+            &Arc::new(AtomicBool::new(false)),
+        );
+        server.join().expect("server thread");
+        let (ended_text, ended_summary) = ended.into_inner().expect("ended").expect("ToolEnd received");
+        assert!(ended_text.len() > 4_000, "keeps far more than the 160-char summary: {}", ended_text.len());
+        assert!(ended_text.contains("bytes left out"), "clips oversized payloads to 8 KiB");
+        assert!(ended_text.len() <= 8_192, "strictly within 8 KiB: {}", ended_text.len());
+        assert_eq!(
+            ended_summary,
+            Some(StepSummary::Layer { name: "Hero Card".into(), dims: Some((640, 360)), children: 180 }),
+            "structured summary is parsed from the full JSON before clipping"
+        );
+    }
+
+    #[test]
+    fn self_review_look_includes_actual_screenshot_metadata_in_tool_end() {
+        let mut headless = figcraft_mcp::Headless::new();
+        figcraft_mcp::Backend::call(
+            &mut headless,
+            "engine.execute",
+            json!({"command": "node.create", "params": {"type": "frame", "name": "Card", "width": 200, "height": 120}}),
+        )
+        .expect("frame");
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let server = std::thread::spawn(move || {
+            while let Ok(call) = bridge.calls.recv() {
+                let answer = figcraft_mcp::Backend::call(&mut headless, &call.method, call.params);
+                let _ = call.reply.send(answer);
+            }
+        });
+        let mut agent = agent_for("https://example.test/v1", "m");
+        agent.backend = remote;
+        let ended = std::sync::Mutex::new(None::<(bool, String, String, Option<StepSummary>)>);
+        let img = agent.look(&|e| {
+            if let ChatEvent::ToolEnd { ok, title, text, summary, .. } = e
+                && let Ok(mut out) = ended.lock()
+            {
+                *out = Some((ok, title, text, summary));
+            }
+        });
+        drop(agent);
+        server.join().expect("server thread");
+        assert!(img.is_some(), "self-review captures a screenshot image");
+        let (ok, title, text, summary) = ended.into_inner().expect("ended").expect("ToolEnd received");
+        assert!(ok);
+        assert_eq!(title, "Checking the result");
+        assert_ne!(text, "Looking at the canvas", "self-review Details must carry real screenshot metadata, not canned prose");
+        assert!(text.contains("\"width\"") && text.contains("\"height\""), "screenshot metadata JSON preserved: {text}");
+        assert!(matches!(summary, Some(StepSummary::Screenshot { width, height }) if width > 0 && height > 0), "{summary:?}");
+    }
+
+    /// The names of the tools a chat request `body` offers the model.
+    fn offered_tools(body: &str) -> Vec<String> {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        v["tools"].as_array().into_iter().flatten().filter_map(|t| t.pointer("/function/name").and_then(Value::as_str).map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn a_mode_switch_mid_turn_reaches_the_next_request_and_a_developer_mode_turn_stays_read_only() {
+        for started_reading in [false, true] {
+            let live = Arc::new(AtomicBool::new(started_reading));
+            let switch = live.clone();
+            // The window switches mode while the first answer's tool call runs.
+            let (base, bodies) = stand_in(json!({"data": []}), move |n| {
+                if n == 1 {
+                    switch.store(!started_reading, Ordering::Relaxed);
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                        "function": {"name": crate::skills::TOOL_NAME, "arguments": "{\"name\":\"none\"}"}}]}, "finish_reason": "tool_calls"}]})
+                } else {
+                    json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]})
+                }
+            });
+            let mut agent = stand_in_agent(&base, "m");
+            agent.read_only = live;
+            let cancel = Arc::new(AtomicBool::new(false));
+            agent.run_turn("what is this?", None, &|_| {}, &cancel).expect("a turn");
+            let bodies: Vec<String> = bodies.try_iter().collect();
+            assert_eq!(bodies.len(), 2, "two requests");
+            let edits = |body: &str| offered_tools(body).iter().any(|t| mutating(t, &json!({})));
+            assert_eq!(edits(&bodies[0]), !started_reading, "the first request has the mode the turn was sent in");
+            // Started in Design: the switch reaches the next request. Started in Developer Mode: it holds.
+            assert!(!edits(&bodies[1]), "{started_reading}: the next request reads only: {:?}", offered_tools(&bodies[1]));
+            assert!(bodies[1].contains("Developer Mode is on"), "{started_reading}: and its instructions say so");
+        }
+    }
+
+    #[test]
+    fn developer_mode_sends_no_tool_that_edits_and_leaving_it_gives_them_back() {
+        let (base, bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent.read_only.store(true, Ordering::Relaxed);
+        agent.run_turn("what is this?", None, &|_| {}, &cancel).expect("a turn");
+        let body = bodies.try_recv().expect("the request reached the model");
+        let tools = offered_tools(&body);
+        assert!(tools.iter().any(|t| t == crate::readonly::READ_TOOL), "{tools:?}");
+        for t in &tools {
+            // Every tool offered is one Developer Mode runs, and none of them changes the canvas.
+            assert_eq!(crate::readonly::refusal(t, &json!({"command": "inspect.code"})), None, "{t} is offered in Developer Mode");
+            assert!(!mutating(t, &json!({})), "{t}");
+        }
+        assert!(body.contains("Developer Mode is on"), "the instructions say so");
+
+        agent.read_only.store(false, Ordering::Relaxed);
+        agent.run_turn("make a card", None, &|_| {}, &cancel).expect("a turn");
+        let body = bodies.try_recv().expect("the request reached the model");
+        let tools = offered_tools(&body);
+        for t in ["run_command", "create_node", "set_properties", "batch"] {
+            assert!(tools.iter().any(|x| x == t), "{t} is back: {tools:?}");
+        }
+        assert!(!body.contains("Developer Mode is on"), "and the note is gone");
+    }
+
+    #[test]
+    fn a_saved_chat_resumes_the_command_line_conversation_in_its_mode() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("chat.context.json");
+        for kind in [ApiKind::Codex, ApiKind::ClaudeCode, ApiKind::OpenCode] {
+            let cli = kind.cli_kind().expect("a command-line agent");
+            let mut agent = agent_for("https://api.example.com/v1", "m");
+            agent.set_provider(Provider::new("Agent", kind, ""));
+            // Its last turn ran in Developer Mode, in Design, or was interrupted while the mode changed.
+            for mode in [Some(true), Some(false), None] {
+                agent.cli.set_resume(Some(craft_agent::Resume::new(cli, "s-1", mode)));
+                agent.save_history(&path).expect("saved");
+                let mut back = agent_for("https://api.example.com/v1", "m");
+                back.set_provider(Provider::new("Agent", kind, ""));
+                back.load_history(&path).expect("loaded");
+                assert_eq!(back.cli.resume(), Some(craft_agent::Resume::new(cli, "s-1", mode)), "{kind:?} {mode:?}");
+            }
+            let mut back = agent_for("https://api.example.com/v1", "m");
+            back.set_provider(Provider::new("Agent", kind, ""));
+            back.load_history(&path).expect("loaded");
+            // An API connection runs no program: its conversation starts over there.
+            back.set_provider(Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.example.com/v1"));
+            assert_eq!(back.cli.resume(), None, "{kind:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_sent_in_developer_mode_reads_only_whatever_the_live_flag_says_when_it_runs() {
+        let (base, bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // The flag was set back (another window designs) before the thread took the turn up.
+        agent.read_only.store(false, Ordering::Relaxed);
+        agent.run_turn_as("what is this?", None, Vec::new(), true, &|_| {}, &cancel).expect("a turn");
+        let body = bodies.try_recv().expect("the request reached the model");
+        let tools = offered_tools(&body);
+        assert!(tools.iter().all(|t| !mutating(t, &json!({}))), "{tools:?}");
+        assert!(body.contains("Developer Mode is on"), "the instructions say so");
+    }
+
+    #[test]
+    fn developer_mode_gives_code_and_changes_offers_assets_and_refuses_edits() {
+        use figcraft_engine::Session;
+        let mut s = Session::new();
+        let made = s.execute("node.create", &json!({"type": "frame", "name": "Card", "width": 200, "height": 120})).expect("a frame");
+        let f = made["id"].as_u64().expect("its id");
+        s.execute("export.add", &json!({"ids": [f]})).expect("an export setting");
+        let version =
+            s.execute("file.saveVersion", &json!({"name": "Handoff"})).expect("a version")["id"].as_str().map(str::to_string).expect("its id");
+        s.execute("node.set", &json!({"id": f, "props": {"name": "Card large", "width": 240}})).expect("an edit since");
+        let code = s.execute("inspect.code", &json!({"id": f, "language": "react"})).expect("code");
+        let changes = s.execute("version.compare", &json!({"from": version})).expect("changes");
+        let depth = s.undo_depth();
+
+        let calls = [
+            json!({"name": crate::readonly::READ_TOOL, "arguments": json!({"command": "inspect.code", "params": {"id": f, "language": "react"}}).to_string()}),
+            json!({"name": crate::readonly::READ_TOOL, "arguments": json!({"command": "version.compare", "params": {"from": version}}).to_string()}),
+            json!({"name": crate::readonly::OFFER_TOOL, "arguments": json!({"ids": [f]}).to_string()}),
+            json!({"name": "create_node", "arguments": json!({"type": "frame"}).to_string()}),
+            json!({"name": "run_command", "arguments": json!({"command": "file.exportLayers", "params": {"assets": true, "dir": "."}}).to_string()}),
+        ];
+        let (base, bodies) = stand_in(json!({"data": []}), move |n| match calls.get(n - 1) {
+            Some(call) => {
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("c{n}"), "function": call}]}, "finish_reason": "tool_calls"}]})
+            }
+            None => json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}),
+        });
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = offered.clone();
+        let turn = std::thread::spawn(move || {
+            let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+            p.model = "m".into();
+            p.api_key = "k".into();
+            let mut agent = Agent::new(p, remote);
+            agent.read_only.store(true, Ordering::Relaxed);
+            let out = move |e: ChatEvent| {
+                if let ChatEvent::ExportOffer(a) = e
+                    && let Ok(mut o) = seen.lock()
+                {
+                    o.extend(a.assets);
+                }
+            };
+            agent.run_turn("code, changes and the assets", None, &out, &Arc::new(AtomicBool::new(false)))
+        });
+        // The window: every call the agent makes runs on the session, as the app runs it.
+        let mut commands = Vec::new();
+        while !turn.is_finished() {
+            let Ok(call) = bridge.calls.recv_timeout(std::time::Duration::from_millis(20)) else { continue };
+            let command = call.params["command"].as_str().unwrap_or_default().to_string();
+            let answer = s.execute(&command, &call.params["params"]).map_err(|e| e.to_string());
+            commands.push(command);
+            let _ = call.reply.send(answer);
+        }
+        turn.join().expect("the turn ends").expect("and succeeds");
+
+        // The tool's answer, as the next request hands it back to the model.
+        let bodies: Vec<String> = bodies.try_iter().collect();
+        assert_eq!(bodies.len(), 6, "one request per step");
+        let result = |i: usize| -> String {
+            let v: Value = serde_json::from_str(&bodies[i]).unwrap_or(Value::Null);
+            let last = v["messages"].as_array().and_then(|m| m.last()).cloned().unwrap_or(Value::Null);
+            assert_eq!(last["role"], "tool", "{last}");
+            last["content"].as_str().unwrap_or_default().to_string()
+        };
+        assert_eq!(serde_json::from_str::<Value>(&result(1)).ok(), Some(code), "the code is inspect.code's");
+        assert_eq!(serde_json::from_str::<Value>(&result(2)).ok(), Some(changes), "the changes are the comparison's");
+        let assets = offered.lock().map(|o| o.clone()).unwrap_or_default();
+        assert_eq!(assets.iter().map(|a| a.id).collect::<Vec<_>>(), vec![f], "the frame is offered for export");
+        assert!(result(4).contains("Developer Mode only inspects") && result(5).contains("Developer Mode only inspects"), "edits are refused");
+        assert!(commands.iter().all(|c| c.starts_with("inspect.") || c == "version.compare"), "nothing was written: {commands:?}");
+        assert_eq!(s.undo_depth(), depth, "and the file is unchanged");
+    }
+
+    #[test]
+    fn code_longer_than_the_model_is_sent_reaches_the_conversation_whole() {
+        use figcraft_engine::Session;
+        let mut s = Session::new();
+        let f = s.execute("node.create", &json!({"type": "frame", "name": "Long page", "width": 400, "height": 400})).expect("a frame")["id"]
+            .as_u64()
+            .expect("its id");
+        let words = "A paragraph long enough that a few hundred of them make more code than one tool result carries. ".repeat(3);
+        for i in 0..300 {
+            s.execute("node.create", &json!({"type": "text", "parent": f, "y": i * 20, "text": format!("{i} {words}")})).expect("a text");
+        }
+        let code = s.execute("inspect.code", &json!({"id": f, "language": "react"})).expect("code")["code"].as_str().expect("text").to_string();
+        assert!(code.len() > TOOL_TEXT_MAX, "longer than the model is sent: {}", code.len());
+
+        let call = json!({"name": crate::readonly::READ_TOOL, "arguments": json!({"command": "inspect.code", "params": {"id": f, "language": "react"}}).to_string()});
+        let (base, bodies) = stand_in(json!({"data": [{"id": "m", "context_window": 1_000_000, "max_output_tokens": 8_192}]}), move |n| {
+            if n == 1 {
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": call}]}, "finish_reason": "tool_calls"}]})
+            } else {
+                json!({"choices": [{"delta": {"content": "Here it is."}, "finish_reason": "stop"}]})
+            }
+        });
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        let turn = std::thread::spawn(move || {
+            let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+            p.model = "m".into();
+            p.api_key = "k".into();
+            let mut agent = Agent::new(p, remote);
+            agent.read_only.store(true, Ordering::Relaxed);
+            let out = move |e: ChatEvent| {
+                if let ChatEvent::Code { language, code } = e
+                    && let Ok(mut o) = seen.lock()
+                {
+                    o.push((language, code));
+                }
+            };
+            agent.run_turn("the React code of the page", None, &out, &Arc::new(AtomicBool::new(false)))
+        });
+        while !turn.is_finished() {
+            let Ok(call) = bridge.calls.recv_timeout(std::time::Duration::from_millis(20)) else { continue };
+            let command = call.params["command"].as_str().unwrap_or_default().to_string();
+            let _ = call.reply.send(s.execute(&command, &call.params["params"]).map_err(|e| e.to_string()));
+        }
+        turn.join().expect("the turn ends").expect("and succeeds");
+
+        let shown = shown.lock().map(|o| o.clone()).unwrap_or_default();
+        assert_eq!(shown.len(), 1, "one block of code");
+        assert_eq!(shown[0].0, "react");
+        assert!(shown[0].1 == code, "the conversation shows inspect.code's text whole");
+        let sent: Vec<String> = bodies.try_iter().collect();
+        let v: Value = serde_json::from_str(sent.last().map_or("", String::as_str)).unwrap_or(Value::Null);
+        let to_model = v["messages"].as_array().and_then(|m| m.iter().rev().find(|x| x["role"] == "tool")).cloned().unwrap_or(Value::Null);
+        assert!(to_model["content"].as_str().is_some_and(|t| t.len() < code.len()), "while the model gets a clipped copy");
+    }
+
+    #[test]
+    fn comment_resolve_distinguishes_resolved_and_reopened() {
+        assert_eq!(
+            step_title("run_command", Some(&json!({"command": "comment.resolve", "params": {"id": 1, "resolved": false}}))),
+            StepTitle::ReopenedComment
+        );
+        assert_eq!(StepTitle::ReopenedComment.to_english(), "Reopened comment");
+        assert_eq!(
+            step_title("run_command", Some(&json!({"command": "comment.resolve", "params": {"id": 1, "resolved": true}}))),
+            StepTitle::ResolvedComment
+        );
+        assert_eq!(step_title("comment.resolve", Some(&json!({"id": 1}))), StepTitle::ResolvedComment);
+        assert_eq!(step_title("comment.resolve", Some(&json!({"resolved": false}))), StepTitle::ReopenedComment);
+    }
+
+    #[test]
+    fn export_assets_distinguishes_listings_and_actual_exports() {
+        // `dryRun: true` ignores `dir` (matching `crates/mcp/src/tools.rs`).
+        assert_eq!(step_title("export_assets", Some(&json!({"dryRun": true, "dir": "/tmp/out"}))), StepTitle::ListedAssets);
+        assert_eq!(StepTitle::ListedAssets.to_english(), "Listed assets");
+        assert_eq!(step_title("export_assets", Some(&json!({"dir": "/tmp/out"}))), StepTitle::ExportedAssets);
+        assert_eq!(step_title("run_command", Some(&json!({"command": "file.exportAssets", "params": {"ids": [1]}}))), StepTitle::ListedAssets);
+        assert_eq!(
+            step_title("run_command", Some(&json!({"command": "file.exportAssets", "params": {"ids": [1], "dir": "/tmp/out"}}))),
+            StepTitle::ExportedAssets
+        );
+
+        let listed_0 = step_summary("export_assets", r#"{"assets":[],"skipped":[]}"#, true);
+        assert_eq!(listed_0, StepSummary::AssetsListed(0));
+        assert_eq!(listed_0.to_english(), "No assets listed");
+        let listed_1 = step_summary("file.exportAssets", r#"{"assets":[{"id":1}],"skipped":[]}"#, true);
+        assert_eq!(listed_1, StepSummary::AssetsListed(1));
+        assert_eq!(listed_1.to_english(), "1 asset listed");
+        let listed_3 = step_summary("export_assets", r#"{"assets":[{"id":1},{"id":2},{"id":3}],"skipped":[]}"#, true);
+        assert_eq!(listed_3, StepSummary::AssetsListed(3));
+        assert_eq!(listed_3.to_english(), "3 assets listed");
+        assert_eq!(step_title("export_assets", None).for_outcome(&listed_3), StepTitle::ListedAssets);
+
+        let exp_none = step_summary("export_assets", r#"{"assets":[],"dir":"/out","written":0,"reused":0}"#, true);
+        assert_eq!(exp_none.to_english(), "No assets exported");
+        let exp_one = step_summary("export_assets", r#"{"assets":[{}],"dir":"/out","written":1,"reused":0}"#, true);
+        assert_eq!(exp_one.to_english(), "1 asset exported");
+        let exp_many = step_summary("export_assets", r#"{"assets":[{},{}],"dir":"/out","written":2,"reused":0}"#, true);
+        assert_eq!(exp_many.to_english(), "2 assets exported");
+        let reused_one = step_summary("export_assets", r#"{"assets":[{}],"dir":"/out","written":0,"reused":1}"#, true);
+        assert_eq!(reused_one.to_english(), "1 asset already up to date");
+        let reused_many = step_summary("export_assets", r#"{"assets":[{},{}],"dir":"/out","written":0,"reused":2}"#, true);
+        assert_eq!(reused_many.to_english(), "2 assets already up to date");
+        let mixed = step_summary("export_assets", r#"{"assets":[{},{},{}],"dir":"/out","written":2,"reused":1}"#, true);
+        assert_eq!(mixed.to_english(), "2 exported, 1 up to date");
+        assert_eq!(step_title("export_assets", Some(&json!({"dryRun": true}))).for_outcome(&mixed), StepTitle::ExportedAssets);
     }
 }

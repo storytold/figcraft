@@ -1,10 +1,10 @@
 use super::layout::{Chrome, FULL, Place};
 use super::player::player;
-use super::scroll::page_settings;
 use super::{
     Align2, Color32, CornerRadius, Document, Easing, FigApp, HashSet, Icon, Id, NodeId, Pos2, PresentScale, Presenter, PrototypeSettings, Rect,
     Sense, Stroke, Tokens, Transition, Ui, icons, json, pos2, regular, tr, vec2, widgets,
 };
+use crate::controls::EditorUi as _;
 use crate::{TitleBar, tabs};
 
 /// What the player's top bar asked for.
@@ -27,6 +27,8 @@ pub(super) enum BarAction {
     /// Move the preview pane into a window of its own, or back over the canvas; move the
     /// presentation in a tab into a window of its own.
     PopOut,
+    /// Turn the pane's following on or off: the editor selects and shows each screen it reaches.
+    Follow,
 }
 
 /// A presentation in an OS window of its own beside the editor (desktop): the full presenter,
@@ -37,6 +39,8 @@ pub struct PresentWindow {
     pub doc_uid: u64,
     /// Its comment mode's open thread and draft, apart from the editor's.
     pub comments: crate::comments::CommentUi,
+    /// The toast it raised and until when it shows, in this window, which may cover the editor.
+    pub toast: Option<(String, f64)>,
 }
 
 /// Where a full presenter plays, and what it may do there.
@@ -108,7 +112,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 None => app.ui.present.take(),
             };
             if let (Some(pres), Some(doc_uid)) = (closed, tab_file.or_else(|| app.session.ds().ok().map(|d| d.uid))) {
-                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default() });
+                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default(), toast: None });
             }
         }
         None => {}
@@ -121,7 +125,7 @@ pub fn open_window(app: &mut FigApp, start: NodeId) {
     let Ok(ds) = app.session.ds() else { return };
     let mut pres = Presenter::new(start);
     pres.view = app.ui.present_view;
-    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default() });
+    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default(), toast: None });
 }
 
 /// The presentation's own OS window.
@@ -182,12 +186,25 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
         }
         // Its comment mode keeps its own thread and draft, so the editor's stay as they are.
         std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        // What it says (a refused device change, a copied link) shows here, not in the editor's
+        // window it may cover; the notifications keep it as they keep every toast.
+        let editor_toast = app.ui.toast.take();
         ended = full(app, ui, &mut w.pres, Host { live, view_only: false, window: true, pop: false, owner: Some(w.doc_uid) });
+        if let Some((msg, _)) = std::mem::replace(&mut app.ui.toast, editor_toast) {
+            w.toast = Some((msg, now + crate::clock::TOAST_SECS));
+        }
         std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        w.toast = w.toast.take().filter(|(_, until)| *until > now);
+        if let Some((msg, _)) = &w.toast {
+            FigApp::draw_toast(ui.ctx(), msg.clone());
+        }
         if ui.input(|i| i.viewport().close_requested()) {
             ended = Some(Ended::Close);
         }
     });
+    if let Some((_, until)) = &w.toast {
+        crate::clock::repaint_in(ctx, until - now);
+    }
     if ended != Some(Ended::Close) {
         app.ui.present_window = Some(w);
     }
@@ -231,7 +248,7 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     let mut action = None;
     // Typing a reply to a comment keeps the keys from the prototype, and so does the link notice
     // while it shows; Shift+C shows the comments.
-    let typing = crate::a11y::field_focused(&ctx) || pres.link_notice.is_some();
+    let typing = super::player::typing_elsewhere(&ctx) || pres.link_notice.is_some();
     if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
         action = Some(BarAction::Comments);
     }
@@ -382,18 +399,17 @@ fn choose_device_in(app: &mut FigApp, owner: Option<u64>, p: &mut Presenter, dev
 /// open file `owner` and the page `p` plays, without the editor's tab or page changing on screen.
 /// Whether it was saved; a refusal shows as a toast.
 fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params: serde_json::Value) -> bool {
+    // Tabs and windows both edit the page that owns the flow, independently of the editor.
+    let Some(page) = p.settings_page else { return false };
+    params["page"] = json!(page);
     let Some(uid) = owner else { return app.run("proto.settings", params).is_some() };
     let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return false };
-    // The presented page by id: the editor's page, selection and undo stay as they are.
-    if let Some(page) = p.doc.as_ref().and_then(|d| d.page_of(p.current)) {
-        params["page"] = json!(page);
-    }
     let result = app.session.execute("proto.settings", &params);
     app.session.put_back(forward);
     match result {
         Ok(_) => true,
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             false
         }
     }
@@ -408,7 +424,7 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
     let doc = p.doc.as_ref()?;
     let frames = doc.top_frames(doc.page_of(p.current).unwrap_or(p.current));
     let index = frames.iter().position(|id| *id == p.current);
-    let settings = page_settings(doc, p.current);
+    let settings = p.settings(doc);
     let mut navigate = None;
     let mut device_choice = None;
     egui::Area::new(Id::unique("present_navigation")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -18.0)).order(egui::Order::Foreground).show(
@@ -423,8 +439,9 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
                     ui.horizontal(|ui| {
                         let prev = index.and_then(|i| i.checked_sub(1)).and_then(|i| frames.get(i)).copied();
                         let next = index.and_then(|i| frames.get(i + 1)).copied();
-                        let previous =
-                            ui.add_enabled(prev.is_some(), egui::Button::new("").min_size(vec2(26.0, 24.0))).on_hover_text(tr("Previous frame"));
+                        let previous = ui
+                            .add_enabled(prev.is_some(), crate::controls::Action::new("").min_size(vec2(26.0, 24.0)))
+                            .on_hover_text(tr("Previous frame"));
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(previous.rect.center(), vec2(21.0, 21.0)),
@@ -434,9 +451,10 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
                         if previous.clicked() {
                             navigate = prev;
                         }
-                        ui.label(egui::RichText::new(format!("{} / {}", index.map_or(0, |i| i + 1), frames.len())).color(t.text));
-                        let following =
-                            ui.add_enabled(next.is_some(), egui::Button::new("").min_size(vec2(26.0, 24.0))).on_hover_text(tr("Next frame"));
+                        ui.caption(egui::RichText::new(format!("{} / {}", index.map_or(0, |i| i + 1), frames.len())).color(t.text));
+                        let following = ui
+                            .add_enabled(next.is_some(), crate::controls::Action::new("").min_size(vec2(26.0, 24.0)))
+                            .on_hover_text(tr("Next frame"));
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(following.rect.center(), vec2(21.0, 21.0)),
@@ -446,7 +464,7 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
                         if following.clicked() {
                             navigate = next;
                         }
-                        ui.separator();
+                        ui.rule();
                         if devices {
                             device_choice = device_menu(ui, &settings, t.icon_secondary);
                         }
@@ -482,7 +500,7 @@ fn device_menu(ui: &mut Ui, settings: &PrototypeSettings, chevron: Color32) -> O
                     choice = Some("None".to_owned());
                     ui.close();
                 }
-                ui.separator();
+                ui.rule();
                 for device in PrototypeSettings::DEVICES {
                     let label = format!("{}  {}×{}", device.name, device.width as u32, device.height as u32);
                     if ui.selectable_label(settings.device == device.name, label).clicked() {
@@ -490,7 +508,7 @@ fn device_menu(ui: &mut Ui, settings: &PrototypeSettings, chevron: Color32) -> O
                         ui.close();
                     }
                 }
-                ui.separator();
+                ui.rule();
                 if ui.selectable_label(settings.device == PrototypeSettings::CUSTOM_DEVICE, tr("Custom size")).clicked() {
                     choice = Some(PrototypeSettings::CUSTOM_DEVICE.to_owned());
                     ui.close();
@@ -508,6 +526,7 @@ pub(super) fn paint_menu_chevron(painter: &egui::Painter, button: Rect, color: C
 }
 
 fn navigation_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    // The immediate viewport handles clicks on these rows in the presentation window itself.
     ui.set_min_width(212.0);
     add(ui);
 }
@@ -596,7 +615,7 @@ fn link_notice(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context, id: Id)
             tr("This link opens your mail app to write a message:")
         };
         widgets::label(ui, what, t.text);
-        ui.add(egui::Label::new(egui::RichText::new(url.as_str()).font(regular(11.0)).color(t.text_secondary)).wrap());
+        ui.add(crate::controls::Caption::new(egui::RichText::new(url.as_str()).font(regular(11.0)).color(t.text_secondary)).wrap());
         ui.add_space(8.0);
         if let Some(skip) = skip.as_mut()
             && widgets::checkbox(ui, *skip, tr("Don't show this again"))
@@ -717,6 +736,7 @@ fn inspect_panel(app: &mut FigApp, ui: &mut Ui, pres: &Presenter) {
     let t = Tokens::get(ui.ctx());
     let found = pres.inspected.zip(pres.doc.as_ref()).and_then(|(id, doc)| doc.node(id).map(|n| (id, doc, n.name.clone())));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(widgets::SECTION_PAD);
         let Some((id, doc, name)) = found else {
             widgets::section_header(ui, tr("Inspect"), &[], false);
             widgets::note(ui, tr("Hover a layer to see its properties"), t.text_secondary);
@@ -759,6 +779,14 @@ pub struct Pane {
     pub window: bool,
     /// A toast shown in its own OS window (where a key there was pressed), and the time it goes.
     pub toast: Option<(String, f64)>,
+    /// The editor selects and shows each screen the prototype reaches (the bar's Follow button,
+    /// [`Pane::set_follow`]).
+    pub follow: bool,
+    /// The current screen still needs revealing, either after enabling Follow or after a held navigation.
+    reveal_pending: bool,
+    /// The screen just shown in the editor and the canvas it was last fitted in: fitted again
+    /// while the canvas changes around the new selection (the Design panel opening for it).
+    fitting: Option<(NodeId, Rect)>,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -774,8 +802,150 @@ impl Pane {
 
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None, follow: false, reveal_pending: false, fitting: None }
     }
+
+    /// Turns following on or off (the bar's Follow button, `proto.preview {follow}`, `ui.set
+    /// {previewFollow}`); turned on, the screen on now is shown in the editor (still, when it was
+    /// on already with that waiting).
+    pub fn set_follow(&mut self, on: bool) {
+        self.reveal_pending = on && (self.reveal_pending || !self.follow);
+        self.follow = on;
+    }
+
+    /// The pane's state for `ui.inspect`: its player's, and whether it follows.
+    pub fn inspect(&self) -> serde_json::Value {
+        let mut state = self.player.inspect();
+        state["follow"] = json!(self.follow);
+        state
+    }
+
+    /// Selects the screen the prototype shows in the editor (turning to its page), as the editor's
+    /// own selection would, and has [`Pane::fit`] bring it into view; its playback history stays.
+    /// Dev Mode's Focus view on another frame of its page moves to it, or ends where it can't show it.
+    fn reveal(&mut self, app: &mut FigApp) {
+        let frame = self.player.current;
+        let Ok(ds) = app.session.ds() else { return };
+        if ds.doc.top_level_frame(frame) != Some(frame) {
+            return;
+        }
+        let refocus = ds
+            .focused()
+            .filter(|f| *f != frame && ds.doc.page_of(*f) == ds.doc.page_of(frame))
+            .map(|_| figcraft_engine::devinspect::has_status(&ds.doc, frame));
+        let elsewhere = ds.doc.page_of(frame).filter(|p| *p != ds.page);
+        // Tried once per screen: a refusal isn't repeated every frame.
+        self.selected = Some(frame);
+        // As the page list turns pages: the page left keeps its view for when it is back.
+        if let Some(page) = elsewhere
+            && app.run("page.select", json!({"id": page})).is_none()
+        {
+            return;
+        }
+        if refocus == Some(true) {
+            if app.run("dev.focus", json!({"id": frame})).is_none() {
+                return;
+            }
+        } else {
+            if refocus == Some(false) {
+                app.run("dev.unfocus", json!({}));
+            }
+            if app.run("select.set", json!({"ids": [frame]})).is_none() {
+                return;
+            }
+        }
+        self.fitting = Some((frame, Rect::NOTHING));
+    }
+
+    /// Zooms the canvas to the screen just revealed: beside the pane where it floats over the
+    /// canvas (`covered`, on screen), below the bar in Focus view. Called every frame after the
+    /// panels and the canvas are laid out, it fits again while the canvas changes size, and stops
+    /// once it holds still, the prototype moves on, following is turned off, or the editor leaves
+    /// the screen (another selection or page keeps its own view).
+    fn fit(&mut self, app: &mut FigApp, covered: Option<Rect>) {
+        let Some((frame, last)) = self.fitting else { return };
+        let canvas = app.canvas.rect;
+        let Ok(ds) = app.session.ds() else {
+            self.fitting = None;
+            return;
+        };
+        let shown = ds.selection == [frame] && ds.doc.page_of(frame) == Some(ds.page);
+        if canvas == last || !self.follow || self.player.current != frame || !shown {
+            self.fitting = None;
+            return;
+        }
+        self.fitting = Some((frame, canvas));
+        let focused = ds.focused() == Some(frame);
+        let fit = ds.doc.world_bounds(frame).and_then(|b| {
+            let top = if focused { FOCUS_BAR_H } else { 0.0 };
+            let free = beside_pane(canvas, covered?, top, ds.view.bottom_inset as f32, b)?;
+            Some(fit_in(&ds.view, b, free))
+        });
+        match fit {
+            Some((zoom, cx, cy)) => app.run("view.set", json!({"zoom": zoom, "cx": cx, "cy": cy})),
+            // Focus view places the frame below its bar.
+            None if focused => app.run("dev.focus", json!({"id": frame})),
+            None => app.run("view.zoomSelection", json!({})),
+        };
+    }
+}
+
+/// The height Focus view's bar takes at the top of the canvas (`dev.focus` fits below it).
+const FOCUS_BAR_H: f32 = 56.0;
+
+/// Whether `a` and `b` share some area (touching edges don't).
+pub(super) fn overlaps(a: Rect, b: Rect) -> bool {
+    let o = a.intersect(b);
+    o.width() > 0.0 && o.height() > 0.0
+}
+
+/// The strip of `canvas` left, right, above or below the floating `pane` that shows page rectangle
+/// `b` largest, in canvas points, clear of `top` and `bottom` points at the canvas's top and bottom
+/// (Focus view's bar, the bottom toolbar). `None` when the pane covers none of that area or all of it.
+pub(super) fn beside_pane(canvas: Rect, pane: Rect, top: f32, bottom: f32, b: figcraft_geom::Rect) -> Option<Rect> {
+    let area = usable_canvas(canvas, top, bottom);
+    if !overlaps(area, pane) {
+        return None;
+    }
+    let strips = [
+        Rect::from_min_max(area.min, pos2(pane.min.x, area.max.y)),
+        Rect::from_min_max(pos2(pane.max.x, area.min.y), area.max),
+        Rect::from_min_max(area.min, pos2(area.max.x, pane.min.y)),
+        Rect::from_min_max(pos2(area.min.x, pane.max.y), area.max),
+    ];
+    strips
+        .into_iter()
+        .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+        // A strip the frame fits at a supported zoom first (its margins give way to that), then
+        // the one that shows it largest.
+        .max_by(|x, y| fits(*x, b).cmp(&fits(*y, b)).then(fit_zoom(*x, b).total_cmp(&fit_zoom(*y, b))))
+        .map(|r| r.translate(-canvas.min.to_vec2()))
+}
+
+fn usable_canvas(canvas: Rect, top: f32, bottom: f32) -> Rect {
+    Rect::from_min_max(pos2(canvas.min.x, canvas.min.y + top.max(0.0)), pos2(canvas.max.x, canvas.max.y - bottom.max(0.0)))
+}
+
+/// Whether page rectangle `b` fits whole in `free` at the smallest zoom, without margins.
+fn fits(free: Rect, b: figcraft_geom::Rect) -> bool {
+    let bare = (f64::from(free.width()) / b.width().max(1e-6)).min(f64::from(free.height()) / b.height().max(1e-6));
+    bare >= figcraft_engine::ViewState::MIN_ZOOM
+}
+
+/// The zoom that fits page rectangle `b` into `free` with the margin Zoom to selection keeps (a
+/// quarter of a side where that is less than 40 points), before the zoom limits.
+fn fit_zoom(free: Rect, b: figcraft_geom::Rect) -> f64 {
+    let (w, h) = (f64::from(free.width()), f64::from(free.height()));
+    let (mx, my) = ((w / 4.0).clamp(0.0, 40.0), (h / 4.0).clamp(0.0, 40.0));
+    ((w - mx * 2.0) / b.width().max(1e-6)).min((h - my * 2.0) / b.height().max(1e-6))
+}
+
+/// The zoom and view centre (`view.set`) that fit page rectangle `b` into `free` (canvas points).
+pub(super) fn fit_in(view: &figcraft_engine::ViewState, b: figcraft_geom::Rect, free: Rect) -> (f64, f64, f64) {
+    use figcraft_engine::ViewState;
+    let zoom = fit_zoom(free, b).clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+    let (c, at) = (b.center(), free.center());
+    (zoom, c.x - (f64::from(at.x) - view.vw / 2.0) / zoom, c.y - (f64::from(at.y) - view.vh / 2.0) / zoom)
 }
 
 /// Whether the preview can move into its own OS window: not in a one-window build (the browser).
@@ -875,7 +1045,9 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let (doc, selected) = (ds.doc.clone(), selected_frame(ds));
     pane.player.sync(&doc, now);
     // Deselecting and coming back to the same frame keeps the preview where it got to.
-    if selected.is_some() && selected != pane.selected {
+    // A dragged layer can change containing frames before release. Let a pending reveal win
+    // over that change so restarting at the drop target cannot discard playback history.
+    if !pane.reveal_pending && selected.is_some() && selected != pane.selected {
         pane.selected = selected;
         if let Some(f) = selected.filter(|f| *f != pane.player.current) {
             pane.player.restart(f, now);
@@ -884,9 +1056,13 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let canvas = app.canvas.rect;
     let style = ctx.global_style();
-    let typing = ds.text_edit.is_some() || crate::a11y::field_focused(ctx);
+    let typing = ds.text_edit.is_some() || super::player::typing_elsewhere(ctx);
+    // Text being entered, not a focused button such as the pane's own Follow.
+    let entering_text = ds.text_edit.is_some() || ctx.text_edit_focused();
     let can_pop = pops_out(ctx);
     let windowed = pane.window && can_pop;
+    let top = if ds.focused().is_some() { FOCUS_BAR_H } else { 0.0 };
+    let bottom = ds.view.bottom_inset as f32;
     let chrome = Chrome {
         pane: true,
         bar_h: 36.0,
@@ -896,6 +1072,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
         view_only: false,
         pop: can_pop.then_some(windowed),
         covered_right: 0.0,
+        follow: pane.follow,
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
@@ -934,21 +1111,54 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             crate::clock::repaint_in(ctx, until - now);
         }
     } else {
+        let mut bounds = ctx.content_rect();
+        let min_size = vec2(220.0, 260.0);
+        let usable = usable_canvas(canvas, top, bottom);
+        let previous = ctx.memory(|m| m.area_rect(pane_id()));
+        // Keep the pane where it is if any exposed strip fits the frame at minimum zoom.
+        if pane.follow
+            && let Some((frame, _)) = pane.fitting
+            && let Some(b) = doc.world_bounds(frame)
+            && let Some(covered) = previous
+            && usable.is_positive()
+            && overlaps(usable, covered)
+            && (covered.contains_rect(usable) || fits(usable, b) && !beside_pane(canvas, covered, top, bottom, b).is_some_and(|r| fits(r, b)))
+        {
+            let width = (b.width() * figcraft_engine::ViewState::MIN_ZOOM).ceil() as f32;
+            let height = (b.height() * figcraft_engine::ViewState::MIN_ZOOM).ceil() as f32;
+            if usable.left() + width <= bounds.right() - min_size.x {
+                bounds.min.x = (usable.left() + width).max(usable.center().x).min(bounds.right() - min_size.x);
+            } else if usable.right() - width >= bounds.left() + min_size.x {
+                bounds.max.x = usable.right() - width;
+            } else if usable.top() + height <= bounds.bottom() - min_size.y {
+                bounds.min.y = usable.top() + height;
+            } else if usable.bottom() - height >= bounds.top() + min_size.y {
+                bounds.max.y = usable.bottom() - height;
+            } else {
+                bounds.min.x = usable.center().x;
+            }
+        }
         egui::Window::new(tr("Prototype preview"))
             .id(pane_id())
             .title_bar(false)
             .collapsible(false)
             .resizable(true)
             .default_size(vec2(320.0, 600.0))
-            .min_size(vec2(220.0, 260.0))
+            .min_size(min_size)
             .default_pos(pos2(canvas.max.x - 336.0, canvas.min.y + 16.0))
-            .constrain_to(ctx.content_rect())
+            .constrain_to(bounds)
             .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
                 copy_link = pane_link_key(ui, &pane.player, rect, chrome, false);
                 action = player(&mut pane.player, ui, rect, now, chrome);
             });
+        if bounds != ctx.content_rect()
+            && previous != ctx.memory(|m| m.area_rect(pane_id()))
+            && let Some((_, last)) = &mut pane.fitting
+        {
+            *last = Rect::NOTHING;
+        }
     }
     if let Some(shown) = copy_link {
         app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(shown));
@@ -961,6 +1171,28 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     }
     finish(app, ctx, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
+    // Turning following on shows the screen on now; then each screen the prototype moves to that
+    // the editor hasn't got. Not while text is entered or a canvas gesture (a layer drag) is under
+    // way: a timed navigation doesn't take the selection or move the view from under them; the
+    // screen reached is shown once they end.
+    if action == Some(BarAction::Follow) {
+        pane.set_follow(!pane.follow);
+    }
+    let held = entering_text || app.session.tool.busy();
+    pane.reveal_pending |= pane.follow && Some(pane.player.current) != pane.selected;
+    if pane.reveal_pending && !held {
+        pane.reveal_pending = false;
+        pane.reveal(app);
+    }
+    if !app.session.tool.busy() {
+        let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
+        pane.fit(app, covered);
+    }
+    // The editor drew before this changed its selection or view: once more, and until the fit
+    // holds still (a timed navigation brings no input to wake it).
+    if pane.fitting.is_some() {
+        ctx.request_repaint();
+    }
     match action {
         Some(BarAction::Close) => {}
         Some(BarAction::Present) => {

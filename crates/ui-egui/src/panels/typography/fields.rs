@@ -8,6 +8,7 @@ use super::{
     common, field_row, icons, json, layer_fonts, live, menu_item, menu_popup, more_features, regular, row, semibold, text_style_params, tr, tr_noop,
     trf, trim_num, uniform, vec2, widgets,
 };
+use crate::controls::EditorUi as _;
 
 /// The font rows: family, style and size, line height and letter spacing.
 pub(super) fn font_rows(
@@ -19,7 +20,7 @@ pub(super) fn font_rows(
     apply_style: &dyn Fn(&mut FigApp, &str, Value),
 ) {
     let t = Tokens::get(ui.ctx());
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = crate::typography::formatting_range(app, ui);
 
     // Font family.
     let family = uniform(styles, |s| s.font_family.clone());
@@ -215,14 +216,14 @@ fn apply_variable_item(ui: &mut Ui, ids: &[NodeId], field: &str, anchor: &egui::
         crate::variable_ui::open(ui, ids, field, VariableType::String, anchor.rect.left_bottom());
         ui.close();
     } else {
-        ui.separator();
+        ui.rule();
     }
     picked
 }
 
 /// The font family field and its searchable menu (hovering a family previews it on the canvas).
 fn family_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], family: Option<&str>, editing: bool, apply_style: &dyn Fn(&mut FigApp, &str, Value)) {
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = crate::typography::formatting_range(app, ui);
     let w = ui.available_width();
     let resp = font_dropdown(app, ui, ids, "fontFamily", family, w, editing);
     let offer = app.services.can_ask_for_local_fonts();
@@ -259,7 +260,7 @@ fn local_fonts_item(ui: &mut Ui) -> bool {
     if picked {
         ui.close();
     } else {
-        ui.separator();
+        ui.rule();
     }
     picked
 }
@@ -288,8 +289,10 @@ fn type_settings(
     let mut tab: usize = ui.data(|d| d.get_temp(tab_id)).filter(|i| *i < tabs.len()).unwrap_or(0);
     ui.horizontal(|ui| {
         for (i, l) in tabs.iter().enumerate() {
+            let label = tr(l);
             let col = if tab == i { t.text } else { t.text_secondary };
-            let r = ui.add(egui::Label::new(egui::RichText::new(tr(l)).font(semibold(11.5)).color(col)).sense(Sense::click()));
+            let r = ui.caption_with_sense(egui::RichText::new(label).font(semibold(11.5)).color(col), Sense::click());
+            crate::a11y::tab(&r, label, tab == i);
             if r.clicked() {
                 tab = i;
             }
@@ -505,7 +508,7 @@ fn type_settings(
 /// glyphs for them), or neither, for the selected chars while editing, else whole layers (#2338).
 fn position_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId], apply_style: &dyn Fn(&mut FigApp, &str, Value), w: f32) {
     caption(ui, tr("Position"));
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = crate::typography::formatting_range(app, ui);
     let active = common(doc, ids, |n| {
         let t = n.kind.text()?;
         let sel = range.filter(|r| r.0 == n.id && r.1 < r.2);
@@ -552,16 +555,14 @@ fn decoration_details(app: &mut FigApp, ui: &mut Ui, styles: &[TextStyle], apply
                 apply_style(app, key, v);
             }
             let tip = tr("Back to the font's value");
-            if !auto
-                && ui
-                    .add(
-                        egui::Label::new(egui::RichText::new(tr("Auto")).font(regular(11.0)).color(Tokens::get(ui.ctx()).accent_text))
-                            .sense(Sense::click()),
-                    )
-                    .on_hover_text(tip)
-                    .clicked()
-            {
-                apply_style(app, key, json!("auto"));
+            if !auto {
+                let label = tr("Auto");
+                let r =
+                    ui.caption_with_sense(egui::RichText::new(label).font(regular(11.0)).color(Tokens::get(ui.ctx()).accent_text), Sense::click());
+                crate::a11y::named_button(&r, label);
+                if r.on_hover_text(tip).clicked() {
+                    apply_style(app, key, json!("auto"));
+                }
             }
         });
     }

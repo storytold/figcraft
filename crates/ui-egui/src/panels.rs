@@ -19,6 +19,7 @@ pub mod right;
 pub mod scale_panel;
 pub mod section_panel;
 pub mod selection_colors;
+pub mod shapes_panel;
 pub mod shortcuts_panel;
 pub mod typography;
 pub mod usage_chart;

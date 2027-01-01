@@ -133,6 +133,296 @@ fn the_pencil_records_pressure_and_its_brush() {
     assert!(last.stroke.profile().is_none() && last.stroke.brush.is_none());
 }
 
+/// Cmd/Ctrl-click with the Pencil on a stroke picks up its colour, weight and brush instead of
+/// drawing, so the next stroke matches it; a plain stroke clears the brush.
+#[test]
+fn a_cmd_click_with_the_pencil_picks_up_a_strokes_style() {
+    let mut s = Session::new();
+    let v = line(&mut s);
+    s.execute("node.set", &json!({"id": v, "props": {"strokes": ["#FF0000"], "strokeWeight": 6}})).unwrap();
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "ink"})).unwrap();
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let cmd = |kind, x, y| PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    let before = s.doc().unwrap().nodes().count();
+    s.pointer(&cmd(PointerKind::Down, 100.0, 1.0)).unwrap();
+    s.pointer(&cmd(PointerKind::Up, 100.0, 1.0)).unwrap();
+    assert_eq!(s.doc().unwrap().nodes().count(), before, "the pickup draws nothing");
+    // The next stroke, drawn without Cmd, has the picked-up style.
+    let draw = |s: &mut Session, y: f64| {
+        for (kind, x) in [(PointerKind::Down, 0.0), (PointerKind::Move, 50.0), (PointerKind::Move, 100.0), (PointerKind::Up, 100.0)] {
+            s.pointer(&PointerEvent::at(kind, x, y + x / 5.0, 1.0)).unwrap();
+        }
+        s.doc().unwrap().nodes().filter(|n| matches!(n.kind, NodeKind::Vector { .. })).max_by_key(|n| n.id).unwrap().clone()
+    };
+    let drawn = draw(&mut s, 200.0);
+    assert_ne!(drawn.id, v);
+    assert_eq!(drawn.strokes.first().and_then(|p| p.solid_color()).map(|c| c.to_hex()), Some("FF0000".into()));
+    assert_eq!(drawn.stroke.weight, 6.0);
+    assert_eq!(drawn.stroke.brush.as_ref().map(|b| b.preset.as_str()), Some("ink"));
+    // Picking up a plain stroke clears the brush.
+    s.pointer(&cmd(PointerKind::Down, 50.0, 210.0)).unwrap();
+    s.pointer(&cmd(PointerKind::Up, 50.0, 210.0)).unwrap();
+    assert!(s.tool.pencil_brush.is_some(), "a brushed stroke keeps the brush");
+    s.execute("stroke.brush", &json!({"ids": [drawn.id], "preset": null})).unwrap();
+    s.pointer(&cmd(PointerKind::Down, 50.0, 210.0)).unwrap();
+    s.pointer(&cmd(PointerKind::Up, 50.0, 210.0)).unwrap();
+    assert!(s.tool.pencil_brush.is_none(), "a plain stroke clears the brush");
+    assert!(draw(&mut s, 600.0).stroke.brush.is_none());
+}
+
+/// The pickup takes a stroke only where it is painted: not inside a filled shape, but on the
+/// border of an unfilled frame nested in another; it takes the top solid paint under a gradient,
+/// and keeps a weight beyond the Pencil's range to that range.
+#[test]
+fn the_pencil_picks_up_only_a_painted_stroke() {
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let shape = create(
+        &mut s,
+        json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100,
+            "props": {"fills": ["#00FF00"], "strokes": ["#0000FF"], "strokeWeight": 4, "strokeAlign": "center"}}),
+    );
+    let outer = create(&mut s, json!({"type": "frame", "x": 300, "y": 0, "width": 300, "height": 300, "props": {"fills": ["#FFFFFF"]}}));
+    create(
+        &mut s,
+        json!({"type": "frame", "parent": outer, "x": 50, "y": 50, "width": 100, "height": 100,
+            "props": {"fills": [], "strokes": ["#00FFFF"], "strokeWeight": 3, "strokeAlign": "center"}}),
+    );
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        (s.tool.pencil_ink.color.map(|c| c.to_hex()), s.tool.pencil_ink.weight)
+    };
+    let untouched = (None, crate::tools::Ink::default().weight);
+    assert_eq!(pick(&mut s, 50.0, 50.0), untouched, "inside a filled shape, away from its border");
+    assert_eq!(pick(&mut s, 0.0, 50.0), (Some("0000FF".into()), 4.0), "on its border");
+    assert_eq!(pick(&mut s, 350.0, 100.0), (Some("00FFFF".into()), 3.0), "the nested frame's border");
+    assert_eq!(pick(&mut s, 400.0, 100.0), untouched, "inside the nested frame");
+    // A gradient over a solid paint: the solid one's colour; a weight past 100: 100.
+    s.execute(
+        "node.set",
+        &json!({"id": shape, "props": {"strokes": ["#FF0000", {"type": "linearGradient", "stops": ["#0000FF", "#00FF00"]}], "strokeWeight": 150}}),
+    )
+    .unwrap();
+    assert_eq!(pick(&mut s, 0.0, 50.0), (Some("FF0000".into()), *crate::board::INK_WEIGHTS.end()));
+}
+
+/// The pickup sees through what doesn't show or doesn't hide: a layer or stroke paint with no
+/// opacity, an opaque layer in a see-through frame, a translucent gradient; and takes nothing a
+/// rounded clipping frame or a mask leaves out.
+#[test]
+fn the_pencil_picks_up_through_what_is_see_through() {
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let line = |s: &mut Session, at: Value, props: Value| {
+        let v = id(s.execute("vector.create", &at).unwrap());
+        s.execute("node.set", &json!({"id": v, "props": props})).unwrap();
+        v
+    };
+    let stroked = |paint: Value| json!({"strokes": [paint], "strokeWeight": 6, "strokeAlign": "center"});
+    // A red line under a line with no opacity, a line whose paint has none, a white rectangle in
+    // a half see-through frame and a translucent gradient.
+    let flat = json!({"path": "M0 0 L200 0", "x": 0, "y": 0});
+    line(&mut s, flat.clone(), stroked(json!("#FF0000")));
+    let mut hidden = stroked(json!("#0000FF"));
+    hidden.as_object_mut().unwrap().insert("opacity".into(), json!(0));
+    line(&mut s, flat.clone(), hidden);
+    line(&mut s, flat, stroked(json!({"type": "solid", "color": "#00FF00", "opacity": 0})));
+    let faint = create(&mut s, json!({"type": "frame", "x": 40, "y": -50, "width": 40, "height": 100, "props": {"fills": [], "opacity": 0.5}}));
+    create(
+        &mut s,
+        json!({"type": "rectangle", "parent": faint, "x": 0, "y": 0, "width": 40, "height": 100, "props": {"fills": ["#FFFFFF"], "strokes": []}}),
+    );
+    let gradient = json!({"type": "linearGradient", "stops": ["#FFFFFF", "#FFFFFF00"]});
+    create(&mut s, json!({"type": "rectangle", "x": 100, "y": -50, "width": 40, "height": 100, "props": {"fills": [gradient], "strokes": []}}));
+    // A round clipping frame holding a line from its corner.
+    let round = create(
+        &mut s,
+        json!({"type": "frame", "x": 0, "y": 300, "width": 100, "height": 100, "props": {"fills": [], "cornerRadius": 50, "clip": true}}),
+    );
+    line(&mut s, json!({"path": "M0 0 L20 20", "x": 0, "y": 0, "parent": round}), stroked(json!("#00FFFF")));
+    // A line masked by a filled square at its left end.
+    let mask =
+        create(&mut s, json!({"type": "rectangle", "x": 0, "y": 600, "width": 50, "height": 50, "props": {"fills": ["#000000"], "strokes": []}}));
+    let masked = line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 620}), stroked(json!("#FF8000")));
+    s.execute("object.mask", &json!({"ids": [mask, masked]})).unwrap();
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        s.tool.pencil_ink.color.map(|c| c.to_hex())
+    };
+    assert_eq!(pick(&mut s, 20.0, 0.0), Some("FF0000".into()), "under the lines with no opacity");
+    assert_eq!(pick(&mut s, 60.0, 0.0), Some("FF0000".into()), "under an opaque layer in a see-through frame");
+    assert_eq!(pick(&mut s, 120.0, 0.0), Some("FF0000".into()), "under a translucent gradient");
+    assert_eq!(pick(&mut s, 3.0, 303.0), None, "the corner the round frame clips away");
+    assert_eq!(pick(&mut s, 18.0, 318.0), Some("00FFFF".into()), "inside the round frame");
+    assert_eq!(pick(&mut s, 150.0, 620.0), None, "where the mask hides the line");
+    assert_eq!(pick(&mut s, 20.0, 620.0), Some("FF8000".into()), "where the mask shows it");
+}
+
+/// The pickup takes a stroke only where the canvas shows it: not under the opaque part of a
+/// gradient or image (but through their transparent parts), not under an opaque layer in the same
+/// half see-through frame, not through a black luminance mask or a transparent alpha mask; and a
+/// stroke painted with a fully transparent gradient doesn't stand in the way.
+#[test]
+fn the_pencil_picks_up_only_what_the_canvas_shows() {
+    use base64::Engine as _;
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let line = |s: &mut Session, at: Value, paint: Value| {
+        let v = id(s.execute("vector.create", &at).unwrap());
+        s.execute("node.set", &json!({"id": v, "props": {"strokes": [paint], "strokeWeight": 6, "strokeAlign": "center"}})).unwrap();
+        v
+    };
+    // Two lines under a gradient opaque in its top half and an image opaque in its top half.
+    line(&mut s, json!({"path": "M0 0 L400 0", "x": 0, "y": 20}), json!("#FF0000"));
+    line(&mut s, json!({"path": "M0 0 L400 0", "x": 0, "y": 90}), json!("#AA0000"));
+    let fade = json!({"type": "linearGradient", "stops": ["#FFFFFF", "#FFFFFF", "#FFFFFF00"]});
+    create(&mut s, json!({"type": "rectangle", "x": 80, "y": 0, "width": 40, "height": 100, "props": {"fills": [fade], "strokes": []}}));
+    let mut png = figcraft_render::Pixmap::new(40, 100).unwrap();
+    for (i, px) in png.data_mut().chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(if i < 40 * 50 { &[255; 4] } else { &[0; 4] });
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(figcraft_render::encode_png(&png).unwrap());
+    s.execute("image.place", &json!({"data": data, "x": 300, "y": 0})).unwrap();
+    // A line under an opaque rectangle, both in a frame at half opacity.
+    let faint = create(&mut s, json!({"type": "frame", "x": 0, "y": 300, "width": 200, "height": 100, "props": {"fills": [], "opacity": 0.5}}));
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 50, "parent": faint}), json!("#00AA00"));
+    create(
+        &mut s,
+        json!({"type": "rectangle", "parent": faint, "x": 50, "y": 0, "width": 100, "height": 100, "props": {"fills": ["#FFFFFF"], "strokes": []}}),
+    );
+    // Lines under a black luminance mask and a transparent alpha mask.
+    for (y, fill, kind) in [(500, json!("#000000"), "luminance"), (700, json!({"type": "solid", "color": "#000000", "opacity": 0}), "alpha")] {
+        let mask =
+            create(&mut s, json!({"type": "rectangle", "x": 0, "y": y, "width": 200, "height": 100, "props": {"fills": [fill], "strokes": []}}));
+        let masked = line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": y + 50}), json!("#0000AA"));
+        s.execute("object.mask", &json!({"ids": [mask, masked]})).unwrap();
+        s.execute("node.set", &json!({"id": mask, "props": {"maskType": kind}})).unwrap();
+    }
+    // A line under a line stroked with a fully transparent gradient.
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 900}), json!("#AA00AA"));
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 900}), json!({"type": "linearGradient", "stops": ["#FF000000", "#00FF0000"]}));
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        s.tool.pencil_ink.color.map(|c| c.to_hex())
+    };
+    assert_eq!(pick(&mut s, 100.0, 20.0), None, "under the gradient's opaque part");
+    assert_eq!(pick(&mut s, 100.0, 90.0), Some("AA0000".into()), "under its transparent part");
+    assert_eq!(pick(&mut s, 320.0, 20.0), None, "under the image's opaque pixels");
+    assert_eq!(pick(&mut s, 320.0, 90.0), Some("AA0000".into()), "under its transparent pixels");
+    assert_eq!(pick(&mut s, 100.0, 350.0), None, "under an opaque layer in the same see-through frame");
+    assert_eq!(pick(&mut s, 20.0, 350.0), Some("00AA00".into()), "beside it");
+    assert_eq!(pick(&mut s, 100.0, 550.0), None, "inside a black luminance mask");
+    assert_eq!(pick(&mut s, 100.0, 750.0), None, "inside a transparent alpha mask");
+    assert_eq!(pick(&mut s, 100.0, 900.0), Some("AA00AA".into()), "under a fully transparent gradient stroke");
+}
+
+/// The pickup takes the upper of two strokes of the same colour, never a hidden mask's own stroke
+/// (though it widens what the mask shows), and in the focus view sees only the focused layer.
+#[test]
+fn the_pencil_picks_up_a_stroke_over_its_own_colour_but_no_mask() {
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let line = |s: &mut Session, at: Value, weight: f64| {
+        let v = id(s.execute("vector.create", &at).unwrap());
+        s.execute("node.set", &json!({"id": v, "props": {"strokes": ["#FF0000"], "strokeWeight": weight, "strokeAlign": "center"}})).unwrap();
+        v
+    };
+    // A 6 px red line over a 12 px red line.
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 0}), 12.0);
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 0}), 6.0);
+    // A square masking a green rectangle, the mask stroked blue 10 px wide.
+    let mask = create(
+        &mut s,
+        json!({"type": "rectangle", "x": 0, "y": 300, "width": 100, "height": 100,
+            "props": {"fills": ["#000000"], "strokes": ["#0000FF"], "strokeWeight": 10, "strokeAlign": "center"}}),
+    );
+    let content =
+        create(&mut s, json!({"type": "rectangle", "x": -20, "y": 280, "width": 160, "height": 140, "props": {"fills": ["#00FF00"], "strokes": []}}));
+    s.execute("object.mask", &json!({"ids": [mask, content]})).unwrap();
+    // A frame holding a line, covered by an opaque rectangle outside it.
+    let frame = create(&mut s, json!({"type": "frame", "x": 0, "y": 600, "width": 200, "height": 100, "props": {"fills": []}}));
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 50, "parent": frame}), 4.0);
+    create(&mut s, json!({"type": "rectangle", "x": 0, "y": 600, "width": 200, "height": 100, "props": {"fills": ["#FFFFFF"], "strokes": []}}));
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        (s.tool.pencil_ink.color.map(|c| c.to_hex()), s.tool.pencil_ink.weight)
+    };
+    assert_eq!(pick(&mut s, 100.0, 0.0), (Some("FF0000".into()), 6.0), "the upper of two red lines");
+    let untouched = (None, crate::tools::Ink::default().weight);
+    assert_eq!(pick(&mut s, 100.0, 350.0), untouched, "on the hidden mask's stroke");
+    assert_eq!(pick(&mut s, 100.0, 650.0), untouched, "the line under the rectangle");
+    s.ds_mut().unwrap().focus = Some(frame);
+    assert_eq!(pick(&mut s, 100.0, 650.0), (Some("FF0000".into()), 4.0), "the line in the focus view of its frame");
+}
+
+/// The pickup takes the stroke the canvas shows on top: only the sides a border paints, a boolean
+/// group's stroke around its result, not a stroke under an opaque layer, and a clipping frame's
+/// border over its child's.
+#[test]
+fn the_pencil_picks_up_the_stroke_shown_on_top() {
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let stroked = |hex: &str, weight: f64| json!({"strokes": [hex], "strokeWeight": weight, "strokeAlign": "center"});
+    // A bottom border only.
+    let mut bottom = stroked("#FF00FF", 4.0);
+    bottom.as_object_mut().unwrap().extend([
+        ("fills".into(), json!([])),
+        ("strokeTopWeight".into(), json!(0)),
+        ("strokeRightWeight".into(), json!(0)),
+        ("strokeLeftWeight".into(), json!(0)),
+    ]);
+    create(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100, "props": bottom}));
+    // Two filled rectangles united, the union stroked.
+    let solid = json!({"fills": ["#808080"], "strokes": []});
+    let a = create(&mut s, json!({"type": "rectangle", "x": 200, "y": 0, "width": 100, "height": 100, "props": solid}));
+    let b = create(&mut s, json!({"type": "rectangle", "x": 250, "y": 0, "width": 100, "height": 100, "props": solid}));
+    let union = id(s.execute("bool.union", &json!({"ids": [a, b]})).unwrap());
+    s.execute("node.set", &json!({"id": union, "props": stroked("#00FF00", 4.0)})).unwrap();
+    // A red line, partly under an opaque white rectangle drawn after it.
+    let line = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 0, "y": 500})).unwrap());
+    s.execute("node.set", &json!({"id": line, "props": stroked("#FF0000", 6.0)})).unwrap();
+    create(&mut s, json!({"type": "rectangle", "x": 50, "y": 450, "width": 100, "height": 100, "props": {"fills": ["#FFFFFF"], "strokes": []}}));
+    // A clipping frame with a border, and a bordered child on its left edge.
+    let mut frame = stroked("#000080", 10.0);
+    frame.as_object_mut().unwrap().extend([("fills".into(), json!(["#FFFFFF"])), ("clip".into(), json!(true))]);
+    let outer = create(&mut s, json!({"type": "frame", "x": 400, "y": 400, "width": 200, "height": 200, "props": frame}));
+    let mut child = stroked("#008000", 10.0);
+    child.as_object_mut().unwrap().insert("fills".into(), json!([]));
+    create(&mut s, json!({"type": "rectangle", "parent": outer, "x": 0, "y": 0, "width": 100, "height": 100, "props": child}));
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        s.tool.pencil_ink.color.map(|c| c.to_hex())
+    };
+    assert_eq!(pick(&mut s, 50.0, 0.0), None, "the unpainted top side");
+    assert_eq!(pick(&mut s, 50.0, 100.0), Some("FF00FF".into()), "the painted bottom side");
+    assert_eq!(pick(&mut s, 350.0, 50.0), Some("00FF00".into()), "the union's outline");
+    assert_eq!(pick(&mut s, 300.0, 50.0), None, "an operand's edge inside the union");
+    assert_eq!(pick(&mut s, 100.0, 500.0), None, "the line under the opaque rectangle");
+    assert_eq!(pick(&mut s, 20.0, 500.0), Some("FF0000".into()), "the line where it shows");
+    assert_eq!(pick(&mut s, 400.0, 450.0), Some("000080".into()), "the frame's border over its child's");
+    assert_eq!(pick(&mut s, 500.0, 450.0), Some("008000".into()), "the child's border inside the frame");
+}
+
 /// The Pencil draws black on a light page and white on a dark page or inside a dark frame, the
 /// rule new text follows (#1741; Figma: "in black, unless you're sketching on a dark canvas or
 /// frame"), and the stroke in progress previews in that colour.

@@ -33,6 +33,7 @@ mod heap;
 mod history;
 pub mod merge;
 pub mod message;
+mod names;
 pub mod replica;
 pub mod server;
 pub mod sim;
@@ -42,14 +43,15 @@ use std::collections::BTreeSet;
 pub use change::Target;
 pub use change::{Change, DocProp, Entry, Json, Prop};
 pub use client::{Client, HISTORY_LIMIT};
-pub use diff::{Diff, diff};
+pub use diff::{Diff, diff, diff_restoring};
 pub use docprops::{hashed_images, hashes_to, put_images};
-pub use figcraft_doc::{Document, NodeId};
+pub use figcraft_doc::{Document, NodeGuid, NodeId};
 pub use history::{BatchKind, Notice};
 pub use message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, EditingText, Hello, Peer,
     Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal,
 };
+pub use names::clean_name;
 pub use replica::{Applied, Mode, Replica};
 pub use server::{BranchHistory, COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
 

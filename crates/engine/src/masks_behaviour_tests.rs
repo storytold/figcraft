@@ -83,6 +83,31 @@ fn use_as_mask_groups_the_layers_over_the_bottom_one() {
 }
 
 #[test]
+fn new_masks_follow_the_saved_visibility_preference() {
+    let mut s = Session::new();
+    s.prefs = serde_json::from_value(json!({})).unwrap();
+    let a = id(ex(&mut s, "shape.rectangle", json!({})));
+    let b = id(ex(&mut s, "shape.rectangle", json!({})));
+    ex(&mut s, "object.mask", json!({"ids": [a]}));
+    assert!(!s.doc().unwrap().get(a).unwrap().show_mask);
+
+    ex(&mut s, "pref.showNewMasks", json!({"on": true}));
+    assert!(s.prefs_unsaved);
+    let saved = serde_json::to_value(&s.prefs).unwrap();
+    ex(&mut s, "pref.showNewMasks", json!({"on": false}));
+    s.prefs = serde_json::from_value(saved).unwrap();
+    // Grouping an existing mask preserves its per-layer visibility.
+    ex(&mut s, "object.mask", json!({"ids": [a, b]}));
+    assert!(!s.doc().unwrap().get(a).unwrap().show_mask);
+    ex(&mut s, "object.releaseMask", json!({"ids": [a]}));
+    ex(&mut s, "object.mask", json!({"ids": [a, b]}));
+    assert!(s.doc().unwrap().get(a).unwrap().show_mask);
+    assert!(!s.doc().unwrap().get(b).unwrap().show_mask);
+    ex(&mut s, "object.mask", json!({"ids": [b]}));
+    assert!(s.doc().unwrap().get(b).unwrap().show_mask);
+}
+
+#[test]
 fn the_mask_button_offers_release_mask_when_the_selection_is_masks() {
     // Parity: with a mask selected the mask button shows as on and reads Release mask; with
     // anything else selected (or a mask and a plain layer) it is Use as mask again.

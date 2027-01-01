@@ -12,7 +12,7 @@ use figcraft_doc::{FileKind, NodeId};
 
 /// A board with the note widget (a field and a clickable square) inserted on it; the tally
 /// widget is installed too.
-fn board_with_note() -> (Session, NodeId) {
+pub(crate) fn board_with_note() -> (Session, NodeId) {
     let mut s = crate::widgets_tests::session();
     install(&mut s, crate::widget_input_tests::manifest("org.test.note", 4), &crate::widget_input_tests::note(""));
     ex(&mut s, "file.newBoard", json!({}));

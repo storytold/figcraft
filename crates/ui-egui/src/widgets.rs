@@ -1,6 +1,7 @@
 //! Figma-style compact controls: number fields with scrub labels, text fields, dropdowns,
 //! segmented buttons, colour swatches and section headers.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::a11y::{self, Tip};
@@ -14,12 +15,22 @@ pub mod field_math;
 pub mod field_wheel;
 pub mod font_preview;
 pub(crate) mod plugin_tile;
+pub(crate) mod rounded;
 pub mod style_picker;
 pub mod video_fill;
 
 pub const ROW_H: f32 = 32.0;
 pub const FIELD_H: f32 = 24.0;
 pub const PAD: f32 = 16.0;
+/// Vertical padding below a section divider: `12 pt` plus the `~4 pt` above an `11 pt` title
+/// inside [`SECTION_HEADER_H`] (`16 pt`) puts the title `16 pt` below the rule.
+pub const SECTION_PAD: f32 = 12.0;
+/// Vertical padding above a section divider after populated content: `12 pt` plus a `32 pt` row's
+/// `4 pt` bottom inset puts the last `24 pt` field `16 pt` above the rule, matching the `16 pt` top.
+pub const SECTION_PAD_BOTTOM: f32 = 12.0;
+/// Height of a panel section header band: `16 pt` leaves `~4 pt` below the title so a `32 pt` row
+/// (`4 pt` top inset) or `13 pt` sublabel sits `8 pt` below the title.
+pub const SECTION_HEADER_H: f32 = 16.0;
 /// A section's right margin: 8. The panel's grid is `16 | 88 | 8 | 88 | 8 | 24 | 8`: a 240 pt
 /// panel, its content 16 in from the left and 8 from the right, two 88 pt columns, an 8 pt gutter
 /// between them and 8 + 24 + 8 for the buttons at a row's end. FigCraft's own: the columns are
@@ -410,6 +421,17 @@ pub(crate) fn fmt_num_local(v: f64) -> String {
     fmt_num_in(v, crate::i18n::current_code())
 }
 
+/// Format `v` with a fixed number of fractional digits in the active UI locale.
+pub(crate) fn fmt_num_fixed_local(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let scale = 10f64.powi(decimals as i32);
+    let r = (v * scale).round() / scale;
+    let r = if r == 0.0 { 0.0 } else { r };
+    crate::i18n::local_numbers_in(&format!("{r:.decimals$}"), crate::i18n::current_code())
+}
+
 /// What a number field's variable button did.
 pub enum BindEvent {
     /// Open the variable picker below this point.
@@ -422,6 +444,26 @@ pub enum BindEvent {
 /// after the number. Typing supports simple math (`10+5`, `*2`).
 pub fn number_field(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
     number_field_mixed(ui, id, lead, value, suffix, width, step)?.settled()
+}
+
+/// [`number_field`] with its value right-aligned inside the box (for stacked numeric columns).
+pub fn number_field_right(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, None).0?.settled()
+}
+
+/// [`number_field_right`] preserving `decimals` fractional digits in both idle and editing text.
+#[allow(clippy::too_many_arguments)]
+pub fn number_field_right_fixed(
+    ui: &mut Ui,
+    id: Id,
+    lead: Lead,
+    value: Option<f64>,
+    suffix: &str,
+    width: f32,
+    step: f64,
+    decimals: usize,
+) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, Some(decimals)).0?.settled()
 }
 
 /// Ask number field `id` to open for typing on its next frame, its text selected (a tool that
@@ -467,7 +509,7 @@ pub fn number_field_mixed(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, s
 /// [`number_field`] that shows `empty` (dim) for no value instead of "Mixed" (e.g. "Auto"): there
 /// is no value to edit relative to, so `+4` is 4.
 pub fn number_field_or(ui: &mut Ui, id: Id, value: Option<f64>, empty: &str, width: f32, step: f64) -> Option<FieldEdit> {
-    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty)).0?.settled()
+    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty), false, None).0?.settled()
 }
 
 /// [`number_field`] that can bind a variable: `binding` None = not bindable, `Some(None)` = shows
@@ -485,7 +527,7 @@ pub fn number_field_bindable(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
-    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty)
+    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty, false, None)
 }
 
 /// A save admitted for another document cannot make this reused field commit its cached draft.
@@ -530,7 +572,7 @@ pub(crate) fn update_selection_snapshot(ctx: &egui::Context, doc_uid: Option<u64
 }
 
 /// Drop a field draft when the active selection, document, or layer value has changed since the edit began.
-fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<String>, Option<SelectionSnapshot>) {
+fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>, fixed_decimals: Option<usize>) -> (Option<String>, Option<SelectionSnapshot>) {
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
     let owner_val_id = id.with("owner_val");
@@ -557,12 +599,12 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
     let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
     if let Some(before) = stepped_from
         && let Some(Some(nv)) = owner_val
-        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c))
+        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c, fixed_decimals))
         && !selection_changed
         && let Some(text) = editing.as_mut()
         && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
     {
-        let shown = fmt_num_local(c);
+        let shown = fixed_decimals.map_or_else(|| fmt_num_local(c), |d| fmt_num_fixed_local(c, d));
         ui.data_mut(|d| {
             d.insert_temp(owner_val_id, current_val);
             d.remove::<bool>(id.with("edited"));
@@ -595,9 +637,23 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
 }
 
 /// Whether `stored` is what a layer can keep for a step from `before` to `stepped`: a value
-/// between the two (a clamp toward the range), give or take single precision's rounding.
-fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64) -> bool {
-    let (lo, hi) = before.map_or((stepped, stepped), |b| (b.min(stepped), b.max(stepped)));
+/// between the two (a clamp toward the range) or `stepped` rounded to `fixed_decimals`, give or
+/// take single precision's rounding.
+fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64, fixed_decimals: Option<usize>) -> bool {
+    let rounded = fixed_decimals.map(|d| {
+        let scale = 10_f64.powi(d.min(15) as i32);
+        (stepped * scale).round() / scale
+    });
+    let mut lo = stepped;
+    let mut hi = stepped;
+    if let Some(b) = before {
+        lo = lo.min(b);
+        hi = hi.max(b);
+    }
+    if let Some(r) = rounded {
+        lo = lo.min(r);
+        hi = hi.max(r);
+    }
     let slack = f64::from(f32::EPSILON) * lo.abs().max(hi.abs());
     (lo - slack..=hi + slack).contains(&stored)
 }
@@ -658,9 +714,48 @@ fn paint_number_field_lead(ui: &mut Ui, lead: &Lead, lead_rect: Rect, rect: Rect
     }
 }
 
+/// Paint an idle number field's formatted value, left- or right-aligned inside `edit_rect`.
+#[allow(clippy::too_many_arguments)]
+fn paint_number_field_value(
+    ui: &Ui,
+    rect: Rect,
+    edit_rect: Rect,
+    value: Option<f64>,
+    suffix: &str,
+    empty: &str,
+    right_align: bool,
+    fixed_decimals: Option<usize>,
+    t: &Tokens,
+) {
+    let s = match value {
+        Some(v) => {
+            let num = match fixed_decimals {
+                Some(d) => fmt_num_fixed_local(v, d),
+                None => fmt_num_local(v),
+            };
+            format!("{num}{suffix}")
+        }
+        None => empty.to_string(),
+    };
+    let col = if value.is_some() { t.text } else { t.text_secondary };
+    if right_align {
+        let avail = (edit_rect.width() - 6.0).max(0.0);
+        let galley = ui.painter().layout_no_wrap(s.clone(), regular(11.0), col);
+        if galley.size().x <= avail {
+            ui.painter().galley(pos2(rect.max.x - 6.0 - galley.size().x, rect.center().y - galley.size().y / 2.0), galley, col);
+        } else {
+            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, avail);
+        }
+    } else {
+        // A value too long for its room ends in "…", so a cut number never reads as another.
+        crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+    }
+}
+
 /// Implement the shared number field: label/icon lead, scrubbing, keyboard stepping and
 /// typing, select-all when a click starts editing, bindable values and deferred-save
 /// cancellation; returns an edit and/or bind event.
+#[allow(clippy::too_many_arguments)]
 fn number_field_impl(
     ui: &mut Ui,
     id: Id,
@@ -671,6 +766,8 @@ fn number_field_impl(
     step: f64,
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
+    right_align: bool,
+    fixed_decimals: Option<usize>,
 ) -> (Option<Edit>, Option<BindEvent>) {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
@@ -688,7 +785,7 @@ fn number_field_impl(
     let edit_rect = Rect::from_min_max(pos2(rect.min.x + lead_w, rect.min.y), rect.max);
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
-    let (mut editing, cur_snap) = sync_field_owner(ui, id, value);
+    let (mut editing, cur_snap) = sync_field_owner(ui, id, value, fixed_decimals);
     // Alt held over the field scrubs it too, as the label always does: "hover the input field
     // itself and hold down the modifier key" (Adjust alignment, rotation, position, and
     // dimensions). The field senses drags only while Alt is held, or while a scrub begun that way
@@ -710,7 +807,7 @@ fn number_field_impl(
     let hovered = field_resp.hovered() || lead_resp.hovered() || editing.is_some();
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     if editing.is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.focus), StrokeKind::Inside);
     } else if hovered {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
@@ -742,22 +839,6 @@ fn number_field_impl(
     };
     // A relative edit of no single value goes to each layer's own.
     let set = |v: f64| Edit::All(FieldEdit::Set(v));
-    let typed = |text: &str| {
-        // A field where 0 is its automatic value takes the word for Auto as input too: the
-        // placeholder's own text (so it is what the field shows, in the UI's language) or the
-        // English word.
-        if let Empty::Auto = empty {
-            let t = text.trim();
-            if t == empty.text() || t.eq_ignore_ascii_case("auto") {
-                return Some(set(0.0));
-            }
-        }
-        match (parse(text, suffix == "%")?, value) {
-            (Typed::Value(v), _) => Some(set(v)),
-            (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
-            (Typed::Rel(r), None) => Some(Edit::Each(r)),
-        }
-    };
     // With the keyboard on the field (Tab) and nothing typed yet, the arrows step it as it is.
     if editing.is_none()
         && on_field
@@ -778,14 +859,18 @@ fn number_field_impl(
     let cmd_held_before = ui.data(|d| d.get_temp::<bool>(cmd_press_id)).unwrap_or(false);
     let (cmd_pressed, any_down) = ui.input(|i| (field_resp.is_pointer_button_down_on() && i.modifiers.command, i.pointer.any_down()));
     ui.data_mut(|d| d.insert_temp(cmd_press_id, cmd_pressed || (cmd_held_before && any_down)));
+    let fmt_val = |v: f64| match fixed_decimals {
+        Some(d) => fmt_num_fixed_local(v, d),
+        None => fmt_num_local(v),
+    };
     if started {
-        editing = Some(if typed_now { String::new() } else { value.map(fmt_num_local).unwrap_or_default() });
+        editing = Some(if typed_now { String::new() } else { value.map(fmt_val).unwrap_or_default() });
         // Whether Cmd/Ctrl was held on the click that began the edit: a padding field then sets
         // every side ([`edit_began_with_command`]). The flag lives as long as the edit.
         let with_command = !typed_now && (cmd_pressed || cmd_held_before || ui.input(|i| i.modifiers.command));
         ui.data_mut(|d| {
             d.insert_temp(editing_id, editing.clone().unwrap_or_default());
-            d.insert_temp(kept_id, value.map(fmt_num_local).unwrap_or_default());
+            d.insert_temp(kept_id, value.map(fmt_val).unwrap_or_default());
             if let Some(ref s) = cur_snap {
                 d.insert_temp(owner_id, s.clone());
             }
@@ -801,15 +886,16 @@ fn number_field_impl(
     }
     match editing {
         Some(mut text) => {
+            let edit_area = if right_align { Rect::from_min_max(edit_rect.min, pos2(edit_rect.max.x - 6.0, edit_rect.max.y)) } else { edit_rect };
             let te = egui::TextEdit::singleline(&mut text)
                 .id(id.with("te"))
                 .frame(egui::Frame::NONE)
                 .font(regular(11.0))
-                .desired_width(edit_rect.width() - 6.0)
-                .align(egui::Align2::LEFT_CENTER);
+                .desired_width((edit_rect.width() - 6.0).max(8.0))
+                .align(if right_align { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER });
             // TextEdit already reserves the theme's 24 pt interaction height. Insetting its
             // top would move its baseline below the centered value painted while idle.
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_area));
             let r = child.add(te);
             if r.changed() {
                 // Typing (the same value again included) is what lets a Cmd/Ctrl-begun edit commit
@@ -834,10 +920,10 @@ fn number_field_impl(
                 && let Some(by) = arrow_step(ui)
             {
                 // From what is typed (arithmetic too); no single value: each layer's own steps.
-                match typed(&text) {
+                match typed_number(&text, value, suffix, empty) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
-                        text = fmt_num_local(nv);
+                        text = fmt_val(nv);
                         // The stepped value stays selected: typing replaces it.
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
@@ -857,19 +943,9 @@ fn number_field_impl(
                 a11y::spend_escape(ui);
                 clear_field_editor(ui, id);
             } else if r.lost_focus() || enter {
-                // Enter, Tab or a click elsewhere commits what was typed (a field left as it was
-                // commits nothing: no undo step, and a rounded display isn't written back).
-                let kept: String = ui.data(|d| d.get_temp(kept_id)).unwrap_or_default();
-                // An edit begun with Cmd/Ctrl commits the value even retyped as it was: the other
-                // sides are to take it ([`edit_began_with_command`]).
-                let for_all = ui.data(|d| d.get_temp::<bool>(id.with("cmdstart"))).unwrap_or(false);
-                let edited = ui.data(|d| d.get_temp::<bool>(id.with("edited"))).unwrap_or(false);
-                if (text != kept || (for_all && edited))
-                    && let Some(e) = typed(&text)
-                {
+                if let Some(e) = finish_number_edit(ui, id, &text, value, suffix, empty) {
                     out = Some(e);
                 }
-                clear_field_editor(ui, id);
             } else if !r.ctx.memory(|m| m.has_focus(r.id)) && !started {
                 clear_field_editor(ui, id);
             } else {
@@ -877,13 +953,7 @@ fn number_field_impl(
             }
         }
         None => {
-            let s = match value {
-                Some(v) => format!("{}{}", fmt_num_local(v), suffix),
-                None => empty.text().to_string(),
-            };
-            let col = if value.is_some() { t.text } else { t.text_secondary };
-            // A value too long for its room ends in "…", so a cut number never reads as another.
-            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+            paint_number_field_value(ui, rect, edit_rect, value, suffix, empty.text(), right_align, fixed_decimals, &t);
         }
     }
     // The variable button shows while the pointer is over a bindable field.
@@ -992,15 +1062,208 @@ pub fn multiline_draft(ui: &Ui, id: Id) -> Option<String> {
     ui.memory(|m| m.has_focus(id.with("te"))).then(|| ui.data(|d| d.get_temp(id.with("editing")))).flatten()
 }
 
+fn typed_number(text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    let set = |v: f64| Edit::All(FieldEdit::Set(v));
+    if matches!(empty, Empty::Auto) && (text.trim() == empty.text() || text.trim().eq_ignore_ascii_case("auto")) {
+        return Some(set(0.0));
+    }
+    match (parse(text, suffix == "%")?, value) {
+        (Typed::Value(v), _) => Some(set(v)),
+        (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
+        (Typed::Rel(r), None) => Some(Edit::Each(r)),
+    }
+}
+
+/// The value currently typed into a unitless field, for a live preview before the edit settles.
+pub(crate) fn number_draft(ui: &Ui, id: Id, value: f64) -> Option<f64> {
+    let text = multiline_draft(ui, id)?;
+    if ui.data(|d| d.get_temp::<String>(id.with("kept"))).as_ref() == Some(&text) {
+        return None;
+    }
+    match typed_number(&text, Some(value), "", Empty::Text(""))? {
+        Edit::All(FieldEdit::Set(v)) => Some(v),
+        _ => None,
+    }
+}
+
+fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    // An unchanged (possibly rounded) display is never written back. A Cmd/Ctrl-begun edit
+    // retyped as it was still applies the value to the other sides of a padding field.
+    let changed = ui.data(|d| {
+        text != d.get_temp::<String>(id.with("kept")).unwrap_or_default()
+            || (d.get_temp::<bool>(id.with("cmdstart")) == Some(true) && d.get_temp::<bool>(id.with("edited")) == Some(true))
+    });
+    clear_field_editor(ui, id);
+    changed.then(|| typed_number(text, value, suffix, empty)).flatten()
+}
+
+/// Take and clear a pending number-field draft if its document/selection and value owner still
+/// match and it differs from the field's `"kept"` display text, parsing it with the shared numeric
+/// parser (supporting relative edits, decimal commas, and arithmetic). Returns `None` when no
+/// draft exists, when the owner no longer matches, when the text was untouched, or when it cannot
+/// be parsed.
+pub(crate) fn take_number_draft(ctx: &egui::Context, id: Id, current: f64, suffix: &str) -> Option<f64> {
+    let text = ctx.data(|d| d.get_temp::<String>(id.with("editing")))?;
+    let kept = ctx.data(|d| d.get_temp::<String>(id.with("kept"))).unwrap_or_default();
+    let cur_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let owner_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(id.with("owner_sel")));
+    let owner_val: Option<Option<f64>> = ctx.data(|d| d.get_temp(id.with("owner_val")));
+    forget_field_draft(ctx, id);
+    let selection_changed = matches!((&cur_snap, &owner_snap), (Some(cur), Some(owner)) if cur != owner);
+    let value_changed = owner_val.is_some_and(|was| was != Some(current));
+    if selection_changed || value_changed {
+        ctx.memory_mut(|m| m.surrender_focus(id.with("te")));
+        return None;
+    }
+    if text == kept {
+        return None;
+    }
+    match typed_number(&text, Some(current), suffix, Empty::Text(""))? {
+        Edit::All(FieldEdit::Set(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Take and clear a pending text-field draft if its document/selection and string owner still
+/// match `current` and the text changed. Returns `None` when no draft exists, when the owner no
+/// longer matches, or when the draft is unchanged.
+pub(crate) fn take_text_draft(ctx: &egui::Context, id: Id, current: &str) -> Option<String> {
+    let text = ctx.data(|d| d.get_temp::<String>(id.with("editing")))?;
+    let cur_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let owner_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(id.with("owner_sel")));
+    let owner_text: Option<String> = ctx.data(|d| d.get_temp(id.with("owner_text")));
+    forget_field_draft(ctx, id);
+    let selection_changed = matches!((&cur_snap, &owner_snap), (Some(cur), Some(owner)) if cur != owner);
+    let value_changed = owner_text.as_deref().is_some_and(|t| t != current);
+    if selection_changed || value_changed {
+        ctx.memory_mut(|m| m.surrender_focus(id.with("te")));
+        return None;
+    }
+    if text == current {
+        return None;
+    }
+    Some(text)
+}
+
+/// Commit the focused number field when a press lands outside it, before the click's handler can
+/// remove it from this frame's layout (another layer, page, file or tab).
+pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
+    let editor = ui.ctx().read_response(id.with("te"))?;
+    // From the events: a press released in the same frame leaves no press origin. What is typed
+    // before it in this frame is the field's too, though the field won't draw to take it.
+    let (press, before) = ui.input(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))?;
+        let egui::Event::PointerButton { pos, .. } = i.events[at] else { return None };
+        Some((pos, i.events[..at].to_vec()))
+    })?;
+    if (!editor.has_focus() && !editor.lost_focus()) || editor.rect.contains(press) {
+        return None;
+    }
+    let value = value();
+    let text = sync_field_owner(ui, id, value, None).0?;
+    let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
+    let ctx = ui.ctx().clone();
+    let replayed = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before, |t| ctx.copy_text(t));
+    let Some(text) = replayed else {
+        // Escape before the press drops the edit, as in the field.
+        clear_field_editor(ui, id);
+        return None;
+    };
+    finish_number_edit(ui, id, &text, value, suffix, Empty::Text(tr("Mixed")))
+}
+
+/// Apply the typing in `events` to a one-line field's `text` with its selection `(anchor, caret)`
+/// (in characters; None: the caret at the end): text, paste, cut and copy (their text goes to
+/// `copy`), Backspace and Delete (by word and to the line's end too), Left, Right, Home, End and
+/// Select all. None: Escape cancelled the edit.
+// shortcut: word-wise moves go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
+pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event], mut copy: impl FnMut(String)) -> Option<String> {
+    let mut chars: Vec<char> = text.chars().collect();
+    let (mut anchor, mut caret) = cursor.unwrap_or((chars.len(), chars.len()));
+    (anchor, caret) = (anchor.min(chars.len()), caret.min(chars.len()));
+    for e in events {
+        let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+        // Typing replaces the selection; the caret follows what it put in.
+        let put = |chars: &mut Vec<char>, by: &str| {
+            chars.splice(lo..hi, by.chars());
+            lo + by.chars().count()
+        };
+        match e {
+            egui::Event::Text(t) | egui::Event::Paste(t) => caret = put(&mut chars, t),
+            egui::Event::Cut | egui::Event::Copy => {
+                if lo < hi {
+                    copy(chars[lo..hi].iter().collect());
+                }
+                if matches!(e, egui::Event::Copy) {
+                    continue;
+                }
+                caret = put(&mut chars, "");
+            }
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let len = chars.len();
+                let to = match key {
+                    egui::Key::Escape => return None,
+                    // As the editor deletes: Cmd to the line's start or end, Alt or Ctrl a word.
+                    egui::Key::Backspace if modifiers.mac_cmd => {
+                        chars.drain(..hi);
+                        0
+                    }
+                    egui::Key::Delete if modifiers.mac_cmd => {
+                        chars.truncate(lo);
+                        lo
+                    }
+                    egui::Key::Backspace | egui::Key::Delete if lo == hi => {
+                        use egui::TextBuffer as _;
+                        let mut s: String = chars.iter().collect();
+                        let at = egui::text::CCursor::new(lo);
+                        let to = match (key, modifiers.alt || modifiers.ctrl) {
+                            (egui::Key::Backspace, true) => s.delete_previous_word(at),
+                            (egui::Key::Backspace, false) => s.delete_previous_char(at),
+                            (_, true) => s.delete_next_word(at),
+                            (_, false) => s.delete_next_char(at),
+                        };
+                        chars = s.chars().collect();
+                        to.index.into()
+                    }
+                    egui::Key::Backspace | egui::Key::Delete => put(&mut chars, ""),
+                    egui::Key::A if modifiers.command => {
+                        (anchor, caret) = (0, len);
+                        continue;
+                    }
+                    egui::Key::ArrowLeft if lo != hi && !modifiers.shift => lo,
+                    egui::Key::ArrowRight if lo != hi && !modifiers.shift => hi,
+                    egui::Key::ArrowLeft => caret.saturating_sub(1),
+                    egui::Key::ArrowRight => (caret + 1).min(len),
+                    egui::Key::Home => 0,
+                    egui::Key::End => len,
+                    _ => continue,
+                };
+                let moving = matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Home | egui::Key::End);
+                caret = to;
+                if !(moving && modifiers.shift) {
+                    anchor = to;
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        anchor = caret;
+    }
+    Some(chars.into_iter().collect())
+}
+
 /// Drop what text, number or multiline field `id` holds unsaved: a focus lost after this commits
 /// nothing, and with focus kept it starts again from its value.
 pub fn forget_field_draft(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
         d.remove::<String>(id.with("editing"));
+        d.remove::<String>(id.with("kept"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
         d.remove::<Option<f64>>(id.with("owner_val"));
         d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
+        d.remove::<bool>(id.with("selectall"));
+        d.remove::<bool>(id.with("edited"));
     });
 }
 
@@ -1094,7 +1357,7 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
     a11y::text(&resp, name, &shown);
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     if editing.is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.focus), StrokeKind::Inside);
     } else if resp.hovered() {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
@@ -1188,7 +1451,7 @@ pub(crate) fn search_box(ui: &mut Ui, field: Rect, id: Id, text: &mut String, hi
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     let r = field_editor_aligned(ui, editor, id, text, hint, false, align);
     if r.has_focus() {
-        ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, t.focus), egui::StrokeKind::Inside);
     }
     r
 }
@@ -1202,7 +1465,7 @@ pub fn text_input(ui: &mut Ui, id: Id, text: &mut String, width: f32, hint: &str
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     let r = field_editor(ui, rect, id, text, hint, false);
     if r.has_focus() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.focus), StrokeKind::Inside);
     } else if ui.rect_contains_pointer(rect) {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
@@ -1417,7 +1680,8 @@ fn elide_with(ui: &Ui, s: &str, max_w: f32, font: egui::FontId, shortened: impl 
     if fit == 0 { "…".into() } else { shortened(&chars, fit) }
 }
 
-/// A row of icon buttons; returns the index clicked.
+/// A row of icon buttons; returns the index clicked. The order stays as given in a mirrored
+/// window (alignment and direction buttons point where they act).
 pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
     segmented_in(ui, items, active, cell, false)
 }
@@ -1580,14 +1844,14 @@ pub fn section_header_resp(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], d
     let t = Tokens::get(ui.ctx());
     let rtl = rtl(ui);
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, SECTION_HEADER_H), Sense::click());
     // Only an empty section's header acts as its `+` button; elsewhere it is a right-click target
     // alone, so it keeps the normal cursor.
     if resp.hovered() && !dim {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
     }
     ui.painter().text(
-        pos2(flip_x(rtl, rect, rect.min.x + PAD), rect.center().y),
+        pos2(flip_x(rtl, rect, rect.min.x + PAD), rect.center().y - 0.5),
         if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
         title,
         semibold(11.0),
@@ -1611,7 +1875,20 @@ pub fn section_header_resp(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], d
     if out.is_none() && dim && resp.clicked() {
         out = buttons.iter().position(|(icon, _)| *icon == Icon::Plus);
     }
+    mark_section_header(ui, rect.max.y);
     (out, resp)
+}
+
+fn section_header_bottom_id(ui: &Ui) -> Id {
+    Id::unique("figcraft_section_header_bottom").with(ui.layer_id())
+}
+
+/// Record a custom header's bottom y so the next [`section_separator`] can tell whether the
+/// section stayed empty (centered `8 pt` bottom) or had rows below it (`12 pt` bottom to match
+/// the `16 pt` optical top margin).
+pub fn mark_section_header(ui: &mut Ui, bottom_y: f32) {
+    let id = section_header_bottom_id(ui);
+    ui.data_mut(|d| d.insert_temp(id, bottom_y));
 }
 
 /// Runs `add` as the group of buttons at a row's right end: two 24 pt buttons 4 pt apart, the last
@@ -1695,7 +1972,8 @@ pub fn canvas_banner<R>(ctx: &egui::Context, id: Id, canvas: Rect, add: impl FnO
 
 /// Where a dragged row will land: an accent line across `x0..x1` at `y`.
 pub fn insertion_line(painter: &egui::Painter, x0: f32, x1: f32, y: f32) {
-    painter.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, crate::theme::ACCENT));
+    let t = Tokens::get(painter.ctx());
+    painter.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)));
 }
 
 /// What a drag carries, following the pointer at `at`: `galley` in a small outlined box above
@@ -1706,7 +1984,7 @@ pub fn drag_ghost(ctx: &egui::Context, at: egui::Pos2, galley: std::sync::Arc<eg
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("drag_ghost")));
     let r = Rect::from_min_size(at + vec2(14.0, 10.0), galley.size() + vec2(16.0, 8.0));
     painter.rect_filled(r, CornerRadius::same(5), t.panel);
-    painter.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+    painter.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, crate::theme::accent_over(&t, t.panel)), StrokeKind::Inside);
     painter.galley(r.min + vec2(8.0, 4.0), galley, t.text);
 }
 
@@ -1715,6 +1993,28 @@ pub fn separator(ui: &mut Ui) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
     ui.painter().line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, t.border));
+}
+
+/// A panel section divider: [`SECTION_PAD`] + `2 pt` (`14 pt`) above the `1 pt` rule after an
+/// empty header (centering empty sections optically at `~16 pt` top and bottom), or
+/// [`SECTION_PAD_BOTTOM`] (`12 pt`) after populated content (so a `32 pt` row's `4 pt` inset +
+/// `12 pt` = `16 pt`, matching the `16 pt` optical top above the next section's title), and
+/// [`SECTION_PAD`] (`12 pt`) below the rule.
+pub fn section_separator(ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let id = section_header_bottom_id(ui);
+    let empty = ui
+        .data_mut(|d| {
+            let prev = d.get_temp::<f32>(id);
+            d.remove::<f32>(id);
+            prev
+        })
+        .is_some_and(|y| ui.cursor().top() <= y + 0.5);
+    let above = if empty { SECTION_PAD + 2.0 } else { SECTION_PAD_BOTTOM };
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, above + 1.0 + SECTION_PAD), Sense::hover());
+    let y = rect.min.y + above + 0.5;
+    ui.painter().line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.0, t.border));
 }
 
 /// Paint a checkerboard (transparency) in `rect`.
@@ -1733,6 +2033,39 @@ pub fn checker(painter: &egui::Painter, rect: Rect, cell: f32) {
     }
 }
 
+/// Paint a checkerboard (transparency) clipped to the rounded rectangle `(rect, radius)`.
+pub fn checker_rounded(painter: &egui::Painter, rect: Rect, cell: f32, radius: f32) {
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r <= 1e-4 {
+        checker(&painter.with_clip_rect(rect), rect, cell);
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::same(r.round() as u8), Color32::WHITE);
+    let clip = rounded::rounded_rect_points(rect, r);
+    let gray = Color32::from_gray(0xE6);
+    let nx = (rect.width() / cell).ceil() as i32;
+    let ny = (rect.height() / cell).ceil() as i32;
+    for y in 0..ny {
+        for x in 0..nx {
+            if (x + y) % 2 == 0 {
+                continue;
+            }
+            let sub = Rect::from_min_size(pos2(rect.min.x + x as f32 * cell, rect.min.y + y as f32 * cell), vec2(cell, cell)).intersect(rect);
+            if !sub.is_positive() {
+                continue;
+            }
+            if rounded::touches_corner(sub, rect, r) {
+                let pts = rounded::clip_rect_against_poly(sub, &clip);
+                if pts.len() >= 3 {
+                    painter.add(egui::Shape::convex_polygon(pts, gray, Stroke::NONE));
+                }
+            } else {
+                painter.rect_filled(sub, CornerRadius::ZERO, gray);
+            }
+        }
+    }
+}
+
 /// Shared sidebar paint control: one background, a 16 pt swatch,
 /// caller-provided colour content, and a separated, scrubbable opacity field.
 /// The caller owns picker routing and commands; this widget only draws and reports edits.
@@ -1744,13 +2077,40 @@ pub fn paint_field(
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
 ) -> (Response, Option<FieldEdit>) {
+    let (swatch, opacity) = paint_field_of(ui, id, opacity_id, Some(paint), (Some(f64::from(paint.opacity) * 100.0), None), width, content);
+    (swatch, opacity.and_then(Edit::settled))
+}
+
+/// A [`paint_field`] over paints that may differ: `paint` None (no single paint) leaves the swatch
+/// empty. `opacity` is the opacity field's value in % (None shows "Mixed", whose relative edits,
+/// an arrow key's step, a scrub or `+10`, come back for each paint to make from its own value
+/// ([`number_field_mixed`]); a typed value is one for all of them) and, when it can't be edited
+/// there, why: the field is then disabled and says so on hover.
+pub fn paint_field_of(
+    ui: &mut Ui,
+    id: Id,
+    opacity_id: Id,
+    paint: Option<&figcraft_color::Paint>,
+    opacity: (Option<f64>, Option<&str>),
+    width: f32,
+    content: impl FnOnce(&mut Ui, Rect),
+) -> (Response, Option<Edit>) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
     let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
-    paint_swatch(ui.painter(), sw, paint);
+    match paint {
+        Some(p) => paint_swatch(ui.painter(), sw, p),
+        None => {
+            ui.painter().rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
+        }
+    }
     let swatch = ui.interact(sw.expand(2.0), id, Sense::click()).tip(tr("Edit colour"));
-    let value = if a11y::active(&swatch.ctx) { paint_name(paint) } else { String::new() };
+    let value = match paint {
+        _ if !a11y::active(&swatch.ctx) => String::new(),
+        Some(p) => paint_name(p),
+        None => tr("Mixed").into(),
+    };
     a11y::color(&swatch, tr("Edit colour"), &value);
     let text_r = Rect::from_min_max(pos2(sw.max.x + 8.0, r.min.y), pos2(r.max.x - 52.0, r.max.y));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
@@ -1758,8 +2118,12 @@ pub fn paint_field(
     let op_r = Rect::from_min_max(pos2(r.max.x - 48.0, r.min.y), r.max);
     ui.painter().line_segment([pos2(op_r.min.x, r.min.y + 4.0), pos2(op_r.min.x, r.max.y - 4.0)], Stroke::new(1.0, t.panel));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(op_r));
-    let opacity = number_field(&mut child, opacity_id, Lead::Named(tr("Opacity")), Some(f64::from(paint.opacity) * 100.0), "%", 48.0, 1.0);
-    (swatch, opacity)
+    let (value, off) = opacity;
+    let field = child.add_enabled_ui(off.is_none(), |ui| number_field_mixed(ui, opacity_id, Lead::Named(tr("Opacity")), value, "%", 48.0, 1.0));
+    if let Some(why) = off {
+        field.response.on_disabled_hover_text(why);
+    }
+    (swatch, field.inner.filter(|_| off.is_none()))
 }
 
 /// A paint swatch (with checkerboard under transparent colours).
@@ -1797,7 +2161,7 @@ pub fn slider(
         let x = x_of(v);
         p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), CornerRadius::same(2), t.accent);
         p.circle_filled(pos2(x, track.center().y), 6.0, Color32::WHITE);
-        let ring = if resp.hovered() || resp.dragged() { crate::theme::ACCENT } else { t.border_strong };
+        let ring = if resp.hovered() || resp.dragged() { crate::theme::accent_over(&t, t.panel) } else { t.border_strong };
         p.circle_stroke(pos2(x, track.center().y), 6.0, Stroke::new(1.0, ring));
     }
     if resp.has_focus() {
@@ -1824,20 +2188,26 @@ pub fn slider(
 /// What the keys do to a [`slider`] that has the keyboard: the left and down arrows take a
 /// twentieth of the range off, the right and up arrows add one (a hundredth with Shift), Home and
 /// End go to either end. A mixed value moves from the start. The arrows stay with the slider
-/// instead of moving the keyboard elsewhere.
+/// instead of moving the keyboard elsewhere, the first one after the slider took the keyboard
+/// included.
 fn slider_keys(ui: &Ui, resp: &Response, value: Option<f64>, min: f64, max: f64) -> Option<f64> {
     if !resp.has_focus() {
         return None;
     }
     ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
     let now = value.unwrap_or(min);
-    ui.input_mut(|i| {
+    let mut arrows = 0;
+    let to = ui.input_mut(|i| {
         let step = (max - min) / if i.modifiers.shift { 100.0 } else { 20.0 };
         use egui::Key;
         let mods = i.modifiers;
         let steps = [(Key::ArrowLeft, -1.0), (Key::ArrowDown, -1.0), (Key::ArrowRight, 1.0), (Key::ArrowUp, 1.0)]
             .into_iter()
-            .map(|(key, dir)| i.count_and_consume_key(mods, key) as f64 * dir)
+            .map(|(key, dir)| {
+                let n = i.count_and_consume_key(mods, key);
+                arrows += n;
+                n as f64 * dir
+            })
             .sum::<f64>();
         let to = if i.consume_key(mods, Key::Home) {
             min
@@ -1849,7 +2219,14 @@ fn slider_keys(ui: &Ui, resp: &Response, value: Option<f64>, min: f64, max: f64)
             return None;
         };
         Some(to.clamp(min, max))
-    })
+    });
+    // The lock only holds from the frame after the slider took the keyboard (by Tab, say): an
+    // arrow pressed before that is the slider's too, so the move to the next control it would
+    // also make is called off.
+    if arrows > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    to
 }
 
 /// [`swatch`] with the screen reader's name for the field it belongs to, so a panel's swatches
@@ -1881,52 +2258,65 @@ pub fn paint_name(paint: &figcraft_color::Paint) -> String {
 pub fn paint_swatch(painter: &egui::Painter, rect: Rect, paint: &figcraft_color::Paint) {
     let t = Tokens::get(painter.ctx());
     use figcraft_color::PaintKind;
-    let clip = painter.with_clip_rect(rect);
-    checker(&clip, rect, rect.width() / 4.0);
+    const R: u8 = 2;
+    let radius = CornerRadius::same(R);
     match &paint.kind {
         PaintKind::Solid { color } => {
             // Left half opaque, right half with alpha (like Figma's swatches).
             let c = crate::theme::doc_c32(painter.ctx(), color.with_alpha(color.a * paint.opacity));
             let opaque = crate::theme::doc_c32(painter.ctx(), color.with_alpha(1.0));
-            clip.rect_filled(Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y)), CornerRadius::ZERO, opaque);
-            clip.rect_filled(Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max), CornerRadius::ZERO, c);
-            if paint.opacity >= 0.999 && color.a >= 0.999 {
-                clip.rect_filled(rect, CornerRadius::ZERO, opaque);
+            let is_opaque = paint.opacity >= 0.999 && color.a >= 0.999;
+            if !is_opaque {
+                checker_rounded(painter, rect, rect.width() / 4.0, f32::from(R));
+            }
+            let left_r = CornerRadius { nw: R, sw: R, ne: 0, se: 0 };
+            let right_r = CornerRadius { nw: 0, sw: 0, ne: R, se: R };
+            painter.rect_filled(Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y)), left_r, opaque);
+            painter.rect_filled(Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max), right_r, c);
+            if is_opaque {
+                painter.rect_filled(rect, radius, opaque);
             }
         }
         PaintKind::Gradient(g) => {
-            let n = 16;
-            for i in 0..n {
-                let c = crate::theme::doc_c32(painter.ctx(), g.sample(i as f32 / (n - 1) as f32));
-                let x0 = rect.min.x + rect.width() * i as f32 / n as f32;
-                let x1 = rect.min.x + rect.width() * (i + 1) as f32 / n as f32;
-                clip.rect_filled(Rect::from_min_max(pos2(x0, rect.min.y), pos2(x1, rect.max.y)), CornerRadius::ZERO, c);
-            }
+            checker_rounded(painter, rect, rect.width() / 4.0, f32::from(R));
+            let mesh = rounded::gradient_strip_mesh(rect, f32::from(R), 16, |u| crate::theme::doc_c32(painter.ctx(), g.sample(u)));
+            painter.add(mesh);
         }
         PaintKind::Image(_) | PaintKind::Pattern(_) => {
             let icon = if matches!(paint.kind, PaintKind::Image(_)) { Icon::Image } else { Icon::ViewGrid };
-            clip.rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(0xB3));
-            icons::paint(&clip, rect.shrink(2.0), icon, Color32::WHITE);
+            painter.rect_filled(rect, radius, Color32::from_gray(0xB3));
+            icons::paint(painter, rect.shrink(2.0), icon, Color32::WHITE);
         }
     }
-    painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, t.border), StrokeKind::Inside);
 }
 
 /// A small checkbox with label.
 pub fn checkbox(ui: &mut Ui, on: bool, label: &str) -> bool {
-    checkbox_tri(ui, Some(on), label)
+    checkbox_tri_in(ui, None, Some(on), label)
+}
+
+/// [`checkbox`] with an explicit widget `id` so virtualized offscreen controls keep the same ID
+/// when they scroll into view.
+pub(crate) fn checkbox_with_id(ui: &mut Ui, id: Id, on: bool, label: &str) -> bool {
+    checkbox_tri_in(ui, Some(id), Some(on), label)
 }
 
 /// A checkbox that can show a mixed state (`None`: a dash, for a setting that differs across a
 /// selection); returns whether it was clicked.
 pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
+    checkbox_tri_in(ui, None, state, label)
+}
+
+fn checkbox_tri_in(ui: &mut Ui, id: Option<Id>, state: Option<bool>, label: &str) -> bool {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(200.0), FIELD_H), Sense::click());
+    let (auto_id, rect) = ui.allocate_space(vec2(ui.available_width().min(200.0), FIELD_H));
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
     a11y::checkbox_tri(&resp, label, state);
     let rtl = rtl(ui);
     let b = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x, rect.center().y - 7.0), vec2(14.0, 14.0)));
     if state != Some(false) {
-        ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
+        crate::theme::accent_box(ui.painter(), &t, b, CornerRadius::same(3), t.accent);
         icons::paint(ui.painter(), b.shrink(1.5), if state.is_some() { Icon::Check } else { Icon::Minus }, t.accent_on);
     } else {
         ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
@@ -1944,10 +2334,10 @@ pub fn radio(ui: &mut Ui, on: bool, label: &str) -> bool {
     let rtl = rtl(ui);
     let c = pos2(flip_x(rtl, rect, rect.min.x + 7.0), rect.center().y);
     if on {
-        ui.painter().circle_filled(c, 7.0, t.accent);
+        ui.painter().circle(c, 7.0, t.accent, Stroke::new(1.0, t.accent_edge));
         ui.painter().circle_filled(c, 2.5, t.accent_on);
     } else {
-        ui.painter().circle_stroke(c, 6.5, Stroke::new(1.0, if resp.hovered() { crate::theme::ACCENT } else { t.border_strong }));
+        ui.painter().circle_stroke(c, 6.5, Stroke::new(1.0, if resp.hovered() { crate::theme::accent_over(&t, t.panel) } else { t.border_strong }));
     }
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     ui.painter().text(pos2(flip_x(rtl, rect, rect.min.x + 22.0), rect.center().y), align, label, regular(11.0), t.text);
@@ -1973,6 +2363,9 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Respons
     ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
     if !primary {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
+    } else if enabled {
+        // An accent as light (or dark) as the panel keeps the button's shape with an edge.
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.accent_edge), StrokeKind::Inside);
     }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, regular(11.0), text);
     resp
@@ -1980,35 +2373,82 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Respons
 
 /// Text in a row.
 pub fn label(ui: &mut Ui, text: &str, color: Color32) {
-    ui.label(egui::RichText::new(text).font(regular(11.0)).color(color));
+    ui.caption(egui::RichText::new(text).font(regular(11.0)).color(color));
+}
+
+/// [`label`] with an explicit widget `id` so virtualized offscreen labels keep the same AccessKit
+/// identity when they scroll into view.
+pub(crate) fn label_with_id(ui: &mut Ui, id: Id, text: &str, color: Color32) {
+    ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).id(id));
 }
 
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
 /// after a double-click rename). Returns the new text on Enter / focus loss.
 pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId) -> Option<String> {
+    text_field_inline_in(ui, id, value, rect, font, tr("Name"), false)
+}
+
+/// [`text_field_inline`] for a value of the selected layers (a hex field), named `name` for
+/// screen readers while shown and while edited. An edit begun for one selection is dropped,
+/// uncommitted, once the selection or the value changes: the field may be drawn for other layers,
+/// or another item, by then.
+pub fn text_field_inline_named(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str) -> Option<String> {
+    text_field_inline_in(ui, id, value, rect, font, name, true)
+}
+
+/// [`text_field_inline`] named `name`; `owned`: its edit belongs to the selection it began on.
+fn text_field_inline_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str, owned: bool) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te_id = id.with("te");
     let buf_id = id.with("buf");
-    let focused = ui.memory(|m| m.has_focus(te_id));
+    let owner_id = id.with("owner_sel");
+    let selection: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let mut focused = ui.memory(|m| m.has_focus(te_id));
     let mut buf: Option<String> = ui.data(|d| d.get_temp(buf_id));
+    let owner_text_id = id.with("owner_text");
+    if owned && (buf.is_some() || focused) {
+        let owner: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(owner_id));
+        let owner_text: Option<String> = ui.data(|d| d.get_temp(owner_text_id));
+        // Another selection, or the value changed under the edit (another grid moved into its
+        // place, an edit from elsewhere): the draft was for something else.
+        if owner.is_some_and(|o| Some(o) != selection) || owner_text.is_some_and(|t| t != value) {
+            ui.data_mut(|d| {
+                d.remove::<String>(buf_id);
+                d.remove::<SelectionSnapshot>(owner_id);
+                d.remove::<String>(owner_text_id);
+            });
+            ui.memory_mut(|m| m.surrender_focus(te_id));
+            (buf, focused) = (None, false);
+        }
+    }
     let resp = ui.interact(rect, id.with("click"), field_sense(buf.is_some() || focused));
-    a11y::text(&resp, tr("Name"), value);
+    a11y::text(&resp, name, value);
     let started = buf.is_none() && (focused || resp.clicked());
     if started {
         buf = Some(value.to_string());
         ui.memory_mut(|m| m.request_focus(te_id));
         select_all_next(ui, te_id, value);
+        if owned {
+            ui.data_mut(|d| {
+                if let Some(s) = selection {
+                    d.insert_temp(owner_id, s);
+                }
+                d.insert_temp(owner_text_id, value.to_string());
+            });
+        }
     }
     match buf {
         Some(mut text) => {
             ui.painter().rect_filled(rect.expand(2.0), CornerRadius::same(4), t.panel);
-            ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+            ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, t.focus), StrokeKind::Inside);
             // The editor is at least the theme's field height; centred on a shorter row it
             // keeps its text on the row's middle line instead of hanging below it (#2318).
             let edit = Rect::from_center_size(rect.center(), vec2(rect.width(), rect.height().max(FIELD_H)));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit));
             let r = crate::bidi::single_line(&mut child, te_id, &mut text, font, rect.width());
+            // The editor that takes the keyboard goes by the field's name too.
+            a11y::text(&r, name, &text);
             a11y::own_focus(&r);
             keep_focus(&r, started);
             crate::shortcuts::release_field_for_save(&r);
@@ -2117,7 +2557,7 @@ pub fn setting_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 /// A short secondary note (an empty list's hint) that wraps inside the panel's side padding.
 pub fn note(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
+        ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
     });
 }
 
@@ -2126,7 +2566,7 @@ pub fn note(ui: &mut Ui, text: &str, color: Color32) {
 pub fn sublabels(ui: &mut Ui, a: &str, b: Option<&str>) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, 12.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(w, 13.0), Sense::hover());
     let col = col_width(w);
     // Each label fits its column on one line (long translations end with an ellipsis, in full on hover).
     let a_w = if b.is_some() { col } else { w - PAD - PAD_RIGHT };
@@ -2145,4 +2585,204 @@ pub fn sublabels(ui: &mut Ui, a: &str, b: Option<&str>) {
 /// Width of one of the two field columns in a panel `w` wide (leaving the icon column).
 pub fn col_width(w: f32) -> f32 {
     ((w - PAD - PAD_RIGHT - GUTTER * 2.0 - 24.0) / 2.0).max(40.0)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::stored_from_step;
+
+    #[test]
+    fn stored_from_step_accepts_fixed_decimal_rounding() {
+        assert!(stored_from_step(Some(0.0), 4.66, 4.7, Some(1)));
+        assert!(stored_from_step(Some(0.0), -4.66, -4.7, Some(1)));
+        assert!(stored_from_step(None, 4.66, 4.7, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.8, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.7, None));
+    }
+}
+
+#[cfg(test)]
+mod section_spacing_tests {
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::layers_drag_tests::Ui;
+    use crate::live_tests::flat;
+    use crate::theme::Tokens;
+
+    fn right_panel_dividers(shapes: &[egui::Shape], min_x: f32) -> Vec<f32> {
+        let mut ys: Vec<f32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::LineSegment { points: [a, b], .. } if (a.y - b.y).abs() < 0.5 && a.x >= min_x && (b.x - a.x).abs() >= 180.0 => Some(a.y),
+                _ => None,
+            })
+            .collect();
+        ys.sort_by(f32::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        ys
+    }
+
+    fn text_rect(shapes: &[egui::Shape], min_x: f32, label: &str) -> egui::Rect {
+        shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.pos.x >= min_x && t.galley.text() == label => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text {label:?} in right panel"))
+    }
+
+    #[test]
+    fn populated_and_empty_inspector_sections_have_balanced_margins() {
+        let mut s = Session::new();
+        let id =
+            s.execute("node.create", &json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let t = Tokens::get(&u.ctx);
+
+        // Right panel sits on the right edge of the 1440pt viewport.
+        let min_x = 1180.0;
+        let divs = right_panel_dividers(&shapes, min_x);
+
+        // Populated section: Fill (has one default fill row).
+        let fill_hdr = text_rect(&shapes, min_x, "Fill");
+        let div_above_fill = *divs.iter().rev().find(|&&y| y < fill_hdr.min.y).expect("divider above Fill");
+        let div_below_fill = *divs.iter().find(|&&y| y > fill_hdr.max.y).expect("divider below Fill");
+        let fill_row_bottom = shapes
+            .iter()
+            .filter_map(|sh| match sh {
+                egui::Shape::Rect(r)
+                    if r.fill == t.field && r.rect.min.x >= min_x && r.rect.min.y > fill_hdr.min.y && r.rect.max.y < div_below_fill =>
+                {
+                    Some(r.rect.max.y)
+                }
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(fill_row_bottom.is_finite(), "Fill section should render a field row");
+
+        let fill_top_gap = fill_hdr.min.y - div_above_fill;
+        let fill_bottom_gap = div_below_fill - fill_row_bottom;
+        assert!(
+            (fill_top_gap - fill_bottom_gap).abs() <= 3.0,
+            "Fill top ({fill_top_gap:.1}pt) and bottom ({fill_bottom_gap:.1}pt) margins should stay balanced"
+        );
+        assert!(fill_bottom_gap >= 14.0, "Fill bottom margin ({fill_bottom_gap:.1}pt) should not collapse");
+
+        // Empty section: Stroke (no strokes on a fresh rectangle).
+        let stroke_hdr = text_rect(&shapes, min_x, "Stroke");
+        let div_above_stroke = *divs.iter().rev().find(|&&y| y < stroke_hdr.min.y).expect("divider above Stroke");
+        let div_below_stroke = *divs.iter().find(|&&y| y > stroke_hdr.max.y).expect("divider below Stroke");
+        let stroke_top_gap = stroke_hdr.min.y - div_above_stroke;
+        let stroke_bottom_gap = div_below_stroke - stroke_hdr.max.y;
+        assert!(
+            (stroke_top_gap - stroke_bottom_gap).abs() <= 3.0,
+            "Empty Stroke top ({stroke_top_gap:.1}pt) and bottom ({stroke_bottom_gap:.1}pt) margins should stay balanced"
+        );
+    }
+
+    #[test]
+    fn video_filled_top_level_rectangle_has_single_divider_before_video_playback() {
+        let mut s = Session::new();
+        let id =
+            s.execute("node.create", &json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let doc = s.doc_mut().unwrap();
+        let clip = figcraft_format::add_image(doc, figcraft_format::video::test_clip(&[30, 220]).unwrap()).unwrap().0;
+        doc.get_mut(figcraft_doc::NodeId(id)).unwrap().fills = vec![figcraft_color::Paint::image(clip, figcraft_color::ImageScaleMode::Fill)];
+        let mut u = Ui::new(s);
+        u.app.ui.right_tab = crate::state::RightTab::Prototype;
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let min_x = 1180.0;
+        let divs = right_panel_dividers(&shapes, min_x);
+        let interactions = text_rect(&shapes, min_x, "Interactions");
+        let playback = text_rect(&shapes, min_x, "Video playback");
+        let between: Vec<f32> = divs.into_iter().filter(|&y| y > interactions.max.y && y < playback.min.y).collect();
+        assert_eq!(between.len(), 1, "expected a single divider between Interactions and Video playback, got {between:?}");
+    }
+
+    #[test]
+    fn instance_heading_matches_shared_section_top_gap() {
+        let mut s = Session::new();
+        let rect = s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 100, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let comp = s.execute("component.create", &json!({"ids": [rect]})).unwrap()["id"].as_u64().unwrap();
+        let inst = s.execute("instance.create", &json!({"component": comp, "x": 200, "y": 0})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+        let mut u = Ui::new(s);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let min_x = 1180.0;
+        let divs = right_panel_dividers(&shapes, min_x);
+
+        let pos_hdr = text_rect(&shapes, min_x, "Position");
+        let div_above_pos = *divs.iter().rev().find(|&&y| y < pos_hdr.min.y).expect("divider above Position");
+        let pos_top_gap = pos_hdr.min.y - div_above_pos;
+
+        // The top selection header also reads "Instance"; the section header is the lower one.
+        let mut inst_rects: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.pos.x >= min_x && t.galley.text() == "Instance" => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .collect();
+        inst_rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert!(inst_rects.len() >= 2, "expected both selection header and Instance section header, got {inst_rects:?}");
+        let inst_hdr = *inst_rects.last().unwrap();
+        let div_above_inst = *divs.iter().rev().find(|&&y| y < inst_hdr.min.y).expect("divider above Instance");
+        let inst_top_gap = inst_hdr.min.y - div_above_inst;
+
+        assert!((inst_top_gap - pos_top_gap).abs() <= 0.5, "Instance top gap ({inst_top_gap:.1}pt) should match Position ({pos_top_gap:.1}pt)");
+    }
+
+    #[test]
+    fn markdown_heading_to_field_gap_matches_standard_section() {
+        let mut s = Session::new();
+        let doc_id = s.execute("node.create", &json!({"type": "document", "markdown": "# Heading\n\nBody"})).unwrap()["id"].as_u64().unwrap();
+        let rect_id =
+            s.execute("node.create", &json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+
+        s.execute("select.set", &json!({"ids": [doc_id]})).unwrap();
+        let mut u = Ui::new(s);
+        let md_shapes = flat(&u.frame_output(vec![]).shapes);
+        let t = Tokens::get(&u.ctx);
+        let min_x = 1180.0;
+        let md_divs = right_panel_dividers(&md_shapes, min_x);
+        let md_hdr = text_rect(&md_shapes, min_x, "Markdown");
+        let div_below_md = *md_divs.iter().find(|&&y| y > md_hdr.max.y).expect("divider below Markdown");
+        let md_field_top = md_shapes
+            .iter()
+            .filter_map(|sh| match sh {
+                egui::Shape::Rect(r) if r.fill == t.field && r.rect.min.x >= min_x && r.rect.min.y > md_hdr.min.y && r.rect.max.y < div_below_md => {
+                    Some(r.rect.min.y)
+                }
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(md_field_top.is_finite(), "Markdown section should render a field");
+
+        u.app.session.execute("select.set", &json!({"ids": [rect_id]})).unwrap();
+        let rect_shapes = flat(&u.frame_output(vec![]).shapes);
+        let rect_divs = right_panel_dividers(&rect_shapes, min_x);
+        let fill_hdr = text_rect(&rect_shapes, min_x, "Fill");
+        let div_below_fill = *rect_divs.iter().find(|&&y| y > fill_hdr.max.y).expect("divider below Fill");
+        let fill_field_top = rect_shapes
+            .iter()
+            .filter_map(|sh| match sh {
+                egui::Shape::Rect(r)
+                    if r.fill == t.field && r.rect.min.x >= min_x && r.rect.min.y > fill_hdr.min.y && r.rect.max.y < div_below_fill =>
+                {
+                    Some(r.rect.min.y)
+                }
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(fill_field_top.is_finite(), "Fill section should render a field");
+
+        let md_gap = md_field_top - md_hdr.max.y;
+        let fill_gap = fill_field_top - fill_hdr.max.y;
+        assert!((md_gap - fill_gap).abs() <= 1.0, "Markdown heading-to-field gap ({md_gap:.1}pt) should match Fill ({fill_gap:.1}pt)");
+    }
 }

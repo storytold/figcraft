@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
 
+pub(crate) mod repeat;
 mod suggest;
 use crate::params::{f64_of, get, id_of, num_or, req_id, req_index, req_num, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -23,6 +24,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("object.ungroup", "Ungroup selection", "{ids?}", true, ungroup),
         spec!("object.frameSelection", "Frame selection", "{ids?, name?}", true, |s, p| wrap(s, p, "object.frameSelection", Wrap::Frame)),
         spec!("object.removeFrame", "Remove frame", "{ids?}", true, ungroup),
+        spec!(
+            "object.applyRepeat",
+            "Apply repeat",
+            "{ids?} (each repeated group gets real copies of its layers in place of its repeat, as they were drawn; groups without a repeat are left alone)",
+            true,
+            repeat::apply
+        ),
         spec!(
             "object.convertToGroup",
             "Convert to group",
@@ -81,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.split",
             "Split vector",
-            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. A vector that is one such shape with holes becomes the solid shape with each hole inside it as a filled shape on top. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece or a hole. Layers inside instances are left alone",
             true,
             split_vector
         ),
@@ -133,18 +141,31 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("object.moveToPage", "Move to page", "{ids?, page}", true, move_to_page),
         spec!("object.setThumbnail", "Set as thumbnail", "{id?}", true, |s, p| {
-            let id = targets(s, p).first().copied().ok_or_else(|| bad("object.setThumbnail", "select a frame"))?;
+            let id = targets(s, p).first().copied();
             let doc = s.doc_mut()?;
-            for n in doc.ids().collect::<Vec<_>>() {
-                if let Some(node) = doc.node(n)
-                    && node.plugin_data.contains_key("figcraft.thumbnail")
-                {
-                    doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
-                }
-            }
-            doc.get_mut(id)?.plugin_data.insert("figcraft.thumbnail".into(), "true".into());
+            // Checked before the current cover is cleared, so a refused choice keeps it.
+            let id = id
+                .filter(|&id| super::file::can_be_cover(doc, id))
+                .ok_or_else(|| bad("object.setThumbnail", "select a frame, or a section on a board"))?;
+            clear_thumbnail(doc)?;
+            let n = doc.get_mut(id)?;
+            n.plugin_data.insert("figcraft.thumbnail".into(), format!("{:032x}", n.guid.0));
             ok()
         }),
+        spec!(
+            "object.restoreThumbnail",
+            "Restore default thumbnail",
+            "{}  the file's cover goes back to the first page; the chosen frame stays",
+            true,
+            |s, _| {
+                let doc = s.doc_mut()?;
+                if !doc.ids().any(|id| super::file::is_chosen_cover(doc, id)) {
+                    return Err(EngineError::Disabled("object.restoreThumbnail".into(), "the file has no custom thumbnail".into()));
+                }
+                clear_thumbnail(doc)?;
+                ok()
+            }
+        ),
         spec!("object.rasterize", "Rasterize selection", "{ids?, scale? (default 2)}", true, rasterize),
         spec!("vector.reverse", "Reverse path direction", "{ids?}", true, |s, p| {
             for i in req_targets("vector.reverse", s, p)? {
@@ -258,7 +279,17 @@ pub(crate) fn group(s: &mut Session, ids: &[NodeId], name: &str) -> Result<NodeI
 fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
-    let ids = z_sorted(doc, &roots(doc, &ids));
+    let ids = roots(doc, &ids);
+    let parent_of = |i: &NodeId| doc.node(*i).and_then(|n| n.parent);
+    let siblings = ids.first().map(parent_of).is_some_and(|p| ids.iter().all(|i| parent_of(i) == p));
+    let ids = if siblings {
+        // Siblings stack in their parent's order: no need to walk the whole page.
+        let mut ids = ids;
+        ids.sort_by_key(|i| doc.index_in_parent(*i));
+        ids
+    } else {
+        z_sorted(doc, &ids)
+    };
     let top = *ids.last().ok_or_else(|| bad(cmd, "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad(cmd, "can't group a page"))?;
     // Sections sit on the page or in sections, never in frames or groups.
@@ -342,6 +373,8 @@ fn convert(s: &mut Session, p: &Value, cmd: &'static str, to_frame: bool) -> Res
                 return refuse("is inside an instance: edit its main component, or detach the instance");
             }
             (NodeKind::Frame, false) if n.children.is_empty() => return refuse("is empty: a group needs layers"),
+            // A frame doesn't repeat: its copies would go.
+            (NodeKind::Group, true) if n.repeat_shown().is_some() => return refuse("has a repeat: apply it or take it off first"),
             (NodeKind::Frame, false) | (NodeKind::Group, true) => todo.push(i),
             (NodeKind::Frame | NodeKind::Group, _) => {}
             _ => return refuse("is neither a frame nor a group"),
@@ -360,26 +393,31 @@ fn convert(s: &mut Session, p: &Value, cmd: &'static str, to_frame: bool) -> Res
             n.clip = false;
             continue;
         }
-        let n = doc.get_mut(*i)?;
-        n.kind = NodeKind::Group;
-        (n.layout, n.clip, n.overflow) = (None, false, proto::Overflow::None);
-        n.fills.clear();
-        n.strokes.clear();
-        n.grids.clear();
-        n.guides.clear();
-        n.corners = Corners::default();
-        (n.styles.fill, n.styles.stroke, n.styles.grid) = (None, None, None);
-        // Variables bound to what went would bring it back.
-        n.bound.retain(|k, _| matches!(k.as_str(), "opacity" | "visible"));
-        let kids = n.children.clone();
-        for k in kids {
-            // Out of the flow there is nothing to fill or to be absolute against.
-            doc.get_mut(k)?.child_layout.absolute = false;
-        }
-        figcraft_layout::coherent_sizing(doc, *i);
-        doc.fit_to_children(*i)?;
+        frame_to_group(doc, *i)?;
     }
     Ok(json!({"ids": todo}))
+}
+
+pub(crate) fn frame_to_group(doc: &mut Document, id: NodeId) -> Result<()> {
+    let n = doc.get_mut(id)?;
+    n.kind = NodeKind::Group;
+    (n.layout, n.clip, n.overflow) = (None, false, proto::Overflow::None);
+    n.fills.clear();
+    n.strokes.clear();
+    n.grids.clear();
+    n.guides.clear();
+    n.corners = Corners::default();
+    (n.styles.fill, n.styles.stroke, n.styles.grid) = (None, None, None);
+    // Variables bound to what went would bring it back.
+    n.bound.retain(|k, _| matches!(k.as_str(), "opacity" | "visible"));
+    let kids = n.children.clone();
+    for k in kids {
+        // Out of the flow there is nothing to fill or to be absolute against.
+        doc.get_mut(k)?.child_layout.absolute = false;
+    }
+    figcraft_layout::coherent_sizing(doc, id);
+    doc.fit_to_children(id)?;
+    Ok(())
 }
 
 /// Frames on the page or in a section become sections in place (sections only sit there).
@@ -429,6 +467,10 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(parent) = n.parent else { continue };
+        // Its copies exist only through the repeat: dropping the group silently would lose them.
+        if n.repeat_shown().is_some() {
+            return Err(bad("object.ungroup", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+        }
         let idx = doc.index_in_parent(g).unwrap_or(0);
         let kids = n.children.clone();
         // Ungrouping a group keeps its opacity on the children (multiplied).
@@ -452,12 +494,17 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let show_new_masks = s.prefs.show_new_masks;
     let ids = req_targets("object.mask", s, p)?;
     if ids.len() == 1 {
         let doc = s.doc_mut()?;
         let id = ids.first().copied().unwrap_or(NodeId(0));
         let n = doc.get_mut(id)?;
-        n.is_mask = !n.is_mask;
+        if n.is_mask {
+            n.is_mask = false;
+        } else {
+            make_mask(n, show_new_masks);
+        }
         return ok();
     }
     // Every layer a mask already: the toggle takes them all off (the button's Release mask, #3234).
@@ -473,9 +520,16 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
     let doc = s.doc_mut()?;
     if let Some(first) = doc.get(gid)?.children.first().copied() {
-        doc.get_mut(first)?.is_mask = true;
+        make_mask(doc.get_mut(first)?, show_new_masks);
     }
     Ok(r)
+}
+
+fn make_mask(node: &mut Node, show_new_masks: bool) {
+    if !node.is_mask {
+        node.show_mask |= show_new_masks;
+        node.is_mask = true;
+    }
 }
 
 /// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
@@ -496,6 +550,20 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.flatten", s, p)?;
     let doc = s.doc_mut()?;
     let ids = z_sorted(doc, &roots(doc, &ids));
+    // The copies of a repeat aren't layers to trace: flattening would keep only the originals.
+    // Hidden layers aren't traced (`collect_flatten_parts`), so a repeat among them loses nothing.
+    let mut traced = ids.clone();
+    let mut repeated = None;
+    while let Some(n) = traced.pop().and_then(|i| doc.node(i)) {
+        if doc.shown_repeat(n).is_some() {
+            repeated = Some(n);
+            break;
+        }
+        traced.extend(n.children.iter().filter(|c| doc.node(**c).is_some_and(|c| c.visible)));
+    }
+    if let Some(n) = repeated {
+        return Err(bad("vector.flatten", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+    }
     let top = *ids.last().ok_or_else(|| bad("vector.flatten", "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad("vector.flatten", "can't flatten a page"))?;
     let index = doc.index_in_parent(top).map(|i| i + 1);
@@ -651,7 +719,7 @@ fn append_flatten_part(
     );
 }
 
-/// Split each targeted vector into one vector layer per island (see `VectorNetwork::islands`). Every
+/// Split each targeted vector into one vector layer per piece ([`split_pieces`]). Every
 /// piece is a copy of the layer (fills, strokes, effects, name, place in the stack) holding its part
 /// of the network, its box fitted to that part, so nothing moves on screen.
 fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
@@ -663,7 +731,7 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         let n = doc.get(id)?.clone();
         let pieces = match &n.kind {
             NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => {
-                in_layer_paint_frame(network, n.width, n.height).islands()
+                split_pieces(&in_layer_paint_frame(network, n.width, n.height), &n.fills)
             }
             _ => Vec::new(),
         };
@@ -696,6 +764,10 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
             let pid = doc.alloc_id();
             let mut v = n.clone();
             v.id = pid;
+            // Each piece is a new layer: a fresh token of its own, not the split vector's (which
+            // every piece would otherwise share - and an undo+repeat would revive once the
+            // allocator hands the same ids out again).
+            v.guid = figcraft_doc::NodeGuid::fresh();
             v.children.clear();
             v.kind = NodeKind::Vector { network: piece.into() };
             if in_flow {
@@ -713,10 +785,29 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         split_any = true;
     }
     if !split_any {
-        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
+        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces, or one with a hole inside it".into()));
     }
     s.set_selection(out.clone());
     Ok(json!({"ids": out}))
+}
+
+/// The pieces a vector splits into: its islands or, for a single one, the shape and its holes.
+/// `layer_fills` paint the regions without fills of their own.
+fn split_pieces(network: &VectorNetwork, layer_fills: &[Paint]) -> Vec<VectorNetwork> {
+    let islands = network.islands(layer_fills);
+    if islands.len() > 1 { islands } else { network.without_holes(layer_fills) }
+}
+
+/// Turn the loops of two segments round: a region with a paint frame winds them the other way than one without.
+fn turn_loops_of_two_segments(net: &mut VectorNetwork) {
+    let segments: std::collections::BTreeSet<usize> =
+        net.regions.iter().flat_map(|r| &r.loops).filter(|lp| lp.len() == 2).flatten().copied().collect();
+    for i in segments {
+        if let Some(s) = net.segments.get_mut(i) {
+            std::mem::swap(&mut s.a, &mut s.b);
+            std::mem::swap(&mut s.ta, &mut s.tb);
+        }
+    }
 }
 
 /// `network` drawn the same, with every region painted in the frame of its layer's box
@@ -725,7 +816,8 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
 /// any asks for it); they become that one region first, as a region with a frame fills on its own.
 fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> VectorNetwork {
     let mut net = network.clone();
-    if !net.regions.is_empty() && net.regions.iter().all(|r| r.fills.is_none() && r.paint_space.is_none()) {
+    if !net.regions.is_empty() && !net.fills_by_region() {
+        turn_loops_of_two_segments(&mut net);
         let winding = if net.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { WindingRule::EvenOdd } else { WindingRule::NonZero };
         let loops = std::mem::take(&mut net.regions).into_iter().flat_map(|r| r.loops).collect();
         net.regions = vec![Region { loops, winding, ..Default::default() }];
@@ -735,6 +827,118 @@ fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> Vec
         region.paint_space = Some(RegionPaintSpace { width, height, transform });
     }
     net
+}
+
+/// Convert each colour to a region of the same outline. Inherited regions still
+/// use the layer's paints, in their original frame even when the box grows.
+fn stroke_network(doc: &Document, n: &Node) -> Option<(VectorNetwork, Rect)> {
+    use super::lists::{BoundList, list_binding};
+    // The bound stroke becomes a bound fill. Keep its region even when
+    // its current colour is transparent, so the next value can reveal it.
+    let bound =
+        n.bound.keys().any(|key| matches!(list_binding(key), Some((BoundList::Strokes, i, _)) if n.strokes.get(i).is_some_and(|p| p.visible)));
+    if let Some(parts) = figcraft_render::draw::segment_areas_with_bound_paint(n, bound) {
+        let mut net = VectorNetwork::default();
+        for (path, color) in parts {
+            let mut part = VectorNetwork::from_path(&path);
+            for r in &mut part.regions {
+                r.fills = color.map(|c| vec![Paint::solid(c)]);
+                r.paint_space = Some(RegionPaintSpace { width: n.width, height: n.height, transform: Affine::IDENTITY });
+            }
+            append_network(&mut net, part);
+        }
+        let bb = net.bounds()?;
+        net.translate(-bb.x0, -bb.y0);
+        return Some((net, bb));
+    }
+    let (area, rule) = match &n.kind {
+        // Stroked a style at a time in the layout's space and moved down after, as drawn.
+        NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(n).map(|(areas, dy)| {
+            let mut all = BezPath::new();
+            areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
+            all.apply_affine(Affine::translate((0.0, dy)));
+            (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
+        }),
+        _ => figcraft_render::stroke_fill(doc, n),
+    }?;
+    let mut path = (*area).clone();
+    // Inside/outside rings already use even-odd: interpreting their same-direction
+    // contours as non-zero would fill the hole.
+    if rule == figcraft_render::FillRule::Winding
+        && let Ok(u) = figcraft_pathops::simplify(&path)
+    {
+        path = u;
+    }
+    let bb = path.bounding_box();
+    path.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
+    let mut net = VectorNetwork::from_path(&path);
+    for r in &mut net.regions {
+        r.winding = WindingRule::EvenOdd;
+    }
+    Some((net, bb))
+}
+
+/// The new outline owns the painted edges. Only an outline made from
+/// segment strokes needs the group's compositing step below. In particular
+/// an instance keeps its inherited opacity on the original node.
+fn clear_outlined_strokes(fill: &mut Node) -> bool {
+    fill.strokes.clear();
+    let NodeKind::Vector { network } = &mut fill.kind else { return false };
+    if !network.has_segment_strokes() {
+        return false;
+    }
+    fill.styles.stroke = None;
+    for edge in &mut network.segments {
+        edge.stroke = None;
+    }
+    // A live first-paint binding would otherwise recreate the cleared stroke.
+    super::lists::remap_list_bindings(fill, super::lists::BoundList::Strokes, |_| None);
+    true
+}
+
+fn composite_binding(key: &str) -> bool {
+    matches!(key, "opacity" | "visible") || key.starts_with("effects/")
+}
+
+/// Composite a retained fill and its outline once, including where they overlap.
+fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<()> {
+    let f = doc.get_mut(fill)?;
+    let opacity = std::mem::replace(&mut f.opacity, 1.0);
+    let blend = std::mem::replace(&mut f.blend, figcraft_color::BlendMode::PassThrough);
+    let effects = std::mem::take(&mut f.effects);
+    let style = f.styles.effect.take();
+    let visible = std::mem::replace(&mut f.visible, true);
+    let locked = std::mem::take(&mut f.locked);
+    let modes = f.var_modes.clone();
+    let (bindings, keep) = std::mem::take(&mut f.bound).into_iter().partition::<std::collections::BTreeMap<_, _>, _>(|(k, _)| composite_binding(k));
+    f.bound = keep;
+    // The fill is already in group coordinates. Its box can be rotated
+    // and is usually smaller than the box fitted around the outline.
+    let (xf, width, height) = (f.transform, f.width, f.height);
+    let g = doc.get_mut(group)?;
+    (g.opacity, g.blend, g.effects, g.styles.effect, g.visible, g.locked) = (opacity, blend, effects, style, visible, locked);
+    g.var_modes = modes;
+    g.bound.extend(bindings);
+    remap_outline_blur(g, xf, width, height);
+    Ok(())
+}
+
+/// Blur endpoints are fractions of the old box. Map them through the
+/// old layer's transform relative to the new outline or its group.
+fn remap_outline_blur(target: &mut Node, xf: Affine, width: f64, height: f64) {
+    let into_target = |(x, y): (f64, f64)| {
+        let p = xf * figcraft_geom::Point::new(x * width, y * height);
+        (p.x / target.width.max(1e-12), p.y / target.height.max(1e-12))
+    };
+    for effect in &mut target.effects {
+        use figcraft_doc::EffectKind;
+        if let EffectKind::LayerBlur(b) | EffectKind::BackgroundBlur(b) = &mut effect.kind
+            && b.is_progressive()
+        {
+            b.start = into_target(b.start);
+            b.end = into_target(b.end);
+        }
+    }
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
@@ -762,32 +966,7 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let closed = figcraft_doc::geometry::is_closed(&n);
-        let Some((area, rule)) = (match &n.kind {
-            // Stroked a style at a time in the layout's space and moved down after, as drawn.
-            NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(&n).map(|(areas, dy)| {
-                let mut all = BezPath::new();
-                areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
-                all.apply_affine(Affine::translate((0.0, dy)));
-                (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
-            }),
-            _ => figcraft_render::stroke_fill(doc, &n),
-        }) else {
-            continue;
-        };
-        let mut path = (*area).clone();
-        // Simplify non-zero strokes into even-odd contours. Inside/outside rings already use
-        // even-odd: interpreting their same-direction contours as non-zero would fill the hole.
-        if rule == figcraft_render::FillRule::Winding
-            && let Ok(u) = figcraft_pathops::simplify(&path)
-        {
-            path = u;
-        }
-        let bb = path.bounding_box();
-        path.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
-        let mut net = VectorNetwork::from_path(&path);
-        for r in &mut net.regions {
-            r.winding = WindingRule::EvenOdd;
-        }
+        let Some((net, bb)) = stroke_network(doc, &n) else { continue };
         let parent = n.parent.ok_or_else(|| bad("vector.outlineStroke", "page"))?;
         let idx = doc.index_in_parent(i);
         let vid = doc.alloc_id();
@@ -797,24 +976,42 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         v.fills = n.strokes.clone();
         v.strokes.clear();
         v.styles.fill = n.styles.stroke;
+        let segmented = matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes());
+        if segmented {
+            // Regions with their own colour keep it. The rest inherit these
+            // paints, including variables bound to individual gradient stops.
+            use super::lists::{BoundList, list_binding};
+            for (key, var) in &n.bound {
+                if let Some((BoundList::Strokes, index, field)) = list_binding(key) {
+                    v.bound.insert(BoundList::Fills.key(index, field), var.clone());
+                }
+            }
+        }
         let region_fill = matches!(&n.kind, NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.as_ref().is_some_and(|fills| fills.iter().any(|f| f.visible))));
         if (n.fills.iter().any(|f| f.visible) || region_fill) && closed {
             // Keep the fill as its own layer under the outline, grouped.
             doc.insert(v, parent, idx.map(|x| x + 1))?;
             let fill_id = i;
-            {
-                let f = doc.get_mut(fill_id)?;
-                f.strokes.clear();
-            }
+            let segmented = clear_outlined_strokes(doc.get_mut(fill_id)?);
             let r = wrap(s, &json!({"ids": [fill_id, vid], "name": n.name}), "vector.outlineStroke", Wrap::Group)?;
             if let Some(g) = id_of(&r["id"]) {
+                if segmented {
+                    composite_outline(s.doc_mut()?, g, fill_id)?;
+                }
                 out.push(g);
             }
             continue;
         }
         // Standing in for the layer, the outline keeps how it is drawn and placed.
-        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects.clone(), n.styles.effect);
-        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout.clone(), n.visible, n.locked);
+        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects, n.styles.effect);
+        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout, n.visible, n.locked);
+        if segmented {
+            v.var_modes = n.var_modes;
+            v.bound.extend(n.bound.into_iter().filter(|(key, _)| composite_binding(key)));
+            // Both layers have the same parent and rotation. Only their
+            // local origins differ, even for a singular parent transform.
+            remap_outline_blur(&mut v, Affine::translate((-bb.x0, -bb.y0)), n.width, n.height);
+        }
         doc.insert(v, parent, idx.map(|x| x + 1))?;
         doc.remove(i)?;
         out.push(vid);
@@ -1051,13 +1248,34 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ids
     } else {
-        // Wrap non-frames in a new frame without a fill, then add auto layout to it.
-        let r = wrap(s, &json!({"ids": ids}), "layout.add", Wrap::Frame)?;
-        let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
-        let f = s.doc_mut()?.get_mut(fid)?;
-        f.fills.clear();
-        f.clip = false;
-        vec![fid]
+        // Wrap the selected layers of each parent in a new frame of their own, without a fill,
+        // then add auto layout to each: siblings stay together, every parent keeps its own.
+        let mut by_parent: Vec<(Option<NodeId>, Vec<NodeId>)> = Vec::new();
+        for i in roots(doc, &ids) {
+            let parent = doc.node(i).and_then(|n| n.parent);
+            match by_parent.iter_mut().find(|(p, _)| *p == parent) {
+                Some((_, siblings)) => siblings.push(i),
+                None => by_parent.push((parent, vec![i])),
+            }
+        }
+        // Number the new frames from one scan of the document rather than one per frame.
+        let first = doc.next_name("Frame");
+        let number = first.strip_prefix("Frame ").and_then(|k| k.parse::<u64>().ok());
+        let mut made = Vec::with_capacity(by_parent.len());
+        for (k, (_, siblings)) in by_parent.into_iter().enumerate() {
+            let mut p = json!({"ids": siblings});
+            // Past the largest number, `wrap` names the frame itself.
+            if let Some(n) = number.and_then(|n| n.checked_add(k as u64)) {
+                p["name"] = json!(format!("Frame {n}"));
+            }
+            let r = wrap(s, &p, "layout.add", Wrap::Frame)?;
+            let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
+            let f = s.doc_mut()?.get_mut(fid)?;
+            f.fills.clear();
+            f.clip = false;
+            made.push(fid);
+        }
+        made
     };
     let doc = s.doc_mut()?;
     for f in &targets {
@@ -1092,6 +1310,15 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.set_selection(targets.clone());
     Ok(json!({"ids": targets}))
+}
+
+/// Takes the custom thumbnail flag off every layer, including copies of a former cover.
+fn clear_thumbnail(doc: &mut Document) -> Result<()> {
+    let flagged: Vec<NodeId> = doc.ids().filter(|n| doc.node(*n).is_some_and(|node| node.plugin_data.contains_key("figcraft.thumbnail"))).collect();
+    for n in flagged {
+        doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
+    }
+    Ok(())
 }
 
 fn move_to_page(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1140,8 +1367,14 @@ fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     let tol = num_or(p, "tolerance", 0.5).max(0.01);
-    for i in req_targets("vector.simplify", s, p)? {
-        let doc = s.doc_mut()?;
+    let ids = req_targets("vector.simplify", s, p)?;
+    simplify_vectors(s.doc_mut()?, &ids, tol)?;
+    ok()
+}
+
+/// Simplify the target networks on the command's document or the dialog's display copy.
+pub fn simplify_vectors(doc: &mut Document, ids: &[NodeId], tol: f64) -> Result<()> {
+    for &i in ids {
         let n = doc.get_mut(i)?;
         let smoothing = n.corners.smoothing;
         if let NodeKind::Vector { network } = &mut n.kind {
@@ -1199,7 +1432,7 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
             *network = net.into();
         }
     }
-    ok()
+    Ok(())
 }
 
 fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {

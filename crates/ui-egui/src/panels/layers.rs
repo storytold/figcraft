@@ -1,5 +1,6 @@
 //! The left panel: file header, File/Assets tabs, pages and the layers tree.
 
+use crate::controls::EditorUi as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use serde_json::json;
 use crate::a11y::{self, Region, RowInfo, Tip};
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, compact_label_font, regular, semibold};
 use crate::{FigApp, LeftTab};
 
 pub const ROW: f32 = 32.0;
@@ -90,19 +91,19 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     }
 }
 
-/// The slim icon rail at the far left: main menu, File, Assets, Variables. Returns whether one of
-/// its controls has the keyboard.
+/// The slim icon rail at the far left: main menu, File, Assets, Variables, and Preferences at the
+/// bottom. Returns whether one of its controls has the keyboard.
 pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
     let mut y = r.min.y + 8.0;
-    // Main menu (logo).
+    // Main menu.
     let lr = Rect::from_center_size(pos2(r.center().x, y + 16.0), vec2(36.0, 32.0));
     let lresp = ui.interact(lr, ui.scope_id().with("rail_menu"), Sense::click()).tip(tr("Main menu"));
     if lresp.hovered() || app.ui.main_menu {
         ui.painter().rect_filled(lr, CornerRadius::same(6), t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(lr.center(), vec2(18.0, 18.0)), Icon::Logo, t.icon);
+    icons::paint(ui.painter(), Rect::from_center_size(lr.center(), Vec2::splat(RAIL_ICON)), Icon::Menu, t.icon);
     let mut focused = lresp.has_focus();
     if lresp.clicked() {
         app.ui.main_menu = !app.ui.main_menu;
@@ -116,14 +117,18 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let mut items = vec![
         (Icon::Page, tr("File"), Some(LeftTab::File)),
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
-        (Icon::Styles, tr("Variables"), None),
+        (Icon::Variable, tr("Variables"), None),
     ];
     // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    items.insert(2, (Icon::Agent, tr("Agent"), Some(LeftTab::Agent)));
     // Icon libraries are downloaded, so the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    items.insert(2, (Icon::IconLibrary, tr("Icons"), Some(LeftTab::Icons)));
+    // More shapes, on boards: their shape sets.
+    if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+        items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));
+    }
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -166,6 +171,21 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
         }
         y += 68.0;
     }
+    // Preferences, as at the bottom of the Home sidebar, above the toolbar where it reaches across
+    // the rail (`above_toolbar`). A window too short for it leaves it out.
+    let pr = Rect::from_center_size(pos2(r.center().x, r.max.y - 26.0), vec2(40.0, 36.0));
+    if pr.min.y >= y {
+        let resp = ui.interact(pr, ui.scope_id().with("rail_preferences"), Sense::click()).tip(tr("Preferences"));
+        a11y::toggle(&resp, tr("Preferences"), app.ui.preferences);
+        focused |= resp.has_focus();
+        if app.ui.preferences || resp.hovered() {
+            ui.painter().rect_filled(pr, CornerRadius::same(6), if app.ui.preferences { t.selected_row } else { t.hover });
+        }
+        icons::paint(ui.painter(), Rect::from_center_size(pr.center(), Vec2::splat(RAIL_ICON)), Icon::Adjust, t.icon);
+        if resp.clicked() {
+            app.ui.preferences = !app.ui.preferences;
+        }
+    }
     focused
 }
 
@@ -184,6 +204,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
     // Header: file name (or "Assets") + branch menu + collapse.
     let (head, _) = ui.allocate_exact_size(vec2(full.width(), 64.0), Sense::hover());
     // Laid out left to right, mirrored inside the header in a right-to-left window.
@@ -196,6 +218,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         // Reached only in the browser build, where the tab has no conversation.
         LeftTab::Agent => Some(tr("Agent")),
         LeftTab::Icons => Some(tr("Icons")),
+        LeftTab::Shapes => Some(tr("More shapes")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -218,8 +241,29 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             }
         } else {
             let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
-                app.run("file.rename", json!({"name": new}));
+            // Dev Mode only inspects: the header shows the file name as a label, and a click
+            // refuses the rename with the same message as File ▸ Rename, instead of opening an
+            // editor whose commit would be refused (gaps #16).
+            let editable = !(app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("file.rename"))
+                && !crate::menus::hosted_refuses(app, "file.rename");
+            if editable {
+                if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start)
+                    && !crate::menus::dev_mode_refuses(app, "file.rename")
+                {
+                    app.run("file.rename", json!({"name": new}));
+                }
+            } else {
+                let shown = crate::widgets::elide_font(ui, &name, (nr.width() - 4.0).max(0.0), semibold(13.0));
+                let tx = if rtl { nr.max.x - 2.0 } else { nr.min.x + 2.0 };
+                ui.painter().text(pos2(tx, nr.center().y), align, &shown, semibold(13.0), t.text);
+                let mut resp = ui.interact(nr, ui.scope_id().with("filename_readonly"), Sense::click());
+                a11y::label(&resp, &name);
+                if shown != name {
+                    resp = resp.on_hover_text(&name);
+                }
+                if resp.clicked() && !crate::menus::dev_mode_refuses(app, "file.rename") {
+                    crate::menus::invoke(app, "file.rename");
+                }
             }
         }
         branch_header(app, ui, head, rtl);
@@ -239,16 +283,24 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     match app.ui.left_tab {
         // The browser build has no agent: its tab shows the file.
         LeftTab::File | LeftTab::Agent => {
-            pages(app, ui);
-            layers(app, ui);
+            ui.add_space(crate::widgets::SECTION_PAD);
+            pages(app, ui, prev_spacing_y);
+            layers(app, ui, prev_spacing_y);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        LeftTab::Icons => crate::icons_panel::show(app, ui),
-        // Never chosen in the browser build, which has no icon libraries.
-        #[cfg(target_arch = "wasm32")]
-        LeftTab::Icons => {}
-        LeftTab::Assets => crate::assets_panel::show(app, ui),
-        LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+        other => {
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
+            match other {
+                #[cfg(not(target_arch = "wasm32"))]
+                LeftTab::Icons => crate::icons_panel::show(app, ui),
+                // Never chosen in the browser build, which has no icon libraries.
+                #[cfg(target_arch = "wasm32")]
+                LeftTab::Icons => {}
+                LeftTab::Assets => crate::assets_panel::show(app, ui),
+                LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+                LeftTab::Shapes => crate::shapes_panel::show(app, ui),
+                LeftTab::File | LeftTab::Agent => {}
+            }
+        }
     }
 }
 
@@ -363,7 +415,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         if on_active_branch {
             if crate::right::menu_item_beside_checks(ui, tr("Review and merge"), "") {
                 chosen = Some(MenuAction::Review);
@@ -373,7 +425,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
                 chosen = Some(MenuAction::Archive);
                 ui.close();
             }
-            ui.separator();
+            ui.rule();
         }
         if main_in_window && crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
             chosen = Some(MenuAction::CreateBranch(main_uid, current_branch_id.is_some()));
@@ -423,7 +475,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
 
 /// Draw the page list with open/search/add controls, filtering, selection, rename,
 /// reorder/drag and layer drop-to-page; Dev Mode allows opening pages but blocks mutations.
-fn pages(app: &mut FigApp, ui: &mut Ui) {
+fn pages(app: &mut FigApp, ui: &mut Ui, row_spacing_y: f32) {
     let t = Tokens::get(ui.ctx());
     // Dev Mode only inspects: rows open pages, but don't add, rename, reorder, duplicate or delete.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
@@ -431,14 +483,15 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
         app.ui.rename_page = None;
     }
     let w = ui.available_width();
-    let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let (hr, _) = ui.allocate_exact_size(vec2(w, crate::widgets::SECTION_HEADER_H), Sense::hover());
+    crate::widgets::mark_section_header(ui, hr.max.y);
     let rtl = crate::widgets::rtl(ui);
     let fx = |x: f32| crate::widgets::flip_x(rtl, hr, x);
-    let toggle = crate::widgets::flip_rect(rtl, hr, Rect::from_min_size(hr.min, vec2(w - 40.0, 40.0)));
+    let toggle = crate::widgets::flip_rect(rtl, hr, Rect::from_min_size(hr.min, vec2(w - 40.0, crate::widgets::SECTION_HEADER_H)));
     let tresp = ui.interact(toggle, ui.scope_id().with("pages_toggle"), Sense::click());
     a11y::toggle(&tresp, tr("Pages"), app.ui.pages_open);
     let start = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y), start, tr("Pages"), semibold(11.0), t.text);
+    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y - 0.5), start, tr("Pages"), semibold(11.0), t.text);
     if tresp.clicked() {
         app.ui.pages_open = !app.ui.pages_open;
     }
@@ -469,8 +522,10 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
         }
     }
     if !app.ui.pages_open {
+        crate::widgets::section_separator(ui);
         return;
     }
+    ui.add_space(4.0);
     if app.ui.page_search {
         search_field(ui, w, search_id, tr("Search pages"), &mut app.ui.page_filter, &mut app.ui.page_search, sresp.clicked());
     }
@@ -496,6 +551,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
     // A long list scrolls in its own area, so the layers keep their room below it.
     let max_h = pages_list_height(app.ui.pages_height, ui.available_height());
     let mut moved = egui::ScrollArea::vertical().id_salt("pages_list").max_height(max_h).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = row_spacing_y;
         for (k, (id, name, divider)) in pages.iter().cloned().enumerate() {
             if filtering && (divider || !name.to_lowercase().contains(&filter)) {
                 continue;
@@ -530,7 +586,12 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 // The gap between rows counts too.
                 && pointer.is_some_and(|p| resp.interact_rect.expand2(vec2(0.0, 3.0)).contains(p))
             {
-                ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    r,
+                    CornerRadius::same(5),
+                    Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)),
+                    egui::StrokeKind::Inside,
+                );
                 if ui.input(|i| i.pointer.any_released()) {
                     move_to = Some((id, name.clone()));
                 }
@@ -565,32 +626,41 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
             }
             crate::right::context_popup(&resp).show(|ui| {
-                if ui.button(tr("Rename page")).clicked() {
+                if crate::right::menu_item(ui, tr("Rename page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.rename") {
                         app.ui.rename_page = Some((id, name.clone()));
                         ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
                     }
                     ui.close();
                 }
-                if ui.button(tr("Duplicate page")).clicked() {
+                if crate::right::menu_item(ui, tr("Duplicate page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.duplicate") {
                         app.run("page.duplicate", json!({"id": id}));
                     }
                     ui.close();
                 }
                 // Copy link to page (#2379); a divider can't be linked.
-                if !divider && ui.button(tr("Copy link to page")).clicked() {
+                if !divider && crate::right::menu_item(ui, tr("Copy link to page"), "") {
                     crate::menus::copy_link(app, id);
                     ui.close();
                 }
                 // The page the file opens on, for everyone (#1817); a divider can't be one.
-                if !divider && ui.button(tr("Set as opening page")).clicked() {
+                if !divider && crate::right::menu_item(ui, tr("Set as opening page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.setOpening") {
                         app.run("page.setOpening", json!({"id": id}));
                     }
                     ui.close();
                 }
-                if ui.button(tr("Delete page")).clicked() {
+                // Its components are offered as stickers on boards that use this file as a
+                // library.
+                let stickers = app.session.doc().is_ok_and(|d| d.libraries.stickers.pages.contains(&id));
+                if !divider && crate::right::menu_check(ui, stickers, tr("Offer as board stickers"), "") {
+                    if !crate::menus::dev_mode_refuses(app, "library.setStickers") {
+                        app.run("library.setStickers", json!({"pages": [id], "stickers": !stickers}));
+                    }
+                    ui.close();
+                }
+                if crate::right::menu_item(ui, tr("Delete page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.delete") {
                         delete_page(app, id);
                     }
@@ -650,11 +720,17 @@ pub(crate) fn delete_page(app: &mut FigApp, page: NodeId) {
     }
 }
 
+/// Vertical chrome between the Pages list and the Layers list: the padded `pages_edge` divider band
+/// (`SECTION_PAD_BOTTOM + 4 + 1 + SECTION_PAD`), the `Layers` header (`SECTION_HEADER_H`), and the
+/// `4 pt` gap before the first layer row.
+pub(crate) const PAGES_TO_LAYERS_CHROME: f32 =
+    crate::widgets::SECTION_PAD_BOTTOM + 4.0 + 1.0 + crate::widgets::SECTION_PAD + crate::widgets::SECTION_HEADER_H + 4.0;
+
 /// The pages list's height in a panel with `avail` below the Pages header: the height asked for
 /// (by default 40% of it), at least three rows, and leaving the layers their header and three rows.
 pub(crate) fn pages_list_height(asked: Option<f32>, avail: f32) -> f32 {
     let least = 3.0 * ROW;
-    let most = (avail - 40.0 - 3.0 * ROW).max(least);
+    let most = (avail - PAGES_TO_LAYERS_CHROME - 3.0 * ROW).max(least);
     asked.filter(|h| h.is_finite()).unwrap_or(avail * 0.4).clamp(least, most)
 }
 
@@ -663,7 +739,12 @@ pub(crate) fn pages_list_height(asked: Option<f32>, avail: f32) -> f32 {
 fn pages_edge(app: &mut FigApp, ui: &mut Ui, shown: f32) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    // Page rows fill their full 32pt height with no vertical inset, so match the 16pt optical bottom
+    // margin directly (right-panel 36pt rows have 4pt inset + 12pt SECTION_PAD_BOTTOM = 16pt).
+    let above = crate::widgets::SECTION_PAD_BOTTOM + 4.0;
+    let below = crate::widgets::SECTION_PAD;
+    let (band, _) = ui.allocate_exact_size(vec2(w, above + 1.0 + below), Sense::hover());
+    let line = Rect::from_min_size(pos2(band.min.x, band.min.y + above), vec2(w, 1.0));
     let grab = ui.style().interaction.resize_grab_radius_side;
     let id = Id::unique("pages_edge");
     // Not focusable, like the side panels' edges: Tab/F6 must not stop on an unnamed drag handle.
@@ -672,7 +753,7 @@ fn pages_edge(app: &mut FigApp, ui: &mut Ui, shown: f32) {
     if active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let (width, colour) = if active { (2.0, ACCENT) } else { (1.0, t.border) };
+    let (width, colour) = if active { (2.0, crate::theme::accent_over(&t, t.panel)) } else { (1.0, t.border) };
     ui.painter().line_segment([line.left_center(), line.right_center()], Stroke::new(width, colour));
     let asked = if resp.double_clicked() {
         Some(None)
@@ -775,7 +856,7 @@ pub(crate) fn rows_for(ui: &Ui, doc: &Arc<Document>, page: NodeId, expanded: &BT
     }
     let rows = Arc::new(listed_rows(doc, page, expanded, filter));
     // Outside the context's data lock: laying out the names takes the context too.
-    let width = widest_row(ui, doc, page, &rows);
+    let width = widest_row(ui, doc, &rows);
     ui.data_mut(|d| {
         d.insert_temp(id, RowCache { doc: Some(doc.clone()), page: Some(page), expanded: ex, filter: filter.to_string(), rows: rows.clone(), width })
     });
@@ -798,12 +879,6 @@ fn row_name(n: &figcraft_doc::Node) -> &str {
     if n.name.is_empty() { tr(n.kind.label()) } else { &n.name }
 }
 
-/// The font a row's name is drawn in: top-level frames and sections stand out.
-fn name_font(doc: &Document, page: NodeId, n: &figcraft_doc::Node) -> egui::FontId {
-    let top_level = doc.node(n.parent.unwrap_or(page)).is_some_and(|p| p.is_page());
-    if top_level && (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. })) { semibold(11.0) } else { regular(11.0) }
-}
-
 /// The width the widest of `rows` needs to show its whole name, from the panel's left edge: the
 /// row's margins, its indent, the disclosure triangle and icon, the name in its font (up to
 /// [`NAME_ROOM`]) and the eye and padlock's room. The list is made this wide, so it scrolls
@@ -812,11 +887,11 @@ fn name_font(doc: &Document, page: NodeId, n: &figcraft_doc::Node) -> egui::Font
 /// under the widest found, so no name that could be the widest is skipped: a list with one long
 /// name lays out a handful, a list of names all alike lays them all out, through egui's galley
 /// cache. A name is laid out as it is painted: on one line, cut at [`NAME_ROOM`].
-fn widest_row(ui: &Ui, doc: &Document, page: NodeId, rows: &[Row]) -> f32 {
+fn widest_row(ui: &Ui, doc: &Document, rows: &[Row]) -> f32 {
     // What sits left of the name (the row's margin, the indent's start, the triangle and icon)
     // and right of it (the eye and padlock, the margin): see the row loop in `layers`.
     const AROUND: f32 = 8.0 + 4.0 + 36.0 + 56.0 + 8.0;
-    // No glyph of the 11 pt fonts is wider than this: a name's byte count bounds its width.
+    // No glyph of the layer font is wider than this: a name's byte count bounds its width.
     const GLYPH: f32 = 12.0;
     let indent = |r: &Row| r.depth as f32 * 16.0;
     let mut bounds: Vec<(f32, usize)> =
@@ -828,7 +903,7 @@ fn widest_row(ui: &Ui, doc: &Document, page: NodeId, rows: &[Row]) -> f32 {
             break;
         }
         let Some((r, n)) = rows.get(i).and_then(|r| doc.node(r.id).map(|n| (r, n))) else { continue };
-        let w = crate::bidi::name_galley(ui.painter(), row_name(n), name_font(doc, page, n), Color32::WHITE, NAME_ROOM).size().x;
+        let w = crate::bidi::name_galley(ui.painter(), row_name(n), compact_label_font(), Color32::WHITE, NAME_ROOM).size().x;
         widest = widest.max(indent(r) + w);
     }
     widest + AROUND
@@ -1023,7 +1098,7 @@ fn rename_field(app: &mut FigApp, ui: &mut Ui, id: NodeId, depth: usize, name: &
     let rect = Rect::from_min_max(pos2(row_x0(rr, depth) + 32.0, r.min.y + 4.0), pos2(rr.max.x - 4.0, r.max.y - 4.0));
     let rect = crate::widgets::flip_rect(crate::widgets::rtl(ui), rr, rect);
     let start = app.ui.rename.is_some_and(|x| x.start);
-    let (out, open) = crate::widgets::rename_field(ui, rename_id(id), name, rect, regular(11.0), start);
+    let (out, open) = crate::widgets::rename_field(ui, rename_id(id), name, rect, compact_label_font(), start);
     // Tab and Shift+Tab are the rename's own: they go on to the next and previous rows' names. The
     // filter holds from the pass the field takes the keyboard, which `TextEdit::lock_focus` doesn't.
     let editor = rename_id(id).with("te");
@@ -1131,7 +1206,15 @@ fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, 
     }
     .clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
     if zone == 0 {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(2.0, {
+                let t = Tokens::get(ui.ctx());
+                crate::theme::accent_over(&t, t.panel)
+            }),
+            egui::StrokeKind::Inside,
+        );
         // Holding over a collapsed group or frame opens it, to drop deeper inside.
         if collapsed {
             open = hold_opens(ui, id);
@@ -1403,13 +1486,18 @@ fn paint_row_bg(ui: &Ui, t: &Tokens, rr: Rect, state: [bool; 3], hovered: bool) 
     if selected {
         ui.painter().rect_filled(rr, CornerRadius::same(5), if is_comp { t.component_row } else { t.selected_row });
     } else if !in_selected && hovered {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(1.0, if is_comp { t.component } else { ACCENT }), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(1.0, if is_comp { t.component } else { crate::theme::accent_over(t, t.panel) }),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
 /// Draw the layer tree with search, cached rows, reveal-selection expansion and scrolling,
 /// rename/Tab navigation, selection and drag/drop, sweep toggles and Dev Mode restrictions.
-fn layers(app: &mut FigApp, ui: &mut Ui) {
+fn layers(app: &mut FigApp, ui: &mut Ui, row_spacing_y: f32) {
     let t = Tokens::get(ui.ctx());
     // Dev Mode only inspects: rows select and expand, but don't rename, reorder, hide or lock.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
@@ -1417,11 +1505,11 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         app.ui.rename = None;
     }
     let w = ui.available_width();
-    let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let (hr, _) = ui.allocate_exact_size(vec2(w, crate::widgets::SECTION_HEADER_H), Sense::hover());
     let rtl = crate::widgets::rtl(ui);
     let fx = |x: f32| crate::widgets::flip_x(rtl, hr, x);
     let start = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y), start, tr("Layers"), semibold(11.0), t.text);
+    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y - 0.5), start, tr("Layers"), semibold(11.0), t.text);
     let sr = Rect::from_center_size(pos2(fx(hr.max.x - 22.0), hr.center().y), vec2(24.0, 24.0));
     let sresp = ui.interact(sr, ui.scope_id().with("layer_search_btn"), Sense::click()).tip(tr("Search layers"));
     if sresp.hovered() || app.ui.layer_search {
@@ -1433,6 +1521,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         app.ui.layer_search = !app.ui.layer_search;
         app.ui.layer_filter.clear();
     }
+    ui.add_space(4.0);
     if app.ui.layer_search {
         search_field(ui, w, search_id, tr("Find layers"), &mut app.ui.layer_filter, &mut app.ui.layer_search, sresp.clicked());
     }
@@ -1496,6 +1585,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
     // A mirrored list starts scrolled to its right end, where its rows start (#1904's wide rows);
     // its own scroll state, so switching the UI language doesn't leave it at the left end.
     egui::ScrollArea::both().id_salt(("layer_list", rtl)).auto_shrink([false, false]).stick_to_right(rtl).show_viewport(ui, |ui, viewport| {
+        ui.spacing_mut().item_spacing.y = row_spacing_y;
         let pitch = ROW + ui.spacing().item_spacing.y;
         let top = ui.max_rect().top();
         let left = ui.max_rect().left();
@@ -1512,7 +1602,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
                 let hint = if filter.is_empty() { tr("Add a frame (F) or a shape (R) to get started") } else { tr("No matching layers") };
-                ui.add(egui::Label::new(egui::RichText::new(hint).font(regular(11.0)).color(t.text_secondary)).wrap());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(hint).font(regular(11.0)).color(t.text_secondary)).wrap());
             });
         }
         drag_autoscroll(ui, dragging.is_some());
@@ -1592,7 +1682,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
                 }
             } else {
                 let col = row_color(&t, is_comp, shown, t.text, t.text_tertiary);
-                let font = name_font(&doc, page, n);
+                let font = compact_label_font();
                 let name = row_name(n).to_string();
                 // Room before the lock and eye buttons (the row is wide enough for the whole
                 // name, up to `NAME_ROOM`: a row widened by a deeper name gives no more).

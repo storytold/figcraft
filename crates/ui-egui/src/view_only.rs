@@ -10,6 +10,7 @@
 //! file's canvas with no tabs, toolbar or panels (on the layer the link names, unselected), or
 //! with `#play` its prototype, as above. Either follows every edit made in the file.
 
+use crate::controls::EditorUi as _;
 use egui::Ui;
 use figcraft_engine::live::{Access, SessionId, Status};
 use serde_json::json;
@@ -156,7 +157,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         .and_then(|v| v.note.clone().or_else(|| v.embed.as_ref().filter(|_| !v.presented).map(|_| tr("Opening the file…").to_string())));
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
         if let Some(note) = note {
-            ui.centered_and_justified(|ui| ui.label(egui::RichText::new(note).font(regular(14.0)).color(t.text_secondary)));
+            ui.centered_and_justified(|ui| ui.caption(egui::RichText::new(note).font(regular(14.0)).color(t.text_secondary)));
         }
     });
 }

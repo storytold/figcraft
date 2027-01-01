@@ -342,7 +342,7 @@ pub(super) fn page_flows(doc: &Document, flows: &Value, by_penpot_id: &BTreeMap<
         // The player shows the top-level frame a starting frame sits in.
         let start = doc.top_level_frame(frame).unwrap_or(frame);
         let name = flow.get("name").and_then(Value::as_str).map(str::to_owned).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Flow".to_owned());
-        out.push(Flow { name: name.chars().take(256).collect(), start, description: String::new() });
+        out.push(Flow { name: name.chars().take(256).collect(), start, description: String::new(), formatted: false });
     }
     out
 }
