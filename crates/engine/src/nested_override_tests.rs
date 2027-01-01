@@ -668,3 +668,171 @@ fn switching_variants_updates_text_color_inside_swapped_nested_component() {
     let c2 = kids(&s, kids(&s, i2)[0])[0];
     assert_eq!(fill(&s, c2), "FF00FF", "explicit user text fill override survives variant switch");
 }
+
+#[test]
+fn switching_variants_preserves_explicit_text_override_matching_inherited_default() {
+    // When Default inherits gray text from Badge/A (no placing override on Default), swapping to
+    // black Badge/B and explicitly setting the text to gray is a user override that must survive
+    // switching to a blue Hover variant. An untouched swapped Badge/B still takes Hover's blue
+    // and returns to Badge/B's black on Default.
+    let badge = |s: &mut Session, x: f64, name: &str, color: &str| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 300, "width": 32, "height": 24, "name": name})));
+        ex(s, "text.create", json!({"text": "1", "x": 4, "y": 4, "parent": f, "props": {"name": "Count", "fill": color}}));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let mut s = Session::new();
+    let badge_a = badge(&mut s, 0.0, "Badge/A", "#666666");
+    let badge_b = badge(&mut s, 60.0, "Badge/B", "#111111");
+    let mut variants = Vec::new();
+    let mut badges = Vec::new();
+    for (k, (state, override_color)) in [("Default", None), ("Hover", Some("#0066FF"))].into_iter().enumerate() {
+        let f =
+            idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("State={state}")})));
+        let b = idv(&ex(&mut s, "instance.create", json!({"component": badge_a, "x": 8, "y": 8, "parent": f})));
+        if let Some(color) = override_color {
+            let count = kids(&s, b)[0];
+            ex(&mut s, "node.set", json!({"id": count, "props": {"fill": color}}));
+        }
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+        badges.push(b);
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants})));
+
+    // Instance 1: user swaps to Badge/B and explicitly sets text fill to Default's inherited gray.
+    let i1 = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 500})));
+    let b1 = copy_of(&s, i1, badges[0]);
+    ex(&mut s, "instance.swap", json!({"ids": [b1], "component": badge_b}));
+    let c1 = kids(&s, b1)[0];
+    assert_eq!(fill(&s, c1), "111111");
+    ex(&mut s, "node.set", json!({"id": c1, "props": {"fill": "#666666"}}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i1], "properties": {"State": "Hover"}}));
+    healthy(&s);
+    let c1 = kids(&s, kids(&s, i1)[0])[0];
+    assert_eq!(fill(&s, c1), "666666", "explicit gray override matching inherited Default survives Hover");
+
+    // Instance 2: untouched swapped Badge/B takes Hover's blue and returns to Badge/B's black.
+    let i2 = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 200, "y": 500})));
+    let b2 = copy_of(&s, i2, badges[0]);
+    ex(&mut s, "instance.swap", json!({"ids": [b2], "component": badge_b}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i2], "properties": {"State": "Hover"}}));
+    healthy(&s);
+    assert_eq!(fill(&s, kids(&s, kids(&s, i2)[0])[0]), "0066FF", "untouched swapped text takes Hover blue");
+    ex(&mut s, "instance.setProperties", json!({"ids": [i2], "properties": {"State": "Default"}}));
+    healthy(&s);
+    assert_eq!(fill(&s, kids(&s, kids(&s, i2)[0])[0]), "111111", "returning to Default restores Badge/B black");
+}
+
+#[test]
+fn switching_nested_variant_hover_to_pressed_updates_swapped_icon_to_pressed_color() {
+    // Inside Toolbar -> Nav (Default=gray, Hover=blue, Pressed=gray), switching Nav directly
+    // from Hover to Pressed must compare against Hover (the displayed variant) rather than
+    // Toolbar's Default layer, updating the swapped icon back to Pressed's gray while keeping
+    // any enclosing Toolbar override intact.
+    let mut s = Session::new();
+    let home = colored_icon(&mut s, 0.0, "Icon/home", "#111111", "#111111");
+    let folder = colored_icon(&mut s, 60.0, "Icon/folder", "#111111", "#111111");
+    let mut variants = Vec::new();
+    let mut icons = Vec::new();
+    for (k, (state, color)) in [("Default", "#666666"), ("Hover", "#0066FF"), ("Pressed", "#666666")].into_iter().enumerate() {
+        let f = idv(&ex(
+            &mut s,
+            "frame.create",
+            json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Interaction={state}")}),
+        ));
+        let ic = idv(&ex(&mut s, "instance.create", json!({"component": home, "x": 8, "y": 8, "parent": f})));
+        let v = kids(&s, ic)[0];
+        ex(&mut s, "node.set", json!({"id": v, "props": {"fill": color, "stroke": color}}));
+        ex(&mut s, "text.create", json!({"text": "Home", "x": 40, "y": 10, "parent": f, "props": {"name": "Home", "fill": color}}));
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+        icons.push(ic);
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants})));
+    let bar = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 200, "height": 60, "name": "Toolbar"})));
+    let nav_in_bar = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 10, "y": 10, "parent": bar})));
+    let toolbar = idv(&ex(&mut s, "component.create", json!({"ids": [bar]})));
+    // Enclosing Toolbar sets opacity override only; fill and stroke follow Nav's active variant.
+    let vec_in_bar = kids(&s, copy_of(&s, nav_in_bar, icons[0]))[0];
+    ex(&mut s, "node.set", json!({"id": vec_in_bar, "props": {"opacity": 0.5}}));
+
+    let t = idv(&ex(&mut s, "instance.create", json!({"component": toolbar, "x": 0, "y": 800})));
+    let nav = copy_of(&s, t, nav_in_bar);
+    let icon_in_nav = copy_of(&s, nav, copy_of(&s, nav_in_bar, icons[0]));
+    ex(&mut s, "instance.swap", json!({"ids": [icon_in_nav], "component": folder}));
+    healthy(&s);
+
+    // Default -> Hover -> Pressed
+    ex(&mut s, "instance.setProperties", json!({"ids": [nav], "properties": {"Interaction": "Hover"}}));
+    healthy(&s);
+    let nav = copy_of(&s, t, nav_in_bar);
+    let inested = kids(&s, nav)[0];
+    let ivector = kids(&s, inested)[0];
+    assert_eq!(main_of(&s, inested), folder);
+    assert_eq!(fill(&s, ivector), "0066FF", "Hover applies blue");
+    assert_eq!(node(&s, ivector).opacity, 0.5, "Toolbar opacity kept on Hover");
+
+    ex(&mut s, "instance.setProperties", json!({"ids": [nav], "properties": {"Interaction": "Pressed"}}));
+    healthy(&s);
+    let nav = copy_of(&s, t, nav_in_bar);
+    let inested = kids(&s, nav)[0];
+    let ivector = kids(&s, inested)[0];
+    assert_eq!(main_of(&s, inested), folder, "swap stays on Pressed");
+    assert_eq!(fill(&s, ivector), "666666", "Hover -> Pressed updates swapped icon to Pressed gray");
+    assert_eq!(stroke(&s, ivector), "666666", "Hover -> Pressed updates swapped icon stroke to Pressed gray");
+    assert_eq!(fill(&s, kids(&s, nav)[1]), "666666", "text layer is Pressed gray");
+    assert_eq!(node(&s, ivector).opacity, 0.5, "Toolbar opacity kept on Pressed");
+}
+
+#[test]
+fn switching_variants_carries_style_link_matching_icon_main_paint() {
+    // Applying a gray paint style to Hover's nested icon when the icon main already has gray
+    // paint changes only styles.fill. Switching a swapped icon from a red Default to Hover must
+    // link the swapped icon to Hover's style so later edits to that style update the icon.
+    let mut s = Session::new();
+    let home = colored_icon(&mut s, 0.0, "Icon/home", "#666666", "#666666");
+    let folder = colored_icon(&mut s, 60.0, "Icon/folder", "#222222", "#222222");
+    let gray_src = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 400, "width": 10, "height": 10, "props": {"fill": "#666666"}})));
+    let green_src = idv(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 400, "width": 10, "height": 10, "props": {"fill": "#00AA00"}})));
+    let hover_style = ex(&mut s, "style.create", json!({"type": "paint", "name": "HoverGray", "from": gray_src}))["id"].as_str().unwrap().to_string();
+
+    let mut variants = Vec::new();
+    let mut icons = Vec::new();
+    for (k, state) in ["Default", "Hover"].into_iter().enumerate() {
+        let f =
+            idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("State={state}")})));
+        let ic = idv(&ex(&mut s, "instance.create", json!({"component": home, "x": 8, "y": 8, "parent": f})));
+        let v = kids(&s, ic)[0];
+        if state == "Default" {
+            ex(&mut s, "node.set", json!({"id": v, "props": {"fill": "#FF0000"}}));
+        } else {
+            ex(&mut s, "style.apply", json!({"ids": [v], "style": hover_style}));
+        }
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+        icons.push(ic);
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants})));
+
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 500})));
+    let inested = copy_of(&s, i, icons[0]);
+    ex(&mut s, "instance.swap", json!({"ids": [inested], "component": folder}));
+    healthy(&s);
+    assert_eq!(fill(&s, kids(&s, kids(&s, i)[0])[0]), "FF0000");
+
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Hover"}}));
+    healthy(&s);
+    let ivector = kids(&s, kids(&s, i)[0])[0];
+    assert_eq!(node(&s, ivector).styles.fill.as_deref(), Some(hover_style.as_str()), "swapped icon linked to Hover style");
+    assert_eq!(fill(&s, ivector), "666666", "swapped icon shows Hover style paint");
+
+    // Editing the style updates the swapped icon.
+    ex(&mut s, "style.update", json!({"style": hover_style, "from": green_src}));
+    healthy(&s);
+    let ivector = kids(&s, kids(&s, i)[0])[0];
+    assert_eq!(fill(&s, ivector), "00AA00", "swapped icon follows later edit to Hover style");
+
+    // Switching back to Default unlinks Hover's style and restores Default's red.
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Default"}}));
+    healthy(&s);
+    let ivector = kids(&s, kids(&s, i)[0])[0];
+    assert_eq!(node(&s, ivector).styles.fill, None, "Default unlinks Hover style");
+    assert_eq!(fill(&s, ivector), "FF0000", "Default restores red fill");
+}

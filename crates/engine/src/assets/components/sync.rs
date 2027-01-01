@@ -339,7 +339,7 @@ fn rebuild_nested(
             })
             .map(|(i, x)| (*i, x.clone()))
             .collect();
-        take_placing_overrides(doc, n, old, &mut below);
+        take_placing_overrides(doc, n, old, &mut below, before);
         sync_instance_depth(doc, n, depth + 1, below, before);
     }
 }
@@ -540,15 +540,24 @@ fn take_placing_overrides(
     n: NodeId,
     before: &BTreeMap<NodeId, std::sync::Arc<Node>>,
     below: &mut BTreeMap<NodeId, std::sync::Arc<Node>>,
+    before_doc: Option<&Document>,
 ) {
     let placing = placing_mains(doc, n);
     let old_outer = before.get(&n).and_then(|o| o.source);
+    // Prefer the pre-edit document's source so a nested variant switch inside an enclosing
+    // component compares against the variant `n` was displaying, not the enclosing main's
+    // default layer that the outer rebuild restored onto `n`.
+    let prev_src = before_doc.and_then(|d| d.node(n)).and_then(|o| o.source).or(old_outer);
     let cur_nest = doc.node(n).and_then(|x| x.source);
-    let switched = old_outer.zip(cur_nest).and_then(|(old_src, new_src)| switched_variant_pair(doc, old_src, new_src));
+    let switched = prev_src.zip(cur_nest).and_then(|(old_src, new_src)| switched_variant_pair(doc, old_src, new_src));
     if let (Some((old_nest, new_nest)), Some(cur_nest)) = (switched, cur_nest) {
+        let switched_set = owning_component(doc, old_nest).and_then(|c| variant_set(doc, c));
+        let old_placing = placing_mains_from(doc, Some(old_nest));
         let old_by_path: BTreeMap<String, NodeId> = path_map(doc, old_nest, false).into_iter().map(|(id, p)| (p, id)).collect();
         let old_outer_by_path: Option<BTreeMap<String, NodeId>> =
             old_outer.filter(|&o| o != old_nest).map(|o| path_map(doc, o, false).into_iter().map(|(id, p)| (p, id)).collect());
+        let prev_outer_by_path: Option<BTreeMap<String, NodeId>> =
+            prev_src.filter(|&o| o != old_nest && Some(o) != old_outer).map(|o| path_map(doc, o, false).into_iter().map(|(id, p)| (p, id)).collect());
         let cur_paths = path_map(doc, cur_nest, false);
         let new_by_path: Option<BTreeMap<String, NodeId>> =
             (new_nest != cur_nest).then(|| path_map(doc, new_nest, false).into_iter().map(|(id, p)| (p, id)).collect());
@@ -564,14 +573,29 @@ fn take_placing_overrides(
                 && let (Some(from), Some(to), Some(layer_ref)) = (doc.node(from_id), doc.node(to_id), doc.node(id))
             {
                 let differs = variant_diff_groups(from, to);
-                let enclosing = old_outer_by_path
-                    .as_ref()
-                    .and_then(|by_path| path.and_then(|p| by_path.get(p)).copied())
-                    .map(|outer_src| overrides_above(doc, outer_src, from_id))
-                    .unwrap_or_default();
+                let mut enclosing = BTreeSet::new();
+                if let Some(set) = switched_set {
+                    for by_path in [old_outer_by_path.as_ref(), prev_outer_by_path.as_ref()].into_iter().flatten() {
+                        if let Some(outer_src) = path.and_then(|p| by_path.get(p)).copied() {
+                            enclosing.extend(overrides_above_set(doc, outer_src, set));
+                        }
+                    }
+                    if new_nest != cur_nest
+                        && let Some(c_src) = cur_src
+                    {
+                        enclosing.extend(overrides_above_set(doc, c_src, set));
+                    }
+                }
+                // Text layers keep user edits (characters and explicit style overrides): only drop
+                // a text group when the previous variant actually supplied it as a placing override
+                // and the layer still matches that variant's value/style/binding.
                 let drop_groups: Vec<&'static str> = if matches!(layer_ref.kind, NodeKind::Text(_)) {
+                    let from_supplied = supplied_along(doc, from_id, &old_placing);
                     let own_diff = variant_diff_groups(layer_ref, from);
-                    differs.into_iter().filter(|g| *g != "characters" && !enclosing.contains(*g) && !own_diff.contains(g)).collect()
+                    differs
+                        .into_iter()
+                        .filter(|g| *g != "characters" && !enclosing.contains(*g) && from_supplied.contains(*g) && !own_diff.contains(g))
+                        .collect()
                 } else {
                     differs.into_iter().filter(|g| !enclosing.contains(*g)).collect()
                 };
@@ -602,15 +626,39 @@ fn take_placing_overrides(
     }
 }
 
-/// Non-geometry/non-slot override groups authored by enclosing mains strictly above `stop` along
-/// `start`'s `source` chain.
-fn overrides_above(doc: &Document, start: NodeId, stop: NodeId) -> BTreeSet<String> {
+/// Non-geometry/non-slot override groups authored by enclosing mains strictly above any variant in
+/// `switched_set` along `start`'s `source` chain. Returns empty if the chain does not reach
+/// `switched_set`.
+fn overrides_above_set(doc: &Document, start: NodeId, switched_set: NodeId) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut cur = Some(start);
+    let mut reached = false;
+    for _ in 0..=MAX_DEPTH {
+        let Some(id) = cur else { break };
+        if owning_component(doc, id).and_then(|c| variant_set(doc, c)) == Some(switched_set) {
+            reached = true;
+            break;
+        }
+        let Some(s) = doc.node(id) else { break };
+        if !inside_instance(doc, s.id) {
+            break;
+        }
+        for g in s.overrides.iter().filter(|g| !matches!(g.as_str(), "size" | "position" | SLOT)) {
+            out.insert(g.clone());
+        }
+        cur = s.source;
+    }
+    if reached { out } else { BTreeSet::new() }
+}
+
+/// Non-geometry/non-slot override groups held on `start` or along its `source` chain while it runs
+/// through layers inside instances in `placing` mains.
+fn supplied_along(doc: &Document, start: NodeId, placing: &BTreeSet<NodeId>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut cur = Some(start);
     for _ in 0..=MAX_DEPTH {
-        let Some(id) = cur.filter(|&id| id != stop) else { break };
-        let Some(s) = doc.node(id) else { break };
-        if !inside_instance(doc, s.id) {
+        let Some(s) = cur.and_then(|c| doc.node(c)) else { break };
+        if !inside_instance(doc, s.id) || !owning_component(doc, s.id).is_some_and(|m| placing.contains(&m)) {
             break;
         }
         for g in s.overrides.iter().filter(|g| !matches!(g.as_str(), "size" | "position" | SLOT)) {
@@ -654,8 +702,13 @@ fn switched_variant_pair(doc: &Document, old_src: NodeId, new_src: NodeId) -> Op
 
 /// The mains placing nested instance `n`: those of the layers it mirrors, outward.
 fn placing_mains(doc: &Document, n: NodeId) -> BTreeSet<NodeId> {
+    placing_mains_from(doc, doc.node(n).and_then(|x| x.source))
+}
+
+/// The mains owning `start` and the non-component layers along its `source` chain, outward.
+fn placing_mains_from(doc: &Document, start: Option<NodeId>) -> BTreeSet<NodeId> {
     let mut out = BTreeSet::new();
-    let mut cur = doc.node(n).and_then(|x| x.source);
+    let mut cur = start;
     for _ in 0..=MAX_DEPTH {
         let Some(s) = cur.and_then(|c| doc.node(c)).filter(|s| !matches!(s.kind, NodeKind::Component { .. })) else { break };
         out.extend(owning_component(doc, s.id));
@@ -764,15 +817,6 @@ fn sibling_variants(doc: &Document, a: NodeId, b: NodeId) -> bool {
 /// reference, or variable binding.
 fn variant_diff_groups(from: &Node, to: &Node) -> Vec<&'static str> {
     let mut differs = diff_groups(from, to);
-    for (changed, g) in [
-        (from.styles.fill != to.styles.fill, "fills"),
-        (from.styles.stroke != to.styles.stroke, "strokes"),
-        (from.styles.effect != to.styles.effect, "effects"),
-    ] {
-        if changed && !differs.contains(&g) {
-            differs.push(g);
-        }
-    }
     for g in rebound_groups(from, to) {
         if !differs.contains(&g) {
             differs.push(g);
