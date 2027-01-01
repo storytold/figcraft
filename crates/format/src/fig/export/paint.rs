@@ -1,7 +1,7 @@
 use super::common::one_sided;
 use super::{
-    Affine, Bound, EffectKind, Exporter, Fields, GradientKind, ImageScaleMode, Kv, MAX_IMAGE, Node, NodeKind, NoiseMode, Paint, PaintKind,
-    StrokeAlign, StrokeCap, arr, b, blend_name, cap_name, color, e, fl, join_name, matrix, o, s, sha1_hex, xy,
+    Affine, Bound, EffectKind, Exporter, Fields, GradientKind, ImageScaleMode, Kv, MAX_CANVAS, MAX_IMAGE, Node, NodeKind, NoiseMode, Paint,
+    PaintKind, StrokeAlign, StrokeCap, arr, b, blend_name, cap_name, color, e, fl, join_name, matrix, o, s, sha1_hex, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -62,16 +62,20 @@ impl<'d> Exporter<'d> {
                 }
             }
             PaintKind::Image(img) => {
-                let hash = self.image(&img.image);
+                let (hash, blob) = self.image(&img.image);
                 let mode = match img.scale_mode {
                     ImageScaleMode::Fill => "FILL",
                     ImageScaleMode::Fit => "FIT",
                     ImageScaleMode::Crop => "STRETCH",
                     ImageScaleMode::Tile => "TILE",
                 };
+                let mut image: Fields = vec![("hash", Kv::Bytes(hash)), ("name", s(""))];
+                if let Some(blob) = blob {
+                    image.push(("dataBlob", u(blob)));
+                }
                 f.extend([
                     ("type", e("IMAGE")),
-                    ("image", o(vec![("hash", Kv::Bytes(hash)), ("name", s(""))])),
+                    ("image", o(image)),
                     ("imageScaleMode", e(mode)),
                     ("rotation", fl(f64::from(img.rotation.rem_euclid(4)) * 90.0)),
                     ("scale", fl(img.scale)),
@@ -109,44 +113,68 @@ impl<'d> Exporter<'d> {
         Some(o(f))
     }
 
-    /// The hash bytes of image `key`, writing its file once (empty when its bytes aren't there).
-    fn image(&mut self, key: &str) -> Vec<u8> {
-        let hex = match self.images.get(key) {
-            Some(h) => h.clone(),
+    /// The hash bytes and, when embedded in a clipboard canvas, the blob index of image `key`.
+    /// Writes its file once in an archive, or its blob once in a clipboard canvas (empty hash when
+    /// its bytes aren't there).
+    fn image(&mut self, key: &str) -> (Vec<u8>, Option<u32>) {
+        let (hex, blob) = match self.images.get(key) {
+            Some(saved) => saved.clone(),
             None => {
-                let h = match self.doc.images.get(key) {
+                let saved = match self.doc.images.get(key) {
                     Some(img) if img.byte_len() <= MAX_IMAGE => match img.bytes() {
                         Some(bytes) if bytes.len() as u64 <= MAX_IMAGE => {
                             let h = sha1_hex(&bytes);
-                            if !self.files.iter().any(|(x, _)| *x == h) {
-                                self.files.push((h.clone(), bytes));
-                            }
-                            Some(h)
+                            let blob = if self.clipboard {
+                                self.image_blob(bytes.as_slice())
+                            } else {
+                                if !self.files.iter().any(|(x, _)| *x == h) {
+                                    self.files.push((h.clone(), bytes));
+                                }
+                                None
+                            };
+                            (Some(h), blob)
                         }
                         Some(_) => {
                             self.warn("images larger than 256 MB were left out");
-                            None
+                            (None, None)
                         }
                         None => {
                             self.warn("image fills whose image isn't in the document were written without one");
-                            None
+                            (None, None)
                         }
                     },
                     Some(_) => {
                         self.warn("images larger than 256 MB were left out");
-                        None
+                        (None, None)
                     }
                     None => {
                         self.warn("image fills whose image isn't in the document were written without one");
-                        None
+                        (None, None)
                     }
                 };
-                self.images.insert(key.to_string(), h.clone());
-                h
+                self.images.insert(key.to_string(), saved.clone());
+                saved
             }
         };
         let hex = hex.unwrap_or_default();
-        (0..hex.len() / 2).filter_map(|i| hex.get(2 * i..2 * i + 2).and_then(|d| u8::from_str_radix(d, 16).ok())).collect()
+        let hash = (0..hex.len() / 2).filter_map(|i| hex.get(2 * i..2 * i + 2).and_then(|d| u8::from_str_radix(d, 16).ok())).collect();
+        (hash, blob)
+    }
+
+    /// Add embedded image bytes to the clipboard canvas's blobs; `None` once they would make it
+    /// too large.
+    fn image_blob(&mut self, bytes: &[u8]) -> Option<u32> {
+        if let Some(i) = self.blobs.get(bytes) {
+            return Some(*i);
+        }
+        self.blob_bytes += bytes.len() as u64;
+        if self.blob_bytes > MAX_CANVAS {
+            self.warn("images too large for the clipboard canvas were left out");
+            return None;
+        }
+        let i = u32::try_from(self.blobs.len()).ok()?;
+        self.blobs.insert(bytes.to_vec(), i);
+        Some(i)
     }
 
     pub(super) fn stroke(&mut self, n: &Node, f: &mut Fields) {

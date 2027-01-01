@@ -29,7 +29,23 @@ pub(crate) fn paste_from_menu(app: &mut FigApp, at: Option<(f64, f64)>) {
             Ok(text) => text,
             Err(why) => match app.ui.last_copy.clone().filter(|_| app.ui.last_copy_generation == app.session.clipboard.layers_generation) {
                 Some(ours) => ours,
-                None => return app.toast(why),
+                None => {
+                    // The text read failed (some platforms refuse it). With nothing of our own
+                    // left in the engine clipboard (no remembered copy, no copied layers),
+                    // readable design HTML still carries layers copied from another app or a
+                    // previous session. With copied layers still held, an unreadable clipboard
+                    // after a Copy style must not paste them or other formats.
+                    if !app.session.clipboard.nodes.is_empty() {
+                        return app.toast(why);
+                    }
+                    let Some((html, bytes)) = app.services.clipboard_get_html().and_then(|h| design_clipboard_buffer(&h).map(|b| (h, b))) else {
+                        return app.toast(why);
+                    };
+                    if app.session.page().ok() == page && !dev_mode_refuses(app, "edit.paste") {
+                        crate::design_paste::paste(app, bytes, design_clipboard_metadata(&html), None, at);
+                    }
+                    return;
+                }
             },
         };
         if app.session.page().ok() == page || text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {

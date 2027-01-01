@@ -2,7 +2,7 @@
 //! and its OpenAPI GetImageFillsResponse schema. Only the first, fixed API origin receives the token.
 use std::time::{Duration, Instant};
 
-use super::{MAX_BYTES, MAX_COUNT, MAX_TOTAL, readable, valid_file_key, valid_reference};
+use super::{MAX_BYTES, MAX_COUNT, MAX_TOTAL, is_synthetic_file_key, readable, valid_file_key, valid_reference};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -133,7 +133,7 @@ fn resolve(
     mut request: impl FnMut(&str, Option<&str>, usize, Duration) -> Transfer,
 ) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
     let found = BTreeMap::new();
-    if !valid_file_key(file) || refs.iter().any(|r| !valid_reference(r)) {
+    if !valid_file_key(file) || is_synthetic_file_key(file) || refs.iter().any(|r| !valid_reference(r)) {
         return (found, Some("The copied layers have no usable source file or image reference."));
     }
     if refs.is_empty() {
@@ -255,6 +255,18 @@ mod tests {
         for url in ["http://s3-alpha-sig.figma.com/a", "https://s3-alpha-sig.figma.com:445/a", "https://s3-alpha-sig.figma.com@localhost/a"] {
             assert!(!trusted_clipboard_url(url));
         }
+    }
+
+    #[test]
+    fn synthetic_figcraft_file_keys_never_trigger_remote_lookup() {
+        let key = format!("figcraft{}", figcraft_doc::NodeGuid::fresh());
+        assert!(is_synthetic_file_key(&key));
+        assert!(!is_synthetic_file_key("ExampleKey"));
+        let mut budget = RecoveryBudget::new(MAX_TOTAL);
+        let (images, issue) = resolve(&key, &["1".repeat(40)], "token", &mut budget, |_, _, _, _| panic!("synthetic key issued a request"));
+        assert!(images.is_empty());
+        assert!(issue.is_some());
+        assert_eq!(budget.remaining, MAX_TOTAL);
     }
 
     #[test]

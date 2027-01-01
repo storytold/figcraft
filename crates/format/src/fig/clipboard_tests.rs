@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use figcraft_doc::color::{ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::*;
 
 use super::kiwi::Kv;
@@ -20,6 +21,13 @@ fn titled_doc() -> (Document, TextData) {
     (doc, text)
 }
 
+fn png() -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([12, 34, 56, 255]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
 fn clip(doc: &Document, key: &str, paste_id: u32) -> Vec<u8> {
     let (canvas, warnings) = export_clipboard(doc, key, paste_id).unwrap();
     assert!(warnings.is_empty(), "clipboard export warned: {warnings:?}");
@@ -30,6 +38,14 @@ fn clip(doc: &Document, key: &str, paste_id: u32) -> Vec<u8> {
 fn clipboard_export_writes_the_paste_fields_figma_reads() {
     let (mut doc, _) = titled_doc();
     doc.color_profile = color::ColorProfile::DisplayP3;
+    let background = color::Color::new(0.18, 0.36, 0.72, 0.9);
+    let page = doc.first_page().unwrap();
+    if let Some(NodeKind::Page { background: bg, .. }) = doc.node_mut(page).map(|n| &mut n.kind) {
+        *bg = background;
+    }
+    let card = doc.nodes().find(|n| n.name == "Card").unwrap().id;
+    let fill = color::Color::new(0.92, 0.24, 0.47, 0.8);
+    doc.node_mut(card).unwrap().fills = vec![color::Paint::solid(fill)];
     let canvas = clip(&doc, "testFileKey", 42);
     let (schema, body) = decode_canvas(&canvas).unwrap();
     let msg = schema.decode_message(schema.find("Message").unwrap(), &body).unwrap();
@@ -50,6 +66,11 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     assert_eq!(page.get("name").and_then(Kv::str), Some("Page 1"));
     assert_eq!(page.get("visible").and_then(Kv::bool), Some(true));
     assert_eq!(page.get("internalOnly"), None);
+    // The page background keeps its Display P3 components, not just the profile label.
+    let bg = page.get("backgroundColor").unwrap();
+    let near = |field: &str, want: f32| (bg.get(field).and_then(Kv::f64).unwrap() - f64::from(want)).abs() < 1e-5;
+    assert!(near("r", background.r) && near("g", background.g) && near("b", background.b) && near("a", background.a), "{:?}", debug_json(bg));
+    assert!((page.get("backgroundOpacity").and_then(Kv::f64).unwrap() - f64::from(background.a)).abs() < 1e-5);
     let page_guid = page.get("guid").unwrap();
     assert_eq!(debug_json(msg.get("pastePageId").unwrap()), debug_json(page_guid));
 
@@ -60,6 +81,11 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     let roots = regions[0].get("nodes").unwrap().list();
     assert_eq!(roots.len(), 1, "only the copied top-level layer is selected");
     let card = nodes.iter().find(|n| n.get("name").and_then(Kv::str) == Some("Card")).unwrap();
+    let paint = card.get("fillPaints").unwrap().list()[0].clone();
+    let pc = paint.get("color").unwrap();
+    let near_paint = |field: &str, want: f32| (pc.get(field).and_then(Kv::f64).unwrap() - f64::from(want)).abs() < 1e-5;
+    assert!(near_paint("r", fill.r) && near_paint("g", fill.g) && near_paint("b", fill.b) && near_paint("a", 1.0), "{:?}", debug_json(pc));
+    assert!((paint.get("opacity").and_then(Kv::f64).unwrap() - f64::from(fill.a)).abs() < 1e-5, "{:?}", debug_json(&paint));
     assert_eq!(debug_json(&roots[0]), debug_json(card.get("guid").unwrap()));
     let card_parent = card.get("parentIndex").and_then(|p| p.get("guid")).unwrap();
     assert_eq!(debug_json(card_parent), debug_json(page_guid));
@@ -161,6 +187,39 @@ fn clipboard_export_writes_laid_out_glyphs_for_text_layers() {
         assert!(f.get("fontWeight").and_then(Kv::f64).is_some_and(|w| w > 0.0));
         assert!(matches!(f.get("fontStyle").and_then(Kv::str), Some("NORMAL" | "ITALIC")));
     }
+}
+
+#[test]
+fn clipboard_export_embeds_image_fills_in_blobs() {
+    let mut doc = Document::new("Clipboard");
+    let page = doc.first_page().unwrap();
+    let bytes = png();
+    let (hash, _, _) = crate::add_image(&mut doc, bytes.clone()).unwrap();
+    let id = doc.create(page, NodeKind::Rectangle, "Photo", 0.0, 0.0, 60.0, 40.0).unwrap();
+    doc.node_mut(id).unwrap().fills = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
+
+    let canvas = clip(&doc, "testFileKey", 13);
+    let (schema, body) = decode_canvas(&canvas).unwrap();
+    let msg = schema.decode_message(schema.find("Message").unwrap(), &body).unwrap();
+    let nodes = msg.get("nodeChanges").unwrap().list();
+    let photo = nodes.iter().find(|n| n.get("name").and_then(Kv::str) == Some("Photo")).unwrap();
+    let image = photo.get("fillPaints").unwrap().list()[0].get("image").unwrap();
+    let want_hash: Vec<u8> = (0..20).filter_map(|i| u8::from_str_radix(super::image_reference(&bytes).get(2 * i..2 * i + 2)?, 16).ok()).collect();
+    assert_eq!(image.get("hash").and_then(Kv::bytes), Some(want_hash.as_slice()));
+    let blob = image.get("dataBlob").and_then(|v| match v {
+        Kv::Uint(i) => Some(*i as usize),
+        _ => None,
+    });
+    let blob = blob.expect("embedded image points at a blob");
+    let blobs = msg.get("blobs").unwrap().list();
+    assert_eq!(blobs[blob].get("bytes").and_then(Kv::bytes), Some(bytes.as_slice()));
+
+    let (back, warnings) = try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let photo = back.nodes().find(|n| n.name == "Photo").unwrap();
+    let PaintKind::Image(img) = &photo.fills[0].kind else { panic!("expected an image fill") };
+    let image = back.images.get(&img.image).expect("image bytes restored");
+    assert_eq!(image.bytes().as_deref().map(Vec::as_slice), Some(bytes.as_slice()));
 }
 
 #[test]

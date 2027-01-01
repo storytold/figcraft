@@ -69,6 +69,28 @@ fn menu_paste_recovers_foreign_design_layers_when_clipboard_read_fails() {
     assert_eq!(selected_names(&u.app), ["Copied layer"]);
 }
 
+struct UnreadableTextReadableHtml(String);
+
+impl Services for UnreadableTextReadableHtml {
+    fn clipboard_read_text(&mut self) -> crate::services::TextFuture {
+        Box::pin(std::future::ready(Err(())))
+    }
+    fn clipboard_get_html(&mut self) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
+#[test]
+fn menu_paste_recovers_design_html_when_text_read_fails_without_a_previous_copy() {
+    let mut u = Ui::new(Session::new());
+    assert!(u.app.session.clipboard.nodes.is_empty());
+    assert!(u.app.ui.last_copy.is_none());
+    u.app.services = Box::new(UnreadableTextReadableHtml(copied_html()));
+    crate::menus::paste_from_menu(&mut u.app, None);
+    u.frame(vec![]);
+    assert_eq!(selected_names(&u.app), ["Copied layer"]);
+}
+
 #[test]
 fn menu_paste_repeats_foreign_design_layers_when_only_the_text_is_readable() {
     let mut u = Ui::new(Session::new());

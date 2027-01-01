@@ -23,8 +23,7 @@ fn ids(v: &Value) -> Vec<NodeId> {
 }
 
 fn clipboard_html(s: &Session) -> Option<String> {
-    let (doc, ids) = clipboard_design_document(s, false)?;
-    design_clipboard_html(&doc, &ids, "clipboard test")
+    clipboard_design_html(s)
 }
 
 #[test]
@@ -176,7 +175,7 @@ fn clipboard_carries_style_bindings_aliases_and_source_colour_profile() {
     let instance = id(&mut s, "instance.create", json!({"component": main}));
     run(&mut s, "edit.copy", json!({"ids": [instance]}));
 
-    assert_eq!(clipboard_design_document(&s, false).unwrap().0.color_profile, ColorProfile::DisplayP3);
+    assert_eq!(clipboard_design_document(&s).unwrap().0.color_profile, ColorProfile::DisplayP3);
 
     let canvas = design_clipboard_buffer(&clipboard_html(&s).unwrap()).unwrap();
     let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
@@ -219,7 +218,7 @@ fn clipboard_keeps_supported_prototype_variable_actions() {
         ]}),
     );
     run(&mut s, "edit.copy", json!({"ids": [rect]}));
-    assert!(clipboard_design_html(&s).is_none(), "ordinary copy must not expose a variable only used by an action");
+    assert!(clipboard_design_html(&s).is_some(), "prototype action variables do not disable native HTML copy");
     let html = clipboard_html(&s).unwrap();
     let canvas = design_clipboard_buffer(&html).unwrap();
     let (doc, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
@@ -252,7 +251,7 @@ fn clipboard_preserves_inherited_modes_without_publishing_other_mode_values() {
     run(&mut s, "variable.setMode", json!({"collection": "Theme", "mode": "Dark", "ids": [frame]}));
     run(&mut s, "edit.copy", json!({"ids": [child]}));
 
-    assert!(clipboard_design_html(&s).is_none(), "ordinary copy must not expose inactive mode values");
+    assert!(clipboard_design_html(&s).is_some(), "multi-mode variables keep the copy editable on desktop");
     let canvas = design_clipboard_buffer(&clipboard_html(&s).unwrap()).unwrap();
     let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
     let theme = back.variables.collection("Theme").unwrap();
@@ -262,15 +261,57 @@ fn clipboard_preserves_inherited_modes_without_publishing_other_mode_values() {
 }
 
 #[test]
-fn clipboard_html_refuses_to_expose_unselected_instance_mains() {
+fn clipboard_html_keeps_instance_mains_editable() {
     let mut s = Session::new();
     let tile = id(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 120, "height": 60, "name": "Tile"}));
     let _dot = id(&mut s, "shape.rectangle", json!({"x": 12, "y": 12, "width": 20, "height": 20, "parent": tile, "name": "Dot"}));
     let main = id(&mut s, "component.create", json!({"ids": [tile]}));
-    let inst = id(&mut s, "instance.create", json!({"component": main, "x": 300, "y": 120}));
-    run(&mut s, "edit.copy", json!({"ids": [inst]}));
+    let outer = id(&mut s, "frame.create", json!({"x": 200, "y": 120, "width": 200, "height": 120, "name": "Outer"}));
+    let _inst = id(&mut s, "instance.create", json!({"component": main, "parent": outer, "x": 10, "y": 10}));
+    run(&mut s, "edit.copy", json!({"ids": [outer]}));
 
-    assert!(clipboard_design_html(&s).is_none(), "ordinary copy must not expose unselected component definitions");
+    let html = clipboard_design_html(&s).expect("copying an instance stays editable on desktop");
+    let mut p = Session::new();
+    let out = run(&mut p, "edit.pasteDesignLayers", json!({"html": html}));
+    assert!(out.get("warnings").is_none(), "no paste warnings: {out}");
+    let pasted = ids(&out);
+    assert_eq!(pasted.len(), 1);
+    let doc = p.doc().unwrap();
+    let frame = doc.node(pasted[0]).unwrap();
+    assert_eq!(frame.name, "Outer");
+    let child = frame.children.iter().map(|c| doc.node(*c).unwrap()).find(|n| matches!(n.kind, NodeKind::Instance { .. })).expect("pasted instance");
+    let NodeKind::Instance { component, .. } = child.kind else { panic!("expected an instance") };
+    let main = doc.node(component).expect("main came along");
+    assert_eq!(main.name, "Tile");
+    assert!(matches!(main.kind, NodeKind::Component { .. }));
+}
+
+#[test]
+fn clipboard_html_embeds_image_fills_for_independent_sessions() {
+    use base64::Engine as _;
+    let bytes = {
+        let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([12, 34, 56, 255]));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let mut s = Session::new();
+    let placed = id(&mut s, "image.place", json!({"data": data, "x": 0, "y": 0, "width": 60, "height": 40, "name": "Photo"}));
+    run(&mut s, "edit.copy", json!({"ids": [placed]}));
+
+    let html = clipboard_design_html(&s).expect("an image fill copies as editable HTML");
+    let mut p = Session::new();
+    let out = run(&mut p, "edit.pasteDesignLayers", json!({"html": html}));
+    assert!(out.get("missingImages").is_none(), "the image traveled with the canvas: {out}");
+    assert!(out.get("warnings").is_none(), "no paste warnings: {out}");
+    let pasted = ids(&out);
+    let doc = p.doc().unwrap();
+    let photo = doc.node(pasted[0]).unwrap();
+    assert_eq!(photo.name, "Photo");
+    let figcraft_doc::color::PaintKind::Image(img) = &photo.fills[0].kind else { panic!("expected an image fill") };
+    let image = doc.images.get(&img.image).expect("image bytes restored");
+    assert_eq!(image.bytes().as_deref().map(Vec::as_slice), Some(bytes.as_slice()));
 }
 
 #[test]

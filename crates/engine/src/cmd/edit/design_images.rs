@@ -22,6 +22,12 @@ pub fn valid_reference(key: &str) -> bool {
     key.len() == 40 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Keys FigCraft mints for its own clipboard copies (`figcraft` + 32 lowercase hex digits). No
+/// Figma file has one, so it never names a remote source to look up.
+pub fn is_synthetic_file_key(key: &str) -> bool {
+    key.strip_prefix("figcraft").is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 /// Use the renderer's guarded decoder to reject truncated or unsupported pixels. A successful
 /// decode is cached under the same content hash that the importer and canvas use later.
 pub const MAX_RENDITION_PIXELS: u64 = 96_000_000;

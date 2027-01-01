@@ -23,7 +23,7 @@ pub(super) fn complete(
     cached: &mut Value,
     budget: &mut design_images::RecoveryBudget,
 ) {
-    if budget.exhausted() || source.selected_nodes.is_empty() {
+    if budget.exhausted() || source.selected_nodes.is_empty() || design_images::is_synthetic_file_key(&source.file) {
         return;
     }
     let mut wanted = source_renditions::requested(doc);

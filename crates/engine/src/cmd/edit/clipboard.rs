@@ -198,15 +198,16 @@ pub fn design_clipboard_html(doc: &Document, layers: &[NodeId], text: &str) -> O
     ))
 }
 
-/// [`design_clipboard_html`] for the layers on the engine clipboard. `None` falls back to SVG or
-/// text when the editable design would carry unselected mains or unseen variable values.
+/// [`design_clipboard_html`] for the layers on the engine clipboard, with the component mains,
+/// styles and variables they need and their image fills embedded in the canvas. `None` when
+/// nothing was copied or the canvas can't be built.
 pub fn clipboard_design_html(s: &Session) -> Option<String> {
-    let (scratch, top) = clipboard_design_document(s, true)?;
+    let (scratch, top) = clipboard_design_document(s)?;
     let text = clipboard_plain_text(&scratch, &top);
     design_clipboard_html(&scratch, &top, &text)
 }
 
-pub(super) fn clipboard_design_document(s: &Session, system_clipboard: bool) -> Option<(Document, Vec<NodeId>)> {
+pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<NodeId>)> {
     let (nodes, images) = (&s.clipboard.nodes, &s.clipboard.images);
     if nodes.is_empty() {
         return None;
@@ -216,10 +217,6 @@ pub(super) fn clipboard_design_document(s: &Session, system_clipboard: bool) -> 
     scratch.color_profile = source.color_profile;
     let page = scratch.current_page?;
     let helpers = clipboard_components(source, nodes)?;
-    // A helper main belongs only in the local engine clipboard, not the system clipboard payload.
-    if system_clipboard && !helpers.is_empty() {
-        return None;
-    }
     let mut clip_images = images.clone();
     for (_, sub) in &helpers {
         collect_images(source, sub, &mut clip_images);
@@ -233,14 +230,8 @@ pub(super) fn clipboard_design_document(s: &Session, system_clipboard: bool) -> 
     let bound = linked().flat_map(Node::bound_variables).chain(scratch.styles.iter().flat_map(|st| st.bound.values()));
     let action_vars = || linked().flat_map(crate::library::action_variables);
     let mut seeds: Vec<_> = bound.cloned().collect();
-    if !system_clipboard {
-        seeds.extend(action_vars().map(str::to_owned));
-    }
+    seeds.extend(action_vars().map(str::to_owned));
     let var_ids = crate::library::alias_closure(&source.variables, seeds);
-    // A variable used only by an action isn't shown by a copied layer or style.
-    if system_clipboard && action_vars().any(|id| !var_ids.contains(id)) {
-        return None;
-    }
     scratch.variables.variables = source.variables.variables.iter().filter(|v| var_ids.contains(&v.id)).cloned().collect();
     let variable_collections: BTreeSet<_> = scratch.variables.variables.iter().map(|v| &v.collection).collect();
     let action_modes = linked().flat_map(|n| &n.interactions).flat_map(|it| figcraft_doc::proto::walk(&it.actions)).filter_map(|a| match a {
@@ -250,10 +241,6 @@ pub(super) fn clipboard_design_document(s: &Session, system_clipboard: bool) -> 
     let collections: BTreeSet<_> =
         variable_collections.iter().copied().chain(linked().flat_map(|n| n.var_modes.keys())).chain(action_modes).cloned().collect();
     scratch.variables.collections = source.variables.collections.iter().filter(|c| collections.contains(&c.id)).cloned().collect();
-    // ponytail: fall back for multi-mode variables until the canvas can carry just the modes in use.
-    if system_clipboard && scratch.variables.collections.iter().any(|c| c.modes.len() > 1 && variable_collections.contains(&c.id)) {
-        return None;
-    }
 
     let helper = if helpers.is_empty() { page } else { scratch.add_page("Internal Only Canvas") };
     let mut top: Vec<NodeId> = Vec::new();

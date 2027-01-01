@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{API, INDEX_LIMIT, RecoveryBudget, Transfer, client, get};
 use crate::cmd::edit::{
-    design_images::{valid_file_key, valid_node_id},
+    design_images::{is_synthetic_file_key, valid_file_key, valid_node_id},
     source_renditions::cache_name,
 };
 
@@ -78,7 +78,14 @@ fn resolve(
     mut request: impl FnMut(&str, Option<&str>, usize, Duration) -> Transfer,
     mut consume: impl FnMut(Vec<u8>, &ExportedImagePaint) -> bool,
 ) {
-    if token.is_empty() || !valid_file_key(file) || ids.is_empty() || ids.len() > 4 || !ids.iter().all(|id| valid_node_id(id)) || wanted.is_empty() {
+    if token.is_empty()
+        || !valid_file_key(file)
+        || is_synthetic_file_key(file)
+        || ids.is_empty()
+        || ids.len() > 4
+        || !ids.iter().all(|id| valid_node_id(id))
+        || wanted.is_empty()
+    {
         return;
     }
     let wanted_keys = wanted.iter().filter_map(|(r, f)| cache_name(r, *f)).collect();
@@ -163,6 +170,22 @@ mod tests {
         );
         assert!(budget.remaining < allowance);
         (requests, accepted)
+    }
+
+    #[test]
+    fn synthetic_figcraft_file_keys_never_request_source_appearances() {
+        let key = format!("figcraft{}", figcraft_doc::NodeGuid::fresh());
+        let mut budget = RecoveryBudget::new(MAX_TOTAL);
+        resolve(
+            &key,
+            &["1:1".into()],
+            "token",
+            &[(REF.into(), ImageFilters { contrast: 0.15, ..Default::default() })],
+            &mut budget,
+            |_, _, _, _| panic!("synthetic key issued a request"),
+            |_, _| panic!("synthetic key consumed an appearance"),
+        );
+        assert_eq!(budget.remaining, MAX_TOTAL);
     }
 
     #[test]

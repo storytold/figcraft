@@ -176,24 +176,29 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
         }
     };
     let mut budget = design_images::RecoveryBudget::new(budget);
-    let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, &mut budget);
-    absent.retain(|k| !direct.contains_key(k));
-    accept(direct);
-    let token = dir.and_then(|d| file_access::read_capped(d.join(TOKEN), 2048).ok()).and_then(|b| String::from_utf8(b).ok());
+    // FigCraft's own copies carry a synthetic file key no remote service knows: never look it up.
+    let remote = !design_images::is_synthetic_file_key(&source.file);
+    let token =
+        if remote { dir.and_then(|d| file_access::read_capped(d.join(TOKEN), 2048).ok()).and_then(|b| String::from_utf8(b).ok()) } else { None };
     let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    if !absent.is_empty() && budget.exhausted() {
-        problem = problem.or(Some("The paste reached its download limit."));
-    } else if !absent.is_empty() {
-        if let Some(t) = token {
-            let (images, note) = design_images::fetch(&source.file, &absent, t, &mut budget);
-            problem = problem.or(note);
-            accept(images);
-        } else {
-            problem = problem.or(direct_issue).or(Some(SETUP));
+    if remote {
+        let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, &mut budget);
+        absent.retain(|k| !direct.contains_key(k));
+        accept(direct);
+        if !absent.is_empty() && budget.exhausted() {
+            problem = problem.or(Some("The paste reached its download limit."));
+        } else if !absent.is_empty() {
+            if let Some(t) = token {
+                let (images, note) = design_images::fetch(&source.file, &absent, t, &mut budget);
+                problem = problem.or(note);
+                accept(images);
+            } else {
+                problem = problem.or(direct_issue).or(Some(SETUP));
+            }
         }
-    }
-    if let (Some(dir), Some(token)) = (dir, token) {
-        super::remote_appearances::complete(dir, source, token, &mut doc, &map, &mut renditions, &mut budget);
+        if let (Some(dir), Some(token)) = (dir, token) {
+            super::remote_appearances::complete(dir, source, token, &mut doc, &map, &mut renditions, &mut budget);
+        }
     }
     (Value::Object(map), renditions, problem)
 }

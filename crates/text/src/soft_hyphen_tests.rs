@@ -174,6 +174,25 @@ fn a_leading_soft_hyphen_makes_no_blank_line() {
     assert_eq!((l.lines.len(), l.lines[0].char_end), (2, 5), "{:?}", drawn(&t, &l));
 }
 
+/// Spaces stay positioned glyphs in the clipboard layout while soft hyphens hidden between them
+/// do not get glyph entries.
+#[test]
+fn layout_with_spaces_keeps_spaces_and_hides_soft_hyphens() {
+    if !have_fonts() {
+        return;
+    }
+    let t = wrapping("one two\u{AD} six");
+    let l = layout_with_spaces(&t, None, None);
+    let chars: Vec<char> = t.characters.chars().collect();
+    let spaces: Vec<usize> = chars.iter().enumerate().filter(|(_, c)| **c == ' ').map(|(i, _)| i).collect();
+    assert_eq!(spaces, [3, 8]);
+    for &i in &spaces {
+        assert!(l.glyphs.iter().any(|g| g.char_start == i && g.char_end == i + 1), "space {i} has a glyph");
+    }
+    let soft = chars.iter().position(|c| *c == '\u{AD}').unwrap();
+    assert!(!l.glyphs.iter().any(|g| g.char_start <= soft && soft < g.char_end), "hidden soft hyphen {soft} draws no glyph");
+}
+
 #[test]
 fn an_ellipsis_replaces_the_hyphen() {
     if !have_fonts() {

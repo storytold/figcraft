@@ -146,7 +146,7 @@ struct Vector float x, float y
 struct Matrix float m00, float m01, float m02, float m10, float m11, float m12
 struct ColorStop Color color, float position
 struct ParentIndex GUID guid, string position
-message Image byte[] hash=1, string name=2
+message Image byte[] hash=1, string name=2, uint dataBlob=3
 message VariableWidthPoint float position=1, float ascent=2, float descent=3
 message PluginData string pluginID=1, string value=2, string key=3
 message StyleId GUID guid=1
@@ -563,8 +563,9 @@ struct Exporter<'d> {
     /// Blob bytes → index (identical blobs are written once).
     blobs: BTreeMap<Vec<u8>, u32>,
     blob_bytes: u64,
-    /// Image key → its hash (lowercase hex) once written, `None` when its bytes aren't there.
-    images: BTreeMap<String, Option<String>>,
+    /// Image key → its hash (lowercase hex) once written, `None` when its bytes aren't there, and
+    /// the blob holding its bytes when embedded in a clipboard canvas.
+    images: BTreeMap<String, (Option<String>, Option<u32>)>,
     /// `images/<hash>` members.
     files: Vec<(String, Arc<Vec<u8>>)>,
     /// Component property (owner, name, type) → local id of its definition's GUID (session [`AUX`]).
