@@ -97,11 +97,51 @@ fn cancel(app: &mut FigApp, message: String) {
 /// Space between files dropped together on the canvas, scaled as they are.
 const IMPORT_GAP: f64 = 20.0;
 
-/// Import with the top-left at `corner`.
-fn start_at(params: &mut Value, corner: (f64, f64)) {
-    params["x"] = json!(corner.0);
-    params["y"] = json!(corner.1);
-    params["center"] = json!(false);
+/// Where files dropped together at a point go: images and drawings side by side from the first, which
+/// is centred there, and tables from the first, which starts there. Kept while files wait for an answer.
+#[derive(Default)]
+pub(crate) struct DropRows {
+    drop: Option<DropPoint>,
+    artwork: Option<(f64, f64)>,
+    tables: Option<(f64, f64)>,
+}
+
+/// The document, the page and the point where files were dropped.
+#[derive(Clone, Copy, PartialEq)]
+struct DropPoint {
+    uid: u64,
+    page: NodeId,
+    at: (f64, f64),
+}
+
+impl DropPoint {
+    /// Where `pending` was dropped on the canvas.
+    fn of(pending: &PendingOpen) -> Option<Self> {
+        let target = pending.target.as_ref().filter(|_| pending.command == "file.import")?;
+        let at = (pending.params["x"].as_f64()?, pending.params["y"].as_f64()?);
+        Some(Self { uid: target.uid, page: target.page, at })
+    }
+}
+
+impl DropRows {
+    fn next(&mut self, table: bool) -> &mut Option<(f64, f64)> {
+        if table { &mut self.tables } else { &mut self.artwork }
+    }
+
+    /// Start `pending` beside the file before it in its row. Another drop has rows of its own.
+    fn place(&mut self, drop: DropPoint, pending: &mut PendingOpen) {
+        if self.drop != Some(drop) {
+            *self = Self { drop: Some(drop), ..Self::default() };
+        }
+        let Some((x, y)) = *self.next(is_table(pending)) else { return };
+        pending.params["x"] = json!(x);
+        pending.params["y"] = json!(y);
+        pending.params["center"] = json!(false);
+    }
+}
+
+fn is_table(pending: &PendingOpen) -> bool {
+    std::path::Path::new(&pending.label).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
 }
 
 /// Frames the card is drawn before the files open: egui lays a new card out invisibly on its first
@@ -149,21 +189,19 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
     let reading = read_contents(app, ctx);
     if app.ui.pending_opens.is_empty() {
         app.ui.pending_open_frames = 0;
+        app.ui.drop_rows = DropRows::default();
         return;
     }
     ctx.request_repaint();
     if app.ui.pending_open_frames >= FRAMES_BEFORE_OPENING && !reading {
         app.ui.pending_open_frames = 0;
-        // Files dropped together land side by side: each starts where the previous one ends, at its top.
-        let mut beside: Option<(f64, f64)> = None;
         let mut files = std::mem::take(&mut app.ui.pending_opens).into_iter();
         for mut pending in files.by_ref() {
             let command = pending.command;
-            let canvas = command == "file.import" && pending.params.get("x").is_some();
-            if canvas && let Some(corner) = beside {
-                start_at(&mut pending.params, corner);
+            let (dropped, table) = (DropPoint::of(&pending), is_table(&pending));
+            if let Some(drop) = dropped {
+                app.ui.drop_rows.place(drop, &mut pending);
             }
-            let page = pending.target.as_ref().map(|t| (t.uid, t.page));
             let opened = pending.opened.take();
             let result = run_pending(app, pending);
             if result.is_some() && command == "file.open" {
@@ -174,24 +212,20 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 let uid = index.and_then(|i| app.session.docs.get(usize::try_from(i).ok()?)).map(|d| d.uid);
                 opened(app, uid);
             }
-            if canvas {
-                let end = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
-                    let ds = app.session.docs.iter().find(|d| Some(d.uid) == page.map(|p| p.0))?;
-                    let placed = ds.doc.world_bounds(NodeId(id))?;
-                    Some((placed.x1 + IMPORT_GAP * app.session.screen_scale(ds.view.zoom), placed.y0))
-                });
-                beside = end.or(beside);
+            if let Some(drop) = dropped
+                && let Some(id) = result.as_ref().and_then(|r| r.get("id")?.as_u64())
+                && let Some(ds) = app.session.docs.iter().find(|d| d.uid == drop.uid)
+                && let Some(placed) = ds.doc.world_bounds(NodeId(id))
+            {
+                let scale = if table { 1.0 } else { app.session.screen_scale(ds.view.zoom) };
+                *app.ui.drop_rows.next(table) = Some((placed.x1 + IMPORT_GAP * scale, placed.y0));
             }
             if !app.ui.fig_import_retries.is_empty() {
                 break;
             }
         }
+        // The rest waits for an answer.
         app.ui.pending_opens.extend(files);
-        if let Some(corner) = beside
-            && let Some(next) = app.ui.pending_opens.iter_mut().find(|p| p.command == "file.import" && p.params.get("x").is_some())
-        {
-            start_at(&mut next.params, corner);
-        }
         return;
     }
     app.ui.pending_open_frames = app.ui.pending_open_frames.saturating_add(1);

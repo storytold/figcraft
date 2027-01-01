@@ -62,7 +62,7 @@ fn an_import_larger_than_the_view_is_scaled_down_to_fit_in_it() {
         for (w, h) in [(3000, 500), (500, 3000)] {
             for zoom in [0.25, 1.0, 4.0] {
                 let case = format!("{name}, {w} x {h}, at {zoom}");
-                let file = sized_file(name, (w, h));
+                let file = json!({"name": name, "data": sized_file(name, (w, h))["data"]});
                 let (own_w, own_h) = (f64::from(w), f64::from(h));
                 let off = placed(&mut session(false, zoom), &file);
                 assert_eq!((off.2, off.3), (own_w, own_h), "{case}, off");
@@ -82,6 +82,70 @@ fn an_import_larger_than_the_view_is_scaled_down_to_fit_in_it() {
                     assert!(widths.len() == 2 && widths.iter().all(|w| (w - on.2).abs() < 1e-6), "{case}: {widths:?}");
                 }
             }
+        }
+    }
+}
+
+/// A large file that lands near the edge of the view is as large as can be seen whole there.
+#[test]
+fn a_large_import_near_the_edge_of_the_view_shows_whole() {
+    let scaled_session = |zoom: f64| {
+        let mut s = session(true, zoom);
+        let view = &mut s.ds_mut().unwrap().view;
+        (view.cx, view.cy, view.vw, view.vh) = (700.0, -300.0, 1200.0, 800.0);
+        view.bottom_inset = 60.0;
+        s
+    };
+    // The box on the screen, from the view's top-left, of a file put at that point of the screen.
+    let shown = |zoom: f64, file: &Value, at: (f64, f64), centred: bool| {
+        let mut s = scaled_session(zoom);
+        let (x, y) = (700.0 + (at.0 - 600.0) / zoom, -300.0 + (at.1 - 400.0) / zoom);
+        let b = imported_box(&mut s, &with(with(with(file.clone(), "x", json!(x)), "y", json!(y)), "center", json!(centred)));
+        figcraft_geom::Rect::new(
+            (b.x0 - 700.0) * zoom + 600.0,
+            (b.y0 + 300.0) * zoom + 400.0,
+            (b.x1 - 700.0) * zoom + 600.0,
+            (b.y1 + 300.0) * zoom + 400.0,
+        )
+    };
+    // Above the bottom toolbar.
+    let view = figcraft_geom::Rect::new(0.0, 0.0, 1200.0, 740.0);
+    for name in ["photo.png", "mark.svg"] {
+        for size in [(2400, 1600), (3000, 500), (500, 3000)] {
+            let large = sized_file(name, size);
+            for zoom in [0.05, 0.5, 4.0] {
+                for at in [(100.0, 400.0), (1070.0, 400.0), (600.0, 90.0), (600.0, 650.0), (1070.0, 640.0)] {
+                    for centred in [true, false] {
+                        let b = shown(zoom, &large, at, centred);
+                        let case = format!("{name}, {size:?}, at {at:?}, zoom {zoom}, centred: {centred}: {b:?}");
+                        assert!(view.inflate(1.0, 1.0).contains_rect(b), "{case}");
+                        let at_an_edge = !view.inflate(-1.5, -1.5).contains_rect(b);
+                        assert!(at_an_edge || b.width() > 798.0 || b.height() > 531.0, "{case}: as large as it can be");
+                        let point = if centred { b.center() } else { b.origin() };
+                        assert!(point.distance(at.into()) < 1.0, "{case}");
+                    }
+                }
+                // Right at the edge it stays large enough to see, and out of view there is no edge to keep to.
+                let b = shown(zoom, &large, (2.0, 2.0), true);
+                assert!(b.width().max(b.height()) > 60.0 && b.center().distance((2.0, 2.0).into()) < 1.0, "{name}, {size:?}, {zoom}: {b:?}");
+                let middle = shown(zoom, &large, (600.0, 400.0), true);
+                let out_of_view = shown(zoom, &large, (-5000.0, 400.0), true);
+                assert!((out_of_view.width() - middle.width()).abs() < 1.0, "{name}, {size:?}, {zoom}: {out_of_view:?}");
+            }
+        }
+        // A file that fits the view keeps its own size, at the edge too.
+        let b = shown(0.5, &sized_file(name, (300, 200)), (10.0, 10.0), true);
+        assert!((b.width() - 300.0).abs() < 1e-6 && (b.height() - 200.0).abs() < 1e-6, "{name}: {b:?}");
+        // `room` is another limit, for a large file only.
+        for (size, width) in [((2400, 1600), 150.0), ((300, 200), 300.0)] {
+            let b = shown(0.5, &with(sized_file(name, size), "room", json!([300, 900])), (600.0, 400.0), true);
+            assert!((b.width() - width).abs() < 1e-6, "{name}, {size:?}: {b:?}");
+        }
+        for room in [json!([300]), json!([0, 0]), json!([300, -1]), json!([1, 2, 3]), json!("wide")] {
+            let mut s = scaled_session(0.5);
+            let before = s.doc().unwrap().clone();
+            assert!(s.execute("file.import", &with(sized_file(name, (300, 200)), "room", room.clone())).is_err(), "{name}, {room}");
+            assert_eq!(s.doc().unwrap(), &before, "{name}, {room}: nothing is added");
         }
     }
 }

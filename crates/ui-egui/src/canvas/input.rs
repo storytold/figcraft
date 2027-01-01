@@ -232,7 +232,10 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
                 ("board.mindMapImage", json!({"id": n}))
             }
             // An image or a drawing is centred on the point; a table starts there.
-            (None, None) => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y, "center": ext != "csv"})),
+            (None, None) => {
+                let room = app.session.ds().ok().and_then(|ds| ds.view.import_room((pt.x, pt.y), true));
+                ("file.import", json!({"name": name, "x": pt.x, "y": pt.y, "center": ext != "csv", "room": room}))
+            }
         };
         let read = if path.exists() {
             params["path"] = json!(path.to_string_lossy());

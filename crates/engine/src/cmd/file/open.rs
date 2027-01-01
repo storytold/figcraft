@@ -446,6 +446,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         }
     }
     let (at, centred) = import_point(s, p);
+    let room = room_param(s, p)?;
     let (mut x, y) = at;
     let gap = PLACE_ALL_GAP * s.screen_scale(s.zoom());
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
@@ -453,7 +454,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         let mut one = f.clone();
         one["x"] = json!(x);
         one["y"] = json!(y);
-        let out = import(s, &one)?;
+        let out = import_one(s, &one, room)?;
         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
         if let Some(id) = out.get("id").and_then(crate::params::id_of) {
             ids.push(id);
@@ -474,9 +475,41 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
 /// The most of the view's width or height an import scaled to the zoom takes.
 const IMPORT_VIEW_SHARE: f64 = 2.0 / 3.0;
 
+/// The share of the view a large import can always take, however near the view's edge it lands.
+const IMPORT_LEAST_SHARE: f64 = 0.1;
+
 /// The size of a screen point on the canvas at `zoom`.
 fn screen_point(zoom: f64) -> f64 {
     if zoom.is_finite() && zoom > 0.0 { zoom.recip() } else { 1.0 }
+}
+
+impl crate::ViewState {
+    /// The size of the view on the canvas, if it has one.
+    fn size_on_canvas(&self) -> Option<(f64, f64)> {
+        let point = screen_point(self.zoom);
+        (self.vw > 0.0 && self.vh > 0.0).then_some((self.vw * point, self.vh * point))
+    }
+
+    /// The most of the canvas an import scaled to the zoom takes anywhere in the view.
+    pub(crate) fn import_cap(&self) -> Option<(f64, f64)> {
+        self.size_on_canvas().map(|(w, h)| (w * IMPORT_VIEW_SHARE, h * IMPORT_VIEW_SHARE))
+    }
+
+    /// [`Self::import_cap`], less where an import put at `at`, its middle or its top-left, would reach past
+    /// the view's edges or under the bottom toolbar, but not below [`IMPORT_LEAST_SHARE`] of the view. A
+    /// point out of view has no edge to keep to.
+    pub fn import_room(&self, at: (f64, f64), centred: bool) -> Option<(f64, f64)> {
+        let (w, h) = self.size_on_canvas()?;
+        let cap = self.import_cap()?;
+        let (left, top) = (at.0 - self.cx + w / 2.0, at.1 - self.cy + h / 2.0);
+        if !(0.0..=w).contains(&left) || !(0.0..=h).contains(&top) {
+            return Some(cap);
+        }
+        let (right, bottom) = (w - left, h - top - self.bottom_inset * screen_point(self.zoom));
+        let room = |before: f64, after: f64| if centred { 2.0 * before.min(after) } else { after };
+        let (wide, high) = (room(left, right).max(w * IMPORT_LEAST_SHARE), room(top, bottom).max(h * IMPORT_LEAST_SHARE));
+        Some((wide.min(cap.0), high.min(cap.1)))
+    }
 }
 
 impl Session {
@@ -491,15 +524,31 @@ impl Session {
     }
 
     /// What an imported image or SVG of this size is scaled by: with `pref.importAssetsAtZoom` on, to
-    /// its own size on the screen, or as much smaller as fits [`IMPORT_VIEW_SHARE`] of the view.
-    pub(crate) fn import_scale(&self, (width, height): (f64, f64)) -> f64 {
-        if !self.prefs.import_assets_at_zoom {
-            return 1.0;
-        }
-        let (vw, vh) = self.ds().map_or((0.0, 0.0), |d| (d.view.vw, d.view.vh));
-        let share = |view: f64, length: f64| view * IMPORT_VIEW_SHARE / length;
-        let fits = [share(vw, width), share(vh, height)].into_iter().filter(|k| k.is_finite() && *k > 0.0);
-        self.screen_scale(self.zoom()) * fits.fold(1.0, f64::min)
+    /// its own size on the screen, or to fit `room` when that is more than [`IMPORT_VIEW_SHARE`] of the view.
+    pub(crate) fn import_scale(&self, size: (f64, f64), room: Option<(f64, f64)>) -> f64 {
+        let own = self.screen_scale(self.zoom());
+        let cap = self.ds().ok().and_then(|d| d.view.import_cap());
+        let large = self.prefs.import_assets_at_zoom && own > fitting(size, cap);
+        if large { own.min(fitting(size, room)) } else { own }
+    }
+}
+
+/// The largest scale at which `size` fits in `room`; a side without a length fits at any.
+fn fitting(size: (f64, f64), room: Option<(f64, f64)>) -> f64 {
+    let Some(room) = room else { return f64::INFINITY };
+    [room.0 / size.0, room.1 / size.1].into_iter().filter(|k| k.is_finite()).fold(f64::INFINITY, f64::min)
+}
+
+/// The most a large import takes on the canvas: the command's `room`, else what the view has around its point.
+fn room_param(s: &Session, p: &Value) -> Result<Option<(f64, f64)>> {
+    let Some(room) = p.get("room").filter(|r| !r.is_null()) else {
+        let (at, centred) = import_point(s, p);
+        return Ok(s.ds()?.view.import_room(at, centred));
+    };
+    let sides = room.as_array().map(|a| a.iter().filter_map(Value::as_f64).filter(|v| *v > 0.0).collect::<Vec<_>>());
+    match sides.as_deref() {
+        Some([w, h]) if room.as_array().is_some_and(|a| a.len() == 2) => Ok(Some((*w, *h))),
+        _ => Err(bad("file.import", "`room` is [width, height], two numbers above 0")),
     }
 }
 
@@ -611,6 +660,12 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(files) = p.get("files") {
         return import_all(s, p, files);
     }
+    let room = room_param(s, p)?;
+    import_one(s, p, room)
+}
+
+/// [`import`] of one file; a large image or SVG takes at most `room` on the canvas.
+fn import_one(s: &mut Session, p: &Value, room: Option<(f64, f64)>) -> Result<Value> {
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     let (bytes, name) = if let Some(path) = &path {
@@ -642,7 +697,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 .map_err(|e| EngineError::Other(e.to_string()))?;
             let id = imported.frame;
             let size = group_import(s.doc_mut()?, id, as_group)?;
-            let scale = s.import_scale(size);
+            let scale = s.import_scale(size, room);
             scale_import(s.doc_mut()?, id, scale)?;
             place_import(s, id, at, centred)?;
             s.set_selection(vec![id]);
@@ -687,7 +742,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     place[key] = v.clone();
                 }
             }
-            let out = crate::cmd::create::place_image_scaled(s, &place, Session::import_scale)?;
+            let out = crate::cmd::create::place_image_scaled(s, &place, |s, size| s.import_scale(size, room))?;
             let new_layer = ["target", "drag"].iter().all(|k| p.get(*k).is_none_or(Value::is_null));
             if centred
                 && new_layer
