@@ -90,3 +90,20 @@ fn pdf_places_the_backdrop_image() {
     d.get_mut(pane).unwrap().effects = vec![Effect::layer_blur()];
     assert!(both > images(&d, f), "{both}");
 }
+
+/// A mask's own background blur masks too, as on the canvas: its image is drawn in the soft mask (#4406).
+#[test]
+fn pdf_draws_a_masks_background_blur() {
+    let (mut d, f, pane) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)));
+    d.get_mut(pane).unwrap().is_mask = true;
+    let content = d.create(f, NodeKind::Rectangle, "Content", 0.0, 0.0, 240.0, 160.0).unwrap();
+    solid(&mut d, content, "FFFFFF");
+    let images = |d: &Document| {
+        let pdf = crate::export_pdf(d, &[f], &PdfOptions::default()).unwrap();
+        String::from_utf8_lossy(&pdf).matches("/Subtype/Image").count()
+    };
+    let with = images(&d);
+    d.get_mut(pane).unwrap().effects.clear();
+    let without = images(&d);
+    assert!(with > without, "{with} / {without}");
+}

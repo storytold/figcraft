@@ -50,6 +50,8 @@ pub struct Under<'a> {
     /// The surface started as a copy of `pix` there and goes back in its place through `clip`
     /// (a clipping frame's children: clipping doesn't isolate them), instead of over it.
     pub replaces: bool,
+    /// `pix` shows the page around the image being rendered, past its edges, and not the layers drawn there.
+    pub around: bool,
     /// The surface under `pix`, if `pix` is itself an isolated surface.
     pub below: Option<&'a Under<'a>>,
 }
@@ -57,7 +59,7 @@ pub struct Under<'a> {
 impl<'a> Under<'a> {
     /// A surface drawn at `at` onto `pix` (itself over `below`), as is.
     pub fn new(pix: &'a Pixmap, at: (i32, i32), below: Option<&'a Under<'a>>) -> Self {
-        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, clip: None, replaces: false, below }
+        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, clip: None, replaces: false, around: false, below }
     }
 }
 
@@ -81,6 +83,40 @@ fn clip_at(p: &mut Pixmap, m: &Mask, x: i32, y: i32) {
 /// far, over everything under it.
 pub fn backdrop(pix: &Pixmap, under: Option<&Under>, x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
     onto(copy_rect(pix, x, y, w, h)?, under, x, y)
+}
+
+/// Continue `back`, the [`backdrop`] at `(x, y)` of `pix`, past the edges of the render as it is along them (nothing is
+/// drawn there): what a mask's background blur and glass read, so that they mask at those edges as they do further in.
+pub(crate) fn extend_edges(back: &mut Pixmap, pix: &Pixmap, under: Option<&Under>, x: i32, y: i32) {
+    // The lowest surface layers are drawn on is the whole render.
+    let (mut root, mut at, mut next) = (pix, (i64::from(x), i64::from(y)), under);
+    while let Some(u) = next.filter(|u| !u.around) {
+        (root, at, next) = (u.pix, (at.0 + i64::from(u.at.0), at.1 + i64::from(u.at.1)), u.below);
+    }
+    // Where it lies on `back`.
+    let span = |at: i64, len: u32, size: u32| {
+        let (a, b) = ((-at).max(0), (i64::from(len) - at).min(i64::from(size)));
+        (a < b).then_some((a as usize, b as usize))
+    };
+    let (w, h) = (back.width(), back.height());
+    let (Some((x0, x1)), Some((y0, y1))) = (span(at.0, root.width(), w), span(at.1, root.height(), h)) else { return };
+    let (w, h) = (w as usize, h as usize);
+    if (x0, x1, y0, y1) == (0, w, 0, h) {
+        return;
+    }
+    let px = back.data_mut();
+    for row in px.chunks_exact_mut(w * 4).take(y1).skip(y0) {
+        for c in 0..x0 {
+            row.copy_within(x0 * 4..x0 * 4 + 4, c * 4);
+        }
+        for c in x1..w {
+            row.copy_within(x1 * 4 - 4..x1 * 4, c * 4);
+        }
+    }
+    for r in (0..y0).chain(y1..h) {
+        let from = r.clamp(y0, y1 - 1) * w * 4;
+        px.copy_within(from..from + w * 4, r * w * 4);
+    }
 }
 
 /// The `w` × `h` pixels of `pix` at `(x, y)` (transparent past its edges).

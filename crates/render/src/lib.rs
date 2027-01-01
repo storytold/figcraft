@@ -590,7 +590,7 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
         }
         _ => None,
     };
-    let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
+    let under = beneath.as_ref().map(|(back, m)| backdrop::Under { around: true, ..backdrop::Under::new(back, (*m, *m), None) });
     nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), false);
     Some(pix)
 }

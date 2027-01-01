@@ -351,7 +351,16 @@ fn within<R>(levels: &[Level], below: Option<&backdrop::Under<'_>>, f: &dyn Fn(O
     match levels.split_first() {
         None => f(below),
         Some((l, rest)) => {
-            let u = backdrop::Under { pix: &l.pix, at: (0, 0), opacity: l.opacity, blend: l.blend, clip: l.clip.as_ref(), replaces: false, below };
+            let u = backdrop::Under {
+                pix: &l.pix,
+                at: (0, 0),
+                opacity: l.opacity,
+                blend: l.blend,
+                clip: l.clip.as_ref(),
+                replaces: false,
+                around: false,
+                below,
+            };
             within(rest, Some(&u), f)
         }
     }

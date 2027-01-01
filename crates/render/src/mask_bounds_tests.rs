@@ -209,3 +209,77 @@ fn a_blurred_mask_holds_its_layer_once() {
     assert!(held <= four, "{held} of {four}");
     assert_eq!(pix.pixel(100, 50).unwrap().green(), 0);
 }
+
+/// Red masked by a translucent rectangle (20% white) that has `effect`, over a green rectangle that lies under the right
+/// half of it only, nothing else on the page. In a group, the rectangle is the one layer of a group that masks.
+fn backdrop_mask(effect: Option<EffectKind>, in_group: bool) -> (Document, NodeId) {
+    let mut d = Document::new("backdrop mask");
+    let page = d.first_page().unwrap();
+    shape(&mut d, page, NodeKind::Rectangle, (100.0, 0.0, 100.0, 100.0), "00FF00");
+    let rect = (40.0, 20.0, 120.0, 60.0);
+    let (g, m) = mask_group(&mut d, page, if in_group { NodeKind::Group } else { NodeKind::Rectangle }, rect, MaskType::Alpha);
+    let pane = if in_group { shape(&mut d, m, NodeKind::Rectangle, (0.0, 0.0, 120.0, 60.0), "FFFFFF33") } else { m };
+    let n = d.get_mut(pane).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("FFFFFF33").unwrap())];
+    n.effects = effect.into_iter().map(|kind| Effect { kind, visible: true }).collect();
+    shape(&mut d, g, NodeKind::Rectangle, (0.0, 0.0, 200.0, 100.0), "FF0000");
+    (d, page)
+}
+
+/// A mask's background blur or glass is part of what it looks like: where something lies under the mask, it masks as an
+/// opaque layer does, and where nothing does, by its fill alone (#4406).
+#[test]
+fn a_mask_masks_by_its_backdrop_effects_too() {
+    let blur = || EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0));
+    for in_group in [false, true] {
+        let drawn = |effect: Option<EffectKind>, whole: bool| {
+            let (d, page) = backdrop_mask(effect, in_group);
+            WHOLE_MASK_AREA.with(|c| c.set(whole));
+            let pix = render_view_single(&d, page, &PAGE, &Options { background: Some(Color::TRANSPARENT), ..Default::default() }).unwrap();
+            WHOLE_MASK_AREA.with(|c| c.set(false));
+            [20, 60, 140, 180].map(|x| {
+                let p = pix.pixel(x, 50).unwrap();
+                [p.red(), p.green(), p.alpha()]
+            })
+        };
+        let (out, red, faint) = ([0, 0, 0], [255, 0, 255], [51, 0, 51]);
+        assert_eq!(drawn(None, false), [out, faint, [51, 204, 255], [0, 255, 255]], "no effect, in a group: {in_group}");
+        for (name, effect) in [("blur", blur()), ("glass", EffectKind::Glass(figcraft_doc::Glass::default()))] {
+            let [a, b, c, d] = drawn(Some(effect.clone()), false);
+            assert_eq!([a, c, d], [out, red, [0, 255, 255]], "{name}, in a group: {in_group}");
+            if name == "blur" {
+                assert_eq!(b, faint, "nothing under it, in a group: {in_group}");
+            }
+            assert_eq!(drawn(Some(effect), true), [a, b, c, d], "{name}, whole view, in a group: {in_group}");
+        }
+    }
+}
+
+/// A mask cut by the view's edge masks there as it does further in: its blur reads nothing past that edge, which would
+/// fade what it masks along the sides of the window and of an exported frame (#4406).
+#[test]
+fn a_mask_with_a_background_blur_doesnt_fade_at_the_views_edge() {
+    let (view, blur) =
+        (View { origin: (110.0, 30.0), scale: 1.0, width: 40, height: 40 }, EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)));
+    for in_group in [false, true] {
+        let (d, page) = backdrop_mask(Some(blur.clone()), in_group);
+        let pix = render_view_single(&d, page, &view, &Options { background: Some(Color::TRANSPARENT), ..Default::default() }).unwrap();
+        for (x, y) in [(20, 20), (0, 20), (39, 20), (20, 0), (20, 39), (0, 0), (39, 39)] {
+            let p = pix.pixel(x, y).unwrap();
+            assert_eq!([p.red(), p.green(), p.alpha()], [255, 0, 255], "({x}, {y}), in a group: {in_group}");
+        }
+    }
+    // A frame exported as it lies on its page, its edge across the mask.
+    let (mut d, page) = backdrop_mask(Some(blur), false);
+    let layers = d.node(page).unwrap().children.clone();
+    let f = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 150.0, 100.0).unwrap();
+    d.get_mut(f).unwrap().clip = true;
+    for l in layers {
+        d.reparent(l, f, None).unwrap();
+    }
+    let pix = crate::render_area_over(&d, &[f], &[f], figcraft_geom::Rect::new(0.0, 0.0, 150.0, 100.0), 1.0).unwrap();
+    for x in [135, 149] {
+        let p = pix.pixel(x, 50).unwrap();
+        assert_eq!([p.red(), p.green(), p.alpha()], [255, 0, 255], "x = {x}, exported");
+    }
+}

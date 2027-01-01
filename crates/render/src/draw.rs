@@ -1352,7 +1352,11 @@ fn backdrop_layer(ctx: &Ctx, pix: &Pixmap, n: &Node, sh: &shadow::Outline, at: (
     let ((lx, ly), (lw, lh)) = (at, size);
     let pad = backdrop::pad(n, ctx.scale);
     let p = i32::try_from(pad).unwrap_or(0);
-    let back = backdrop::backdrop(pix, ctx.under, lx.saturating_sub(p), ly.saturating_sub(p), lw + pad * 2, lh + pad * 2)?;
+    let (x, y) = (lx.saturating_sub(p), ly.saturating_sub(p));
+    let mut back = backdrop::backdrop(pix, ctx.under, x, y, lw + pad * 2, lh + pad * 2)?;
+    if ctx.masking {
+        backdrop::extend_edges(&mut back, pix, ctx.under, x, y);
+    }
     backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale })
 }
 
@@ -1800,7 +1804,7 @@ fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf:
 }
 
 /// Mask `m` drawn as if it weren't a mask into a `w` × `h` pixmap at `xf` (a vector mask: its
-/// outline, fully opaque).
+/// outline, fully opaque). `ctx` has what lies under that pixmap, for the mask's background blur and glass.
 fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize) -> Option<Pixmap> {
     // A mask's content is drawn here, not through `draw_layer`, so a chain of masks inside
     // masks needs the nesting limit checked here too, or it runs down the stack.
@@ -1827,7 +1831,7 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
         m2.blend = BlendMode::Normal;
         // It masks while an editor draws it as well.
         let skip: Vec<_> = ctx.skip.iter().copied().filter(|id| *id != m.id).collect();
-        draw_layer(&Ctx { under: None, skip: &skip, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
+        draw_layer(&Ctx { skip: &skip, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
     } else if needs_layer(&m2) {
         let paint = PixmapPaint { opacity: m2.opacity, ..Default::default() };
         let _held = crate::layer_budget::Held::take(w, h, 1)?;
@@ -1850,12 +1854,15 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     let Some(_mask) = crate::layer_budget::Held::take(w, h, 1) else { return };
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     let m = ctx.doc.node(mask_id);
+    // A mask's background blur and glass show what lies under it, and mask with that.
+    let beneath = Under::new(pix, (ax, ay), ctx.under);
+    let over = Ctx { under: Some(&beneath), ..*ctx };
     let mask_px = match m {
         Some(m) if shown => Pixmap::new(w, h).map(|mut px| {
-            draw_layer(ctx, &mut px, m, axf, depth + 1);
+            draw_layer(&over, &mut px, m, axf, depth + 1);
             px
         }),
-        Some(m) => mask_pixels(ctx, m, (w, h), axf, depth),
+        Some(m) => mask_pixels(&over, m, (w, h), axf, depth),
         None => Pixmap::new(w, h),
     };
     let Some(mask_px) = mask_px else { return };
