@@ -87,8 +87,43 @@ pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
     b.scope.fits(in_board(app)) && (b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some())
 }
 
-/// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
-const HOME_COMMANDS: &[&str] = &["app.preferences", "file.reopenClosed"];
+/// The commands that still work on the home screen, where the rest of the keymap doesn't run: none
+/// acts on the open file, which the home screen hides.
+const HOME_COMMANDS: &[&str] = &[
+    "app.preferences",
+    "collab.join",
+    "file.new",
+    "file.newBoard",
+    "file.newFromTemplate",
+    "file.open",
+    "file.openRecent",
+    "file.reopenClosed",
+    "help.about",
+    "help.gettingStarted",
+    "help.page",
+    "plugins.manage",
+    "view.fullscreen",
+    "view.themeDark",
+    "view.themeLight",
+    "view.themeSystem",
+    "window.new",
+];
+
+/// Whether command `id` is of no use now because the home screen is in front: it would act on the
+/// open file hidden behind it. The macOS menu bar stays up there, unlike the window's own menu.
+pub fn hidden_by_home(app: &FigApp, id: &str) -> bool {
+    (app.ui.home || !app.has_files()) && app.ui.present.is_none() && !HOME_COMMANDS.contains(&id)
+}
+
+/// Whether the key a menu shows for `id` does another thing in the text layer being edited (⌘] is
+/// Bring forward on the canvas and indents a list in text).
+pub fn text_takes_key(app: &FigApp, id: &str) -> bool {
+    app.session.ds().is_ok_and(|d| d.text_edit.is_some())
+        && shortcut(id)
+            .and_then(keymap::parse)
+            .and_then(|(held, key)| keymap::lookup_where(platform(), keymap::Context::Text, key, held, |b| applies(app, b)))
+            .is_some_and(|b| b.id != id)
+}
 
 /// The home screen's share of the keymap: a key bound (by default or by the user) to one of
 /// [`HOME_COMMANDS`] runs it, unless a field has the keyboard.

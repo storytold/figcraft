@@ -9,6 +9,7 @@ use figcraft_engine::catalog::{MENU, SEP};
 use figcraft_ui_egui::FigApp;
 use figcraft_ui_egui::i18n::{self, tr};
 use figcraft_ui_egui::menus;
+use figcraft_ui_egui::shortcuts::{hidden_by_home, text_takes_key};
 use serde_json::{Value, json};
 
 /// The id of an installed plugin's command item; its params are `{"plugin", "command"}`.
@@ -120,13 +121,15 @@ fn greyed_while_editing(it: &Item) -> bool {
 /// `it` while text is edited. Edit's text commands are greyed without their own text key
 /// ([`greyed_while_editing`]). Any other item loses a key a text field reads (Save given ⌘A):
 /// craft-menu would send a click on it to the text as that key, so Save would select the text;
-/// without it the click runs the item, and the key, no longer the item's, goes to the field.
-fn while_editing(it: Item) -> Item {
+/// without it the click runs the item, and the key, no longer the item's, goes to the field. So
+/// does one the edited text layer takes for another command (`text_takes_key`: ⌘] indents a list),
+/// which craft-menu would run the item for.
+fn while_editing(it: Item, text_takes_key: bool) -> Item {
     if greyed_while_editing(&it) {
         return it.enabled(false);
     }
     let mut it = it;
-    if text_key(&it.command.id).is_none() && it.shortcut.as_ref().is_some_and(text_editing_chord) {
+    if text_takes_key || (text_key(&it.command.id).is_none() && it.shortcut.as_ref().is_some_and(text_editing_chord)) {
         it.shortcut = None;
     }
     it
@@ -139,6 +142,10 @@ fn text_editing_chord(chord: &Chord) -> bool {
 
 /// Run a chosen item.
 pub fn run(app: &mut FigApp, ctx: &egui::Context, command: &CommandRef) {
+    // Chosen before the bar greyed it, as the home screen came to the front.
+    if hidden_by_home(app, &command.id) {
+        return;
+    }
     let text = |key: &str| command.params.get(key).and_then(Value::as_str);
     match command.id.as_str() {
         // At the window's next frame, so a panel field commits its draft before the file is saved;
@@ -197,8 +204,13 @@ fn item(app: &FigApp, id: &str, english: &str) -> Item {
     if let Some(chord) = figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok()) {
         it = it.shortcut(chord);
     }
-    if editing(app) {
-        it = while_editing(it);
+    let editing = editing(app);
+    if editing {
+        it = while_editing(it, text_takes_key(app, id));
+    }
+    // Edit's text commands go to the text being edited, a field of the home screen's too.
+    if hidden_by_home(app, id) && !(editing && text_key(id).is_some()) {
+        it = it.enabled(false);
     }
     if let Some(on) = figcraft_engine::cmd::view::checked(&app.session, id) {
         it = it.check(on);
@@ -229,7 +241,7 @@ fn recents(app: &FigApp) -> Vec<Node> {
 fn plugins(app: &FigApp) -> Vec<Node> {
     let installed = &app.session.prefs.plugins;
     let command = |plugin: &str, id: &str, label: String| {
-        Node::Item(Item::new(CommandRef::with_params(PLUGIN, json!({"plugin": plugin, "command": id})), label))
+        Node::Item(Item::new(CommandRef::with_params(PLUGIN, json!({"plugin": plugin, "command": id})), label).enabled(!hidden_by_home(app, PLUGIN)))
     };
     let mut nodes: Vec<Node> = installed
         .iter()
@@ -246,7 +258,10 @@ fn plugins(app: &FigApp) -> Vec<Node> {
     let widgets: Vec<Node> = installed
         .iter()
         .filter(|p| p.manifest.widget)
-        .map(|p| Item::new(CommandRef::with_params("widget.insert", json!({"plugin": p.manifest.id})), p.manifest.name.clone()).into())
+        .map(|p| {
+            let insert = CommandRef::with_params("widget.insert", json!({"plugin": p.manifest.id}));
+            Item::new(insert, p.manifest.name.clone()).enabled(!hidden_by_home(app, "widget.insert")).into()
+        })
         .collect();
     if !widgets.is_empty() {
         nodes.push(Node::submenu(tr("Widgets"), widgets).english("Widgets"));
@@ -342,7 +357,7 @@ mod tests {
         menu.set_gate(Gate::default().text_editing(true));
         let dispatch = dispatch.borrow().clone().expect("attached");
         let click = |id: &str, key: &str| {
-            let it = super::while_editing(Item::new(id, id).shortcut(Chord::parse(key).expect("a chord")));
+            let it = super::while_editing(Item::new(id, id).shortcut(Chord::parse(key).expect("a chord")), false);
             dispatch.chosen(&it.command, it.shortcut.as_ref(), it.layout_shortcut, false, craft_keymap::Mods::default(), None)
         };
         for key in ["Cmd+A", "Cmd+Z", "Cmd+C", "Cmd+Left"] {
@@ -350,6 +365,68 @@ mod tests {
         }
         assert!(matches!(click("file.save", "Cmd+S"), Event::Click(_)), "Save on its own key saves");
         assert!(matches!(click("select.all", "Cmd+A"), Event::Tap(_)), "Select All selects the field's text");
+    }
+
+    /// The bar's item for `id`.
+    fn bar_item(app: &figcraft_ui_egui::FigApp, id: &str) -> craft_menu::Item {
+        fn find(nodes: &[Node], id: &str) -> Option<craft_menu::Item> {
+            nodes.iter().find_map(|n| match n {
+                Node::Item(it) => (it.command.id == id).then(|| it.clone()),
+                Node::Submenu { children, .. } => find(children, id),
+                _ => None,
+            })
+        }
+        super::bar(app).menus.iter().find_map(|m| find(&m.children, id)).expect("an item")
+    }
+
+    /// While a text layer is edited, ⌘] and ⌘[ indent and outdent its list: Bring forward and Send
+    /// backward leave them to the text, or craft-menu would reorder the layer. A click still does.
+    #[test]
+    fn arrange_items_leave_the_list_indent_keys_to_the_text_being_edited() {
+        let mut app = app();
+        let made = app.session.execute("text.create", &serde_json::json!({"text": "One", "x": 0, "y": 0})).expect("a text layer");
+        assert!(bar_item(&app, "arrange.forward").shortcut.is_some(), "⌘] on the canvas");
+        app.session.execute("text.edit.begin", &serde_json::json!({"id": made["id"]})).expect("editing");
+        for id in ["arrange.forward", "arrange.backward"] {
+            let it = bar_item(&app, id);
+            assert!(it.shortcut.is_none() && it.enabled, "{id} by click only");
+        }
+        assert!(bar_item(&app, "arrange.front").shortcut.is_some(), "a key text has no use for stays");
+    }
+
+    /// On the home screen the bar doesn't act on the open file hidden behind it: Delete is greyed,
+    /// and does nothing when it was chosen just before. New design file and New board still work and
+    /// show the new file.
+    #[test]
+    fn the_home_screen_keeps_the_bar_off_the_hidden_file() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let run = |app: &mut figcraft_ui_egui::FigApp, id: &str| super::run(app, &ctx, &craft_menu::CommandRef::new(id));
+        let made =
+            app.session.execute("node.create", &serde_json::json!({"type": "rectangle", "x": 0, "y": 0, "width": 9, "height": 9})).expect("a layer");
+        app.session.execute("select.set", &serde_json::json!({"ids": [made["id"]]})).expect("selected");
+        let layers = |app: &figcraft_ui_egui::FigApp| app.session.docs[0].doc.node_count();
+        let before = layers(&app);
+        app.ui.home = true;
+        assert!(!bar_item(&app, "edit.delete").enabled, "greyed on the home screen");
+        run(&mut app, "edit.delete");
+        assert_eq!(layers(&app), before, "the hidden file keeps its layer");
+        // A field of the home screen being edited still gets Edit's text commands.
+        app.ui.keys_held.text = true;
+        assert!(bar_item(&app, "edit.copy").enabled && !bar_item(&app, "edit.delete").enabled);
+        app.ui.keys_held.text = false;
+        for id in ["file.new", "file.newBoard"] {
+            app.ui.home = true;
+            assert!(bar_item(&app, id).enabled, "{id} on the home screen");
+            let open = app.session.docs.len();
+            run(&mut app, id);
+            assert_eq!(app.session.docs.len(), open + 1);
+            assert!(!app.ui.home, "{id} shows the new file");
+        }
+        app.session.execute("doc.switch", &serde_json::json!({"index": 0})).expect("the first file");
+        assert!(bar_item(&app, "edit.delete").enabled);
+        run(&mut app, "edit.delete");
+        assert!(layers(&app) < before, "Delete works again with the file in front");
     }
 
     /// Preferences… shows ⌘, while the keymap gives it that key, and no key once the person removed it:
