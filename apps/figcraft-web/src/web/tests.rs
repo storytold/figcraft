@@ -164,3 +164,33 @@ async fn a_stopped_pages_changes_come_back_when_another_tab_changed_the_document
     let s = &next.shell.fig.session;
     assert_eq!(s.docs.iter().map(layers).collect::<Vec<_>>(), [0, 1], "the stored document, and the changes it lacks");
 }
+
+/// Text on a page not shown, in a stand-in font that only the refit asks for: its box stays until
+/// that font is read, and is fitted to what draws when it can't be.
+#[wasm_bindgen_test]
+async fn a_refit_waits_for_the_fonts_it_asks_for_even_those_that_cant_be_read() {
+    let list = "return Promise.resolve([{family: 'Unreadable', style: 'Regular', postscriptName: 'Unreadable-Regular',
+        blob: () => new Promise((_, refuse) => setTimeout(refuse, 100))}])";
+    let list = js_sys::Function::new_no_args(list);
+    js_sys::Reflect::set(&web_sys::window().unwrap(), &"queryLocalFonts".into(), &list).unwrap();
+    let mut page = Page::opened("fonts").await;
+    crate::local_fonts::ask(page.ctx.clone());
+    page.frames_until(|_| figcraft_text::has_family("Unreadable")).await;
+
+    let session = &mut page.shell.fig.session;
+    session.execute("text.create", &json!({"text": "Hello", "props": {"fontFamily": "Not Installed"}})).unwrap();
+    session.execute("page.add", &json!({})).unwrap();
+    session.execute("page.select", &json!({"index": 1})).unwrap();
+    figcraft_text::set_stand_in("Not Installed", &["Unreadable".into()]).unwrap();
+    let doc = session.doc_mut().unwrap();
+    let text = doc.get(doc.pages[0]).unwrap().children[0];
+    doc.get_mut(text).unwrap().width = 7.0;
+    let width = move |p: &Page| p.shell.fig.session.doc().unwrap().get(text).unwrap().width;
+
+    page.shell.to_refit = vec![page.shell.fig.session.ds().unwrap().uid];
+    page.frame();
+    assert!(crate::local_fonts::coming(), "the refit asked for it");
+    assert_eq!(width(&page), 7.0);
+    page.frames_until(|p| p.shell.to_refit.is_empty()).await;
+    assert_ne!(width(&page), 7.0);
+}

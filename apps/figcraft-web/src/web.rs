@@ -511,10 +511,18 @@ impl eframe::App for WebShell {
         if crate::local_fonts::take_loaded() {
             self.to_refit = self.fig.session.docs.iter().map(|d| d.uid).collect();
         }
-        let shown = self.fig.session.ds().ok().map(|d| d.uid);
-        if let Some(i) = self.to_refit.iter().position(|uid| Some(*uid) == shown) {
-            self.to_refit.swap_remove(i);
-            self.fig.run("text.refit", serde_json::json!({}));
+        if !crate::local_fonts::coming()
+            && let Ok(shown) = self.fig.session.ds()
+            && let Some(i) = self.to_refit.iter().position(|uid| *uid == shown.uid)
+        {
+            // Its other pages may use fonts nothing has asked for yet: the file waits for those
+            // too, whether they can be read or not.
+            figcraft_engine::fonts::ask_for_fonts(shown.document_itself());
+            crate::local_fonts::load_wanted(ui.ctx());
+            if !crate::local_fonts::coming() {
+                self.to_refit.swap_remove(i);
+                self.fig.run("text.refit", serde_json::json!({}));
+            }
         }
         // The page can go away, or stop, before the next frame: it must know of this one's edits.
         if let Some(document) = &self.document {

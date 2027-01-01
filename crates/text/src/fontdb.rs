@@ -1530,13 +1530,6 @@ impl FontDb {
         self.pending.get(key).into_iter().flat_map(|(_, v)| v).filter(|e| e.local.is_some())
     }
 
-    /// A browser font of the family `family` + `style` draws in was asked for and hasn't come: until
-    /// it does, text in it is measured in another face.
-    pub fn on_its_way(&self, family: &str, style: &str) -> bool {
-        let (key, _) = self.resolve(family, style);
-        self.waiting_local(&key).any(|e| e.local.is_some_and(|id| self.asked.contains(&id)))
-    }
-
     /// `family` is known only by the names the browser gave its fonts: no face of it is read.
     pub fn local_only(&self, family: &str) -> bool {
         let key = self.key(family);
@@ -2146,11 +2139,6 @@ pub fn load_local_font(id: usize, bytes: Vec<u8>) -> Option<String> {
         crate::clear_layout_cache();
     }
     family
-}
-
-/// [`FontDb::on_its_way`] with the global db.
-pub fn on_its_way(family: &str, style: &str) -> bool {
-    db().read().unwrap_or_else(std::sync::PoisonError::into_inner).on_its_way(family, style)
 }
 
 /// `family` is known only by the names the browser gave its fonts (none read yet).

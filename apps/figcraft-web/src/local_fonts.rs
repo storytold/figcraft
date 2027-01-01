@@ -108,8 +108,12 @@ async fn read(font: &JsValue) -> Result<Vec<u8>, JsValue> {
     Ok(Uint8Array::new(&buf).to_vec())
 }
 
-/// Fonts' bytes came since the last call, and none is still coming: text set in a style still on
-/// its way would be measured in another of its family, an edit to the document.
+/// Fonts are being read: text set in one would be measured in another until it comes.
+pub fn coming() -> bool {
+    COMING.with(Cell::get) > 0
+}
+
+/// A font's bytes came since the last call.
 pub fn take_loaded() -> bool {
-    COMING.with(Cell::get) == 0 && LOADED.with(|l| l.replace(false))
+    LOADED.with(|l| l.replace(false))
 }
