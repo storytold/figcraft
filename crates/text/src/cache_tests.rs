@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use figcraft_doc::{LetterSpacing, TextData};
 
-use crate::{clear_layout_cache, layout_cached, layout_generation};
+use crate::{BUCKET_MAX, Cached, LONG_TEXT, LayoutCache, Shard, TextLayout, clear_layout_cache, fingerprint, layout_cached, layout_generation};
 
 #[test]
 fn equal_texts_share_a_layout_and_unequal_ones_never_do() {
@@ -45,4 +45,106 @@ fn a_layout_begun_before_the_fonts_changed_is_not_kept() {
     let kept = crate::store_layout(crate::fingerprint(&t, None, None), &t, (None, None), stale.clone(), started);
     assert!(Arc::ptr_eq(&stale, &kept), "the caller still gets its layout");
     assert!(!Arc::ptr_eq(&stale, &layout_cached(&t, None, None)), "but later lookups don't");
+}
+
+fn entry(t: &TextData, bytes: usize) -> Cached {
+    Cached { text: t.clone(), w: None, h: None, layout: Arc::new(TextLayout::default()), bytes }
+}
+
+/// Ask for a text, keeping a layout of `bytes` bytes if it isn't there. Whether it had to be made.
+fn ask(cache: &LayoutCache, t: &TextData, bytes: usize, limit: usize) -> bool {
+    let (key, made) = (fingerprint(t, None, None), !holds(cache, t));
+    if made {
+        cache.make_room(key, bytes, limit);
+        cache.part(key, t).change(|s| s.insert(key, entry(t, bytes)));
+    }
+    made
+}
+
+fn holds(cache: &LayoutCache, t: &TextData) -> bool {
+    let key = fingerprint(t, None, None);
+    cache.part(key, t).read().get(key, t, None, None).is_some()
+}
+
+fn total(cache: &LayoutCache) -> usize {
+    cache.0.iter().map(|p| p.bytes()).sum()
+}
+
+fn labels(n: usize) -> Vec<TextData> {
+    (0..n).map(|i| TextData::new(format!("text {i}"))).collect()
+}
+
+fn long(i: usize) -> TextData {
+    TextData::new(format!("{i} {}", "a".repeat(LONG_TEXT)))
+}
+
+#[test]
+fn a_page_over_the_limit_keeps_most_of_its_layouts() {
+    // A quarter more texts than fit, asked for in the same order each time, as a render does.
+    let (limit, texts) = (4_000, labels(500));
+    let cache = LayoutCache::default();
+    let mut redone = 0;
+    for pass in 0..6 {
+        for t in &texts {
+            redone += usize::from(ask(&cache, t, 10, limit) && pass > 0);
+            assert!(holds(&cache, t), "the layout just made stays");
+            assert!(total(&cache) <= limit, "within the limit");
+        }
+    }
+    let asked = 5 * texts.len();
+    assert!(redone > 0 && redone < asked * 3 / 4, "{redone} of {asked} laid out again");
+    for shard in cache.0.iter().map(|p| p.read()) {
+        let kept: Vec<_> = shard.buckets.values().flatten().collect();
+        assert_eq!((kept.len(), kept.iter().map(|c| c.bytes).sum()), (shard.keys.len(), shard.bytes), "the counts follow");
+    }
+}
+
+#[test]
+fn long_texts_that_fit_together_all_stay() {
+    // All in one part of the cache, where they take most of what the parts hold together.
+    let (limit, cache) = (1_600, LayoutCache::default());
+    let texts: Vec<_> = (0..10).map(long).collect();
+    assert!(texts.iter().all(|t| ask(&cache, t, 150, limit)));
+    assert!(texts.iter().all(|t| holds(&cache, t)));
+}
+
+#[test]
+fn editing_a_long_text_does_not_push_the_labels_out() {
+    let (limit, page) = (1_000, labels(50));
+    let cache = LayoutCache::default();
+    page.iter().for_each(|t| assert!(ask(&cache, t, 10, limit)));
+    // Each edit makes another layout.
+    (0..50).for_each(|i| assert!(ask(&cache, &long(i), 200, limit)));
+    assert!(page.iter().all(|t| holds(&cache, t)) && total(&cache) <= limit);
+}
+
+#[test]
+fn a_layout_over_the_limit_stays_until_the_next_one() {
+    let cache = LayoutCache::default();
+    let page = labels(4);
+    page.iter().take(3).for_each(|t| assert!(ask(&cache, t, 10, 100)));
+    // Each edit of a very long text makes another: they replace each other instead of piling up.
+    for t in (0..3).map(long) {
+        assert!(ask(&cache, &t, 1_000, 100) && holds(&cache, &t) && total(&cache) == 1_000);
+    }
+    assert!(ask(&cache, &page[3], 10, 100) && holds(&cache, &page[3]) && total(&cache) == 10);
+}
+
+#[test]
+fn texts_that_never_equal_themselves_stay_few() {
+    let mut shard = Shard::default();
+    (0..50).for_each(|_| shard.insert(0, entry(&TextData::new("sample"), 10)));
+    assert!(shard.keys.len() == BUCKET_MAX && shard.bytes == 10 * BUCKET_MAX);
+}
+
+#[test]
+fn clearing_forgets_every_layout() {
+    // Enough texts for every part of the cache, and a long one.
+    let mut texts: Vec<_> = (0..200).map(|i| TextData::new(format!("Forgotten {i}"))).collect();
+    texts.push(long(0));
+    let before: Vec<_> = texts.iter().map(|t| layout_cached(t, None, None)).collect();
+    clear_layout_cache();
+    for (t, old) in texts.iter().zip(&before) {
+        assert!(!Arc::ptr_eq(old, &layout_cached(t, None, None)), "a layout from before the clear");
+    }
 }
