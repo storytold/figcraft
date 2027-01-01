@@ -365,13 +365,16 @@ fn svg_fragment<'a>(html: &'a str, prefix: Option<&str>) -> Option<&'a str> {
     }
 }
 
+/// The paste of an SVG over the size limit, as the English error says it ([`crate::i18n::engine_error`]).
+pub(crate) const SVG_OVER_LIMIT: &str = crate::i18n::tr_noop("SVG exceeds the {bytes}-byte import limit");
+
 /// Import SVG markup at `(cx, cy)` (`center`: centred there). An error leaves nothing added and
 /// isn't shown, for the caller to fall back on what else the clipboard holds.
 fn import_svg_text(app: &mut FigApp, svg: &str, (cx, cy): (f64, f64), center: bool) -> figcraft_engine::Result<Value> {
     use base64::Engine as _;
     let limit = figcraft_engine::svg_input_byte_limit();
     if svg.len() > limit {
-        return Err(figcraft_engine::EngineError::Other(trf("SVG exceeds the {bytes}-byte import limit", &[("bytes", &limit.to_string())])));
+        return Err(figcraft_engine::EngineError::Other(crate::i18n::in_english(|| trf(SVG_OVER_LIMIT, &[("bytes", &limit)]))));
     }
     let b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
     app.try_run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}))

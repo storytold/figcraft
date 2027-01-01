@@ -55,19 +55,19 @@ impl FigApp {
     /// Settings whose change may not show on the canvas at once say which way they went at the
     /// bottom: snapping and Redraw layers while dragging act on the next drag, the pixel grid shows
     /// only zoomed in, and the outline settings only where there is something for them to outline.
-    fn note_toggle(&mut self, id: &str, result: &Value) {
+    pub(crate) fn note_toggle(&mut self, id: &str, result: &Value) {
         let Some(on) = result.get("on").and_then(Value::as_bool) else { return };
         if let Some((_, on_msg, off_msg)) = TOGGLE_NOTES.iter().find(|(k, ..)| *k == id) {
-            self.toast(crate::i18n::tr(if on { on_msg } else { off_msg }));
+            self.toast_tr(|| crate::i18n::tr(if on { on_msg } else { off_msg }));
         }
     }
 
     /// Replace math with result says how many of the selected text layers weren't math and stayed
     /// as they were.
-    fn note_skipped(&mut self, id: &str, result: &Value) {
+    pub(crate) fn note_skipped(&mut self, id: &str, result: &Value) {
         let n = result.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
         if id == "text.calculate" && n > 0 {
-            self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
+            self.toast_tr(|| crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
         }
     }
 

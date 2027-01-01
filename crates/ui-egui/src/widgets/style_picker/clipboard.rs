@@ -9,7 +9,7 @@ use figcraft_engine::cmd::edit::design_images as image_limits;
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_noop};
 
 /// What Copy style puts on the system clipboard before the style's JSON. It starts as our clipboard
 /// marker does, so a paste never makes a text layer of it.
@@ -99,7 +99,7 @@ fn import_images(doc: &mut Document, kind: &mut StyleKind, mut images: BTreeMap<
     };
     let mut hashes = BTreeMap::<String, String>::new();
     let mut remaining = image_limits::MAX_TOTAL;
-    let invalid = || figcraft_engine::EngineError::Other(tr("Could not read the copied style.").into());
+    let invalid = || figcraft_engine::EngineError::Other(tr_noop("Could not read the copied style.").into());
     if images.len() > image_limits::MAX_COUNT {
         return Err(invalid());
     }

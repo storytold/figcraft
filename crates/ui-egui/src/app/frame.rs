@@ -205,7 +205,7 @@ impl FigApp {
 
     /// Toast the UI text `text` builds with [`i18n::tr`] and its kin; the notifications the control
     /// channel reads keep its English.
-    pub(crate) fn toast_tr<S: Into<String>>(&mut self, text: impl Fn() -> S) {
+    pub fn toast_tr<S: Into<String>>(&mut self, text: impl Fn() -> S) {
         self.toast_translated(text().into(), i18n::in_english(|| text().into()));
     }
 

@@ -509,7 +509,7 @@ pub fn engine_error(e: &figcraft_engine::EngineError) -> String {
 
 /// [`engine_error`] in language `lang`.
 fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
-    let Some(r) = e.refusal() else { return e.to_string() };
+    let Some(r) = e.refusal() else { return own_error_in(lang, e.to_string()) };
     let tr = |key| try_tr_in(lang, key).unwrap_or(key);
     let why = reason_in(lang, r.key).unwrap_or(r.english);
     let [refused, at_step] = ENGINE_FRAMES;
@@ -518,6 +518,16 @@ fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
         None => why.to_string(),
     };
     fill(tr(refused), &[("command", &r.command), ("why", &why)])
+}
+
+/// `english`, an error that is no refusal, in language `lang` when it is one of the UI's own texts.
+fn own_error_in(lang: usize, english: String) -> String {
+    use crate::menus::SVG_OVER_LIMIT;
+    let bytes = SVG_OVER_LIMIT.split_once("{bytes}").and_then(|(before, after)| english.strip_prefix(before)?.strip_suffix(after));
+    if let Some(bytes) = bytes {
+        return fill(try_tr_in(lang, SVG_OVER_LIMIT).unwrap_or(SVG_OVER_LIMIT), &[("bytes", &bytes)]);
+    }
+    try_tr_in(lang, &english).map(str::to_string).unwrap_or(english)
 }
 
 /// A refusal's reason on its own (the engine's English `english`, a read-only file's reason say)

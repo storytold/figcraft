@@ -226,5 +226,34 @@ mod tests {
         assert_eq!(shown, "Не удалось прочитать скопированный стиль.");
         assert_eq!(app.ui.last_error.as_deref(), Some("Could not read the copied style."));
         assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Could not read the copied style.");
+
+        // A readable style whose image isn't: the import's error, not the payload's.
+        let paint = figcraft_color::Paint::image("lost", figcraft_color::ImageScaleMode::Fill);
+        let style = json!({"id": "1", "name": "Photo", "type": "paint", "paints": [paint], "images": {"lost": "not base64!"}});
+        app.ui.last_error = None;
+        app.ui.toast = None;
+        assert!(crate::widgets::style_picker::paste_style(&mut app, &format!("{}{style}", crate::widgets::style_picker::STYLE_CLIP)));
+        let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert_eq!(shown, "Не удалось прочитать скопированный стиль.");
+        assert_eq!(app.ui.last_error.as_deref(), Some("Could not read the copied style."));
+        assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Could not read the copied style.");
+    }
+
+    /// Every toggle that says which way it went, and the count of layers a command left alone.
+    #[test]
+    fn command_notes_keep_their_english_for_the_control_channel() {
+        let _ru = crate::i18n::scoped_test_language("ru");
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        for (id, on, off) in crate::app::TOGGLE_NOTES {
+            for (state, english) in [(true, on), (false, off)] {
+                app.note_toggle(id, &json!({"on": state}));
+                let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+                assert_eq!(shown, crate::i18n::tr(english));
+                assert_ne!(shown, *english, "{id} reads in Russian");
+                assert_eq!(app.ui.notices.inspect()["items"][0]["text"], *english);
+            }
+        }
+        app.note_skipped("text.calculate", &json!({"skipped": [1, 2]}));
+        assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "2 text layers aren't math and stayed as they were");
     }
 }

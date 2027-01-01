@@ -290,7 +290,7 @@ mod page {
                 kept.later = false;
             }
             if kept.autosave.not_replaced() {
-                fig.toast(not_replaced_message());
+                fig.toast_tr(not_replaced_message);
             }
             let asks = !kept.later && !kept.autosave.replacing();
             let Some(SaveState::Conflict(what)) = kept.autosave.state().filter(|_| asks) else { return };

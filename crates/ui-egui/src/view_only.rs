@@ -15,7 +15,7 @@ use egui::Ui;
 use figcraft_engine::live::{Access, SessionId, Status};
 use serde_json::json;
 
-use crate::i18n::{tr, trf};
+use crate::i18n::{in_english, tr, trf};
 use crate::pending_open::PendingOpen;
 use crate::theme::{Tokens, regular};
 use crate::{FigApp, ReadFuture};
@@ -30,9 +30,22 @@ pub struct ViewOnly {
     /// The presenter was started (an embed's canvas: shown).
     presented: bool,
     /// Why there is nothing to present.
-    note: Option<String>,
+    note: Option<Note>,
     /// An embed: the file comes from a join, not a download.
     embed: Option<Embed>,
+}
+
+/// A text the window shows, with the English the control channel reads.
+#[derive(Debug, Clone)]
+struct Note {
+    shown: String,
+    english: String,
+}
+
+impl Note {
+    fn new<S: Into<String>>(text: impl Fn() -> S) -> Self {
+        Self { shown: text().into(), english: in_english(|| text().into()) }
+    }
 }
 
 /// An embed's join, and what it shows.
@@ -48,7 +61,7 @@ struct Embed {
 impl ViewOnly {
     /// For `ui.inspect`: the file, and why there is nothing to present (`null` while there is).
     pub fn inspect(&self) -> serde_json::Value {
-        json!({ "file": self.name, "note": self.note })
+        json!({ "file": self.name, "note": self.note.as_ref().map(|n| &n.english) })
     }
 }
 
@@ -79,9 +92,9 @@ pub fn embed(app: &mut FigApp, link: Option<&str>, play: bool, start: Option<Str
     let link = link.map(str::trim).filter(|l| !l.is_empty());
     let session = link.and_then(|link| app.run("collab.join", json!({ "link": link }))).and_then(|j| j["session"].as_u64());
     let note = match (link, session) {
-        (None, _) => Some(tr("This address names no file to show.").to_string()),
+        (None, _) => Some(Note::new(|| tr("This address names no file to show."))),
         // `collab.join` said why it can't (shown as an error too).
-        (Some(_), None) => Some(tr("Couldn't open the embedded file.").to_string()),
+        (Some(_), None) => Some(Note::new(|| tr("Couldn't open the embedded file."))),
         _ => None,
     };
     app.ui.view_only = Some(ViewOnly {
@@ -123,17 +136,17 @@ pub fn canvas(app: &mut FigApp) -> bool {
 /// Where an embed's join is: `Ok(true)` once its file is here with a view link, `Ok(false)` on
 /// its way, else why it shows nothing. A link that could change the file is left at once: a page
 /// that frames this one must not get a way to edit.
-fn joined(app: &mut FigApp, session: SessionId) -> Result<bool, String> {
-    let Some(live) = app.session.live.get(session) else { return Err(tr("The embedded file isn't open any more.").to_string()) };
+fn joined(app: &mut FigApp, session: SessionId) -> Result<bool, Note> {
+    let Some(live) = app.session.live.get(session) else { return Err(Note::new(|| tr("The embedded file isn't open any more."))) };
     if let Status::Failed { reason } = &live.status {
-        return Err(crate::live::failure_text(reason).into_owned());
+        return Err(Note::new(|| crate::live::failure_text(reason)));
     }
     if !live.syncing() {
         return Ok(false);
     }
     if live.info.as_ref().map(|i| i.access) != Some(Access::View) {
         app.run("collab.leave", json!({ "session": session }));
-        return Err(tr("Only a view link can be embedded: this link could change the file.").to_string());
+        return Err(Note::new(|| tr("Only a view link can be embedded: this link could change the file.")));
     }
     Ok(true)
 }
@@ -150,11 +163,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         return;
     }
     let t = Tokens::get(ui.ctx());
-    let note = app
-        .ui
-        .view_only
-        .as_ref()
-        .and_then(|v| v.note.clone().or_else(|| v.embed.as_ref().filter(|_| !v.presented).map(|_| tr("Opening the file…").to_string())));
+    let note = app.ui.view_only.as_ref().and_then(|v| {
+        v.note.as_ref().map(|n| n.shown.clone()).or_else(|| v.embed.as_ref().filter(|_| !v.presented).map(|_| tr("Opening the file…").to_string()))
+    });
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
         if let Some(note) = note {
             ui.centered_and_justified(|ui| ui.caption(egui::RichText::new(note).font(regular(14.0)).color(t.text_secondary)));
@@ -188,9 +199,9 @@ fn begin(app: &mut FigApp) {
     }
     let note = if v.presented {
         // The presenter stopped: the file has no frame left to show.
-        Some(tr("Nothing to present.").to_string())
+        Some(Note::new(|| tr("Nothing to present.")))
     } else if app.session.ds().is_err() {
-        Some(trf("Couldn't open {name}.", &[("name", &v.name)]))
+        Some(Note::new(|| trf("Couldn't open {name}.", &[("name", &v.name)])))
     } else if canvas {
         None
     } else {
@@ -205,7 +216,7 @@ fn begin(app: &mut FigApp) {
 
 /// Present the open file from frame `start`, else (none given, or not a frame of the file) from
 /// where Present starts; why it can't be presented at all.
-fn present(app: &mut FigApp, start: Option<&str>) -> Result<(), String> {
+fn present(app: &mut FigApp, start: Option<&str>) -> Result<(), Note> {
     let from = start.and_then(|s| figcraft_engine::params::id_of(&json!(s.trim())));
     let started = from.is_some_and(|id| app.session.execute("proto.present", &json!({ "start": id })).is_ok());
     if let Some(start) = start.filter(|_| !started) {
@@ -215,7 +226,7 @@ fn present(app: &mut FigApp, start: Option<&str>) -> Result<(), String> {
     app.handle_ui_requests();
     result.map_err(|e| {
         let why = e.to_string();
-        trf("Nothing to present: {why}", &[("why", &why)])
+        Note::new(|| trf("Nothing to present: {why}", &[("why", &why)]))
     })
 }
 

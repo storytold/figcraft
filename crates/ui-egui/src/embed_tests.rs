@@ -137,6 +137,17 @@ fn a_link_that_could_edit_is_left() {
     }
 }
 
+/// The window says it in the UI language; the control channel reads the English.
+#[test]
+fn the_control_channel_reads_the_note_in_english() {
+    let _ru = crate::i18n::scoped_test_language("ru");
+    let (mut h, _) = Harness::new();
+    crate::view_only::embed(&mut h.app, None, false, None);
+    let shapes = h.frames(3);
+    assert!(has_text(&shapes, "В этом адресе не указан файл для показа."));
+    assert_eq!(note(&h), "This address names no file to show.");
+}
+
 #[test]
 fn an_address_without_a_link_only_says_so() {
     for link in [None, Some(" ")] {
