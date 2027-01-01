@@ -905,24 +905,42 @@ fn auto_layout_flow(n: &figcraft_doc::Node) -> bool {
     n.layout.is_some()
 }
 
-/// Follow auto-layout flow order (vertical, horizontal, or grid reading order); elsewhere start
-/// at the top of the stacking order.
-fn panel_children(n: &figcraft_doc::Node) -> impl Iterator<Item = &NodeId> {
-    let mut children = n.children.iter();
-    let forward = auto_layout_flow(n);
-    std::iter::from_fn(move || if forward { children.next() } else { children.next_back() })
+/// Whether `id` is placed by its auto-layout parent (visible and not ignoring auto layout).
+fn is_flow_child(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).is_some_and(|n| n.visible && !n.child_layout.absolute)
+}
+
+/// Whether `id` has an explicit grid cell anchor (`gridColumn` or `gridRow`).
+fn is_grid_anchored(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).is_some_and(|n| n.child_layout.grid_column.is_some() || n.child_layout.grid_row.is_some())
+}
+
+/// Follow auto-layout flow order (vertical, horizontal, or grid reading order by resolved cells,
+/// keeping non-flow children in their slots); elsewhere start at the top of the stacking order.
+fn panel_children(doc: &Document, n: &figcraft_doc::Node) -> Vec<NodeId> {
+    match &n.layout {
+        Some(al) if al.mode == figcraft_doc::LayoutMode::Grid => {
+            let flow: Vec<NodeId> = n.children.iter().copied().filter(|&c| is_flow_child(doc, c)).collect();
+            let (mut cells, _) = figcraft_layout::grid_place(doc, al, &flow);
+            cells.sort_by_key(|c| (c.row, c.column));
+            let mut ordered = cells.into_iter().map(|c| c.id);
+            n.children.iter().map(|&id| if is_flow_child(doc, id) { ordered.next().unwrap_or(id) } else { id }).collect()
+        }
+        Some(_) => n.children.clone(),
+        None => n.children.iter().rev().copied().collect(),
+    }
 }
 
 fn collect(doc: &Document, id: NodeId, depth: usize, dimmed: bool, locked: bool, expanded: &BTreeSet<NodeId>, out: &mut Vec<Row>) {
     let Some(n) = doc.node(id) else { return };
     let dim_kids = !n.is_page() && hides_children(n, dimmed);
     let lock_kids = locked || n.locked;
-    for c in panel_children(n) {
-        let Some(cn) = doc.node(*c) else { continue };
+    for c in panel_children(doc, n) {
+        let Some(cn) = doc.node(c) else { continue };
         let has_kids = !cn.children.is_empty() || matches!(cn.kind, NodeKind::BooleanOp { .. });
-        out.push(Row { id: *c, depth, has_kids, dimmed: dim_kids, locked_above: lock_kids });
-        if expanded.contains(c) && depth < 64 {
-            collect(doc, *c, depth + 1, dim_kids, lock_kids, expanded, out);
+        out.push(Row { id: c, depth, has_kids, dimmed: dim_kids, locked_above: lock_kids });
+        if expanded.contains(&c) && depth < 64 {
+            collect(doc, c, depth + 1, dim_kids, lock_kids, expanded, out);
         }
     }
 }
@@ -930,16 +948,16 @@ fn collect(doc: &Document, id: NodeId, depth: usize, dimmed: bool, locked: bool,
 /// Layers whose name contains `q` (lowercase), in panel order as a flat list.
 fn matching(doc: &Document, id: NodeId, q: &str, out: &mut Vec<Row>) {
     let Some(n) = doc.node(id) else { return };
-    for c in panel_children(n) {
-        let Some(cn) = doc.node(*c) else { continue };
+    for c in panel_children(doc, n) {
+        let Some(cn) = doc.node(c) else { continue };
         let name = if cn.name.is_empty() { cn.kind.label() } else { cn.name.as_str() };
         if name.to_lowercase().contains(q) {
-            let above: Vec<&figcraft_doc::Node> = doc.ancestors(*c).iter().filter_map(|a| doc.node(*a)).filter(|a| !a.is_page()).collect();
+            let above: Vec<&figcraft_doc::Node> = doc.ancestors(c).iter().filter_map(|a| doc.node(*a)).filter(|a| !a.is_page()).collect();
             let dimmed = above.iter().any(|a| hides_children(a, false));
-            out.push(Row { id: *c, depth: 0, has_kids: false, dimmed, locked_above: above.iter().any(|a| a.locked) });
+            out.push(Row { id: c, depth: 0, has_kids: false, dimmed, locked_above: above.iter().any(|a| a.locked) });
         }
         if out.len() < 5000 {
-            matching(doc, *c, q, out);
+            matching(doc, c, q, out);
         }
     }
 }
@@ -1297,23 +1315,130 @@ fn drop_layers(app: &mut FigApp, doc: &Document, rows: &[Row], moving: &[NodeId]
     }
     let parent = if zone == 0 { Some(target) } else { doc.node(target).and_then(|n| n.parent) };
     let Some(parent) = parent.and_then(|id| doc.node(id)) else { return };
-    let forward = auto_layout_flow(parent);
     let mut pending: BTreeSet<_> = moving.iter().copied().collect();
+    // Keep the displayed order of the moved rows. A selection can include a layer outside
+    // the current list (for example, under a collapsed row); include it after the listed rows.
+    let mut ids: Vec<_> = rows.iter().map(|row| row.id).chain(moving.iter().copied()).filter(|id| pending.remove(id)).collect();
+    let moved_all: BTreeSet<_> = ids.iter().copied().collect();
+    ids.retain(|id| !doc.ancestors(*id).iter().any(|a| moved_all.contains(a)));
+    if ids.is_empty() {
+        return;
+    }
+    if let Some(al) = parent.layout.as_ref().filter(|al| al.mode == figcraft_doc::LayoutMode::Grid) {
+        drop_grid_layers(app, doc, parent, al, &ids, target, zone);
+        return;
+    }
+    let forward = auto_layout_flow(parent);
+    let moved_set: BTreeSet<_> = ids.iter().copied().collect();
     let index = (zone != 0).then(|| {
         let idx = doc.index_in_parent(target).unwrap_or(0);
         // Above means before the target in an auto-layout flow, after it in a stack.
         let gap = if (zone < 0) != forward { idx + 1 } else { idx };
         // `index` is the final position: the dragged layers below the gap leave it.
-        let below = parent.children.iter().take(gap).filter(|c| pending.contains(c)).count();
+        let below = parent.children.iter().take(gap).filter(|c| moved_set.contains(c)).count();
         gap - below
     });
-    // Keep the displayed order of the moved rows. A selection can include a layer outside
-    // the current list (for example, under a collapsed row); include it after the listed rows.
-    let mut ids: Vec<_> = rows.iter().map(|row| row.id).chain(moving.iter().copied()).filter(|id| pending.remove(id)).collect();
+    let clear_ids: Vec<NodeId> =
+        ids.iter().copied().filter(|&id| doc.node(id).and_then(|n| n.parent) != Some(parent.id) && is_grid_anchored(doc, id)).collect();
     if !forward {
         ids.reverse();
     }
-    app.run("layers.reparent", json!({"ids": ids, "parent": parent.id, "index": index}));
+    let reparent_params = json!({"ids": ids, "parent": parent.id, "index": index});
+    if clear_ids.is_empty() {
+        app.run("layers.reparent", reparent_params);
+    } else {
+        let steps = vec![
+            json!({"command": "layers.reparent", "params": reparent_params}),
+            json!({"command": "node.set", "params": {"ids": clear_ids, "props": {"gridColumn": null, "gridRow": null}}}),
+        ];
+        app.run("command.batch", json!({"label": "Move layer into", "commands": steps}));
+    }
+}
+
+/// Drops `ids` (in displayed panel order) into or within a `LayoutMode::Grid` frame, computing the
+/// insertion slot from the displayed reading order and clearing any grid anchors that would prevent
+/// the resolved cells from matching that reading order, in one undoable batch.
+fn drop_grid_layers(
+    app: &mut FigApp,
+    doc: &Document,
+    parent: &figcraft_doc::Node,
+    al: &figcraft_doc::AutoLayout,
+    ids: &[NodeId],
+    target: NodeId,
+    zone: i8,
+) {
+    let current = panel_children(doc, parent);
+    let moved_set: BTreeSet<_> = ids.iter().copied().collect();
+    let remaining: Vec<NodeId> = current.iter().copied().filter(|c| !moved_set.contains(c)).collect();
+    let index = (zone != 0).then(|| {
+        let idx = current.iter().position(|c| *c == target).unwrap_or(0);
+        let gap = if zone < 0 { idx } else { idx + 1 };
+        let below = current.iter().take(gap).filter(|c| moved_set.contains(c)).count();
+        gap - below
+    });
+    let at = index.unwrap_or(remaining.len()).min(remaining.len());
+    let mut desired = remaining.clone();
+    desired.splice(at..at, ids.iter().copied());
+    let all_within = ids.iter().all(|id| doc.node(*id).and_then(|n| n.parent) == Some(parent.id));
+    if all_within && desired == current {
+        return;
+    }
+
+    let current_flow: Vec<NodeId> = current.iter().copied().filter(|&id| is_flow_child(doc, id)).collect();
+    let desired_flow: Vec<NodeId> = desired.iter().copied().filter(|&id| is_flow_child(doc, id)).collect();
+    let flow_changed = desired_flow != current_flow;
+
+    let mut scratch = doc.clone();
+    let mut clear_ids = Vec::new();
+    let mut unanchor = |scratch: &mut Document, id: NodeId| {
+        if is_grid_anchored(scratch, id) {
+            if let Some(n) = scratch.node_mut(id) {
+                n.child_layout.grid_column = None;
+                n.child_layout.grid_row = None;
+            }
+            clear_ids.push(id);
+        }
+    };
+    for &id in ids {
+        let from_outside = doc.node(id).and_then(|n| n.parent) != Some(parent.id);
+        if from_outside || (flow_changed && is_flow_child(doc, id)) {
+            unanchor(&mut scratch, id);
+        }
+    }
+    loop {
+        let (cells, _) = figcraft_layout::grid_place(&scratch, al, &desired_flow);
+        let conflict = cells.windows(2).find_map(|pair| {
+            let (a, b) = (pair.first()?, pair.get(1)?);
+            ((a.row, a.column) > (b.row, b.column)).then_some((a.id, b.id))
+        });
+        let Some((a, b)) = conflict else { break };
+        let Some(victim) = [a, b].into_iter().find(|&id| is_grid_anchored(&scratch, id)) else { break };
+        unanchor(&mut scratch, victim);
+    }
+
+    let mut steps = Vec::new();
+    let stored_remaining: Vec<NodeId> = parent.children.iter().copied().filter(|c| !moved_set.contains(c)).collect();
+    if stored_remaining != remaining {
+        let mut sim = parent.children.clone();
+        for (i, &cid) in remaining.iter().enumerate() {
+            if sim.get(i) != Some(&cid) {
+                sim.retain(|&c| c != cid);
+                let pos = i.min(sim.len());
+                sim.insert(pos, cid);
+                steps.push(json!({"command": "node.reorder", "params": {"id": cid, "index": i}}));
+            }
+        }
+    }
+    let reparent_params = json!({"ids": ids, "parent": parent.id, "index": index});
+    if steps.is_empty() && clear_ids.is_empty() {
+        app.run("layers.reparent", reparent_params);
+    } else {
+        steps.push(json!({"command": "layers.reparent", "params": reparent_params}));
+        if !clear_ids.is_empty() {
+            steps.push(json!({"command": "node.set", "params": {"ids": clear_ids, "props": {"gridColumn": null, "gridRow": null}}}));
+        }
+        app.run("command.batch", json!({"label": "Move layer into", "commands": steps}));
+    }
 }
 
 /// The eye and padlock's span on a row (`rr`, the row inset 8 pt from each side) wider than the view:

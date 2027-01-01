@@ -496,3 +496,402 @@ fn grouped_drop_between_horizontal_or_grid_and_stacked_keeps_visible_order() {
         }
     }
 }
+
+fn grid_reading_cells(u: &Ui, grid: NodeId) -> Vec<(NodeId, usize, usize)> {
+    let doc = u.app.session.doc().unwrap();
+    let mut cells = figcraft_layout::grid_geometry(doc, grid).expect("grid geometry").cells;
+    cells.sort_by_key(|c| (c.row, c.column));
+    for pair in cells.windows(2) {
+        let (b0, b1) = (doc.world_bounds(pair[0].id).unwrap(), doc.world_bounds(pair[1].id).unwrap());
+        if pair[0].row == pair[1].row {
+            assert!(b0.x0 < b1.x0, "same row: {:?} ({}) must sit left of {:?} ({})", pair[0].id, b0.x0, pair[1].id, b1.x0);
+        } else {
+            assert!(b0.y0 < b1.y0, "later row: {:?} ({}) must sit above {:?} ({})", pair[0].id, b0.y0, pair[1].id, b1.y0);
+        }
+    }
+    cells.into_iter().map(|c| (c.id, c.row, c.column)).collect()
+}
+
+fn panel_order(u: &mut Ui, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut rows: Vec<(f32, NodeId)> = ids.iter().map(|&i| (u.row_at(i).y, i)).collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for pair in rows.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "distinct panel row y positions: {rows:?}");
+    }
+    rows.into_iter().map(|(_, i)| i).collect()
+}
+
+#[test]
+fn anchored_grid_layers_follow_canvas_reading_order_with_non_flow_siblings_and_keyboard_a11y() {
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "Grid", "width": 240, "height": 180, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 2}}),
+        )
+        .unwrap());
+    let rect = |s: &mut Session, name: &str, props: serde_json::Value| {
+        id(s.execute("node.create", &json!({"type": "rectangle", "parent": grid, "width": 60, "height": 30, "name": name, "props": props})).unwrap())
+    };
+    // Stored order: [AbsTop, A (anchored col 1), HiddenMid, B (auto -> col 0, row 0), C (auto -> col 0, row 1)].
+    let abs_top = rect(&mut s, "AbsTop", json!({"absolute": true}));
+    let a = rect(&mut s, "A", json!({"gridColumn": 1}));
+    let hidden_mid = rect(&mut s, "HiddenMid", json!({"visible": false}));
+    let b = rect(&mut s, "B", json!({}));
+    let c = rect(&mut s, "C", json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+
+    assert_eq!(s.doc().unwrap().node(grid).unwrap().children, vec![abs_top, a, hidden_mid, b, c]);
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(grid);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+
+    // On canvas, B auto-fills (row 0, col 0), A sits at anchored (row 0, col 1), C auto-fills (row 1, col 0).
+    assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (a, 0, 1), (c, 1, 0)]);
+
+    // In the Layers panel, in-flow children appear in reading order [B, A, C] while non-flow
+    // children keep their slots without losing or duplicating any child.
+    let all = [abs_top, a, hidden_mid, b, c];
+    assert_eq!(panel_order(&mut u, &all), vec![abs_top, b, hidden_mid, a, c]);
+
+    // AccessKit tree items and keyboard ArrowDown/ArrowUp follow the exact same order.
+    let out = u.frame_output(vec![]);
+    let mut tree_items: Vec<(f64, String)> = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit update")
+        .nodes
+        .into_iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::TreeItem)
+        .filter_map(|(_, n)| Some((n.bounds()?.y0, n.label()?.to_string())))
+        .collect();
+    tree_items.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let labels: Vec<&str> = tree_items.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(labels, vec!["Grid", "AbsTop", "B", "HiddenMid", "A", "C"]);
+
+    u.app.run("select.set", json!({"ids": [b]}));
+    u.frame(vec![]);
+    let press = |u: &mut Ui, key| {
+        u.frame(
+            [true, false]
+                .into_iter()
+                .map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() })
+                .collect(),
+        );
+    };
+    for _ in 0..4 {
+        press(&mut u, egui::Key::F6);
+        if u.app.ui.nav.region == crate::a11y::Region::Layers {
+            break;
+        }
+    }
+    assert_eq!(u.app.ui.nav.region, crate::a11y::Region::Layers);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "B");
+    press(&mut u, egui::Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![hidden_mid]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "HiddenMid");
+    press(&mut u, egui::Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![a]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "A");
+    press(&mut u, egui::Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![c]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "C");
+}
+
+#[test]
+fn dropping_anchored_or_unanchored_grid_layers_matches_canvas_reading_order_and_undoes_in_one_step() {
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "Grid", "width": 240, "height": 180, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 2}}),
+        )
+        .unwrap());
+    let rect = |s: &mut Session, name: &str, props: serde_json::Value| {
+        id(s.execute("node.create", &json!({"type": "rectangle", "parent": grid, "width": 60, "height": 30, "name": name, "props": props})).unwrap())
+    };
+    // Stored [A, B, C]; A is anchored to (col=1, row=0), so canvas & panel reading order is [B, A, C].
+    let a = rect(&mut s, "A", json!({"gridColumn": 1, "gridRow": 0}));
+    let b = rect(&mut s, "B", json!({}));
+    let c = rect(&mut s, "C", json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(grid);
+    u.frame(vec![]);
+
+    let anchors = |u: &Ui, i: NodeId| {
+        let cl = &u.app.session.doc().unwrap().node(i).unwrap().child_layout;
+        (cl.grid_column, cl.grid_row)
+    };
+    let check_initial = |u: &mut Ui| {
+        assert_eq!(u.app.session.doc().unwrap().node(grid).unwrap().children, vec![a, b, c]);
+        assert_eq!(anchors(u, a), (Some(1), Some(0)));
+        assert_eq!(grid_reading_cells(u, grid), vec![(b, 0, 0), (a, 0, 1), (c, 1, 0)]);
+        assert_eq!(panel_order(u, &[a, b, c]), vec![b, a, c]);
+    };
+    check_initial(&mut u);
+
+    // 1. Drag the anchored child A above B -> both canvas and panel become [A, B, C], and one undo restores everything.
+    let undo_before = u.app.session.undo_depth().0;
+    let (a_pos, b_pos) = (u.row_at(a), u.row_at(b));
+    let above_b = b_pos - vec2(0.0, 4.0);
+    u.drag_to(a_pos, above_b);
+    u.button(above_b, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1, "one undo step");
+    assert_eq!(grid_reading_cells(&u, grid), vec![(a, 0, 0), (b, 0, 1), (c, 1, 0)]);
+    assert_eq!(panel_order(&mut u, &[a, b, c]), vec![a, b, c]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    check_initial(&mut u);
+
+    // 2. Drag unanchored B below anchored A -> both canvas and panel become [A, B, C], and one undo restores everything.
+    let undo_before = u.app.session.undo_depth().0;
+    let (a_pos, b_pos) = (u.row_at(a), u.row_at(b));
+    let below_a = a_pos + vec2(0.0, 6.0);
+    u.drag_to(b_pos, below_a);
+    u.button(below_a, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1, "one undo step");
+    assert_eq!(grid_reading_cells(&u, grid), vec![(a, 0, 0), (b, 0, 1), (c, 1, 0)]);
+    assert_eq!(panel_order(&mut u, &[a, b, c]), vec![a, b, c]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    check_initial(&mut u);
+
+    // 3. Drag unanchored C above anchored A (between B and A, while stored order was [A, B, C]) ->
+    // both canvas and panel become [B, C, A], and one undo restores [A, B, C] + A's anchor.
+    let undo_before = u.app.session.undo_depth().0;
+    let (a_pos, c_pos) = (u.row_at(a), u.row_at(c));
+    let above_a = a_pos - vec2(0.0, 4.0);
+    u.drag_to(c_pos, above_a);
+    u.button(above_a, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1, "one undo step");
+    assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (c, 0, 1), (a, 1, 0)]);
+    assert_eq!(panel_order(&mut u, &[a, b, c]), vec![b, c, a]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    check_initial(&mut u);
+
+    // 4. Both B and A anchored (e.g. after canvas cell placement): B at (0, 0), A at (1, 0).
+    // Dragging A above B swaps them to [A, B, C] on both canvas and panel, and one undo restores both anchors.
+    u.app.run("node.set", json!({"id": b, "props": {"gridColumn": 0, "gridRow": 0}}));
+    u.frame(vec![]);
+    assert_eq!(anchors(&u, b), (Some(0), Some(0)));
+    assert_eq!(panel_order(&mut u, &[a, b, c]), vec![b, a, c]);
+
+    let undo_before = u.app.session.undo_depth().0;
+    let (a_pos, b_pos) = (u.row_at(a), u.row_at(b));
+    let above_b = b_pos - vec2(0.0, 4.0);
+    u.drag_to(a_pos, above_b);
+    u.button(above_b, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1, "one undo step");
+    assert_eq!(grid_reading_cells(&u, grid), vec![(a, 0, 0), (b, 0, 1), (c, 1, 0)]);
+    assert_eq!(panel_order(&mut u, &[a, b, c]), vec![a, b, c]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(anchors(&u, a), (Some(1), Some(0)));
+    assert_eq!(anchors(&u, b), (Some(0), Some(0)));
+    assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (a, 0, 1), (c, 1, 0)]);
+    assert_eq!(panel_order(&mut u, &[a, b, c]), vec![b, a, c]);
+
+    // 5. Non-conflicting sparse anchor stays pinned when auto-placed siblings reorder before it,
+    // and dropping an anchored (0, 0) layer into another grid below a row lands below it instead
+    // of hijacking (0, 0) from its old parent's anchor.
+    let grid2 = id(u
+        .app
+        .run("node.create", json!({"type": "frame", "name": "Grid2", "x": 300, "width": 300, "height": 180, "props": {"layout": "grid", "gridColumns": 3, "gridRows": 2}}))
+        .unwrap());
+    let mk2 = |u: &mut Ui, name: &str, props: serde_json::Value| {
+        id(u.app.run("node.create", json!({"type": "rectangle", "parent": grid2, "width": 50, "height": 30, "name": name, "props": props})).unwrap())
+    };
+    let card1 = mk2(&mut u, "Card1", json!({}));
+    let card2 = mk2(&mut u, "Card2", json!({}));
+    let footer = mk2(&mut u, "Footer", json!({"gridColumn": 2, "gridRow": 1}));
+    u.app.run("select.none", json!({}));
+    u.app.ui.expanded.insert(grid2);
+    u.frame(vec![]);
+
+    let (c1_pos, c2_pos) = (u.row_at(card1), u.row_at(card2));
+    let above_c1 = c1_pos - vec2(0.0, 4.0);
+    u.drag_to(c2_pos, above_c1);
+    u.button(above_c1, false);
+    assert_eq!(anchors(&u, footer), (Some(2), Some(1)), "non-conflicting sparse anchor preserved");
+    assert_eq!(grid_reading_cells(&u, grid2), vec![(card2, 0, 0), (card1, 0, 1), (footer, 1, 2)]);
+    assert_eq!(panel_order(&mut u, &[card1, card2, footer]), vec![card2, card1, footer]);
+
+    // Drag B (anchored to (0, 0) in `grid`) below `card1` in `grid2`: B lands at (0, 2) before Footer.
+    let undo_before = u.app.session.undo_depth().0;
+    let (b_pos, c1_pos) = (u.row_at(b), u.row_at(card1));
+    let below_c1 = c1_pos + vec2(0.0, 6.0);
+    u.drag_to(b_pos, below_c1);
+    u.button(below_c1, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1, "one undo step");
+    assert_eq!(anchors(&u, b), (None, None));
+    assert_eq!(anchors(&u, footer), (Some(2), Some(1)));
+    assert_eq!(grid_reading_cells(&u, grid2), vec![(card2, 0, 0), (card1, 0, 1), (b, 0, 2), (footer, 1, 2)]);
+    assert_eq!(panel_order(&mut u, &[card2, card1, b, footer]), vec![card2, card1, b, footer]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().node(b).unwrap().parent, Some(grid));
+    assert_eq!(anchors(&u, b), (Some(0), Some(0)));
+}
+
+#[test]
+fn dragging_anchored_default_content_out_of_instance_grid_slot_into_frames_succeeds_and_clears_anchors() {
+    let mut s = Session::new();
+    let card_frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 260, "height": 140, "name": "Card"})).unwrap());
+    let slot = id(s
+        .execute(
+            "frame.create",
+            &json!({"x": 10, "y": 10, "width": 240, "height": 120, "parent": card_frame, "name": "Content", "props": {"layout": "grid", "gridColumns": 2, "gridRows": 1}}),
+        )
+        .unwrap());
+    let _ph_main = id(s
+        .execute(
+            "shape.rectangle",
+            &json!({"x": 0, "y": 0, "width": 60, "height": 30, "parent": slot, "props": {"name": "Placeholder", "gridColumn": 1, "gridRow": 0}}),
+        )
+        .unwrap());
+    let comp = id(s.execute("component.create", &json!({"ids": [card_frame]})).unwrap());
+    s.execute("component.makeSlot", &json!({"id": slot})).unwrap();
+
+    let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 320, "y": 0})).unwrap());
+    let plain_dest = id(s.execute("frame.create", &json!({"x": 640, "y": 0, "width": 200, "height": 120, "name": "PlainDest"})).unwrap());
+    let grid_dest = id(s
+        .execute(
+            "frame.create",
+            &json!({"x": 900, "y": 0, "width": 200, "height": 120, "name": "GridDest", "props": {"layout": "grid", "gridColumns": 2, "gridRows": 1}}),
+        )
+        .unwrap());
+    let grid_seed = id(s
+        .execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30, "parent": grid_dest, "props": {"name": "Seed"}}))
+        .unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+
+    let slot_inst = s.doc().unwrap().node(inst).unwrap().children[0];
+    let ph_inst = s.doc().unwrap().node(slot_inst).unwrap().children[0];
+    assert_eq!(
+        {
+            let cl = &s.doc().unwrap().node(ph_inst).unwrap().child_layout;
+            (cl.grid_column, cl.grid_row)
+        },
+        (Some(1), Some(0))
+    );
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.extend([inst, slot_inst, plain_dest, grid_dest]);
+    u.frame(vec![]);
+
+    let anchors = |u: &Ui, i: NodeId| {
+        let cl = &u.app.session.doc().unwrap().node(i).unwrap().child_layout;
+        (cl.grid_column, cl.grid_row)
+    };
+
+    // 1. Drag anchored default content out of the unedited instance's grid slot into a non-grid frame.
+    let undo_before = u.app.session.undo_depth().0;
+    let (from, to) = (u.row_at(ph_inst), u.row_at(plain_dest));
+    u.drag_to(from, to);
+    u.button(to, false);
+    assert!(u.app.ui.last_error.is_none(), "expected no error, got {:?}", u.app.ui.last_error);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(u.app.session.doc().unwrap().node(ph_inst).unwrap().parent, Some(plain_dest));
+    assert_eq!(anchors(&u, ph_inst), (None, None));
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().node(ph_inst).unwrap().parent, Some(slot_inst));
+    assert_eq!(anchors(&u, ph_inst), (Some(1), Some(0)));
+
+    // 2. Drag anchored default content out of the unedited instance's grid slot into another grid frame below `Seed`.
+    let undo_before = u.app.session.undo_depth().0;
+    let (from, below_seed) = (u.row_at(ph_inst), u.row_at(grid_seed) + vec2(0.0, 6.0));
+    u.drag_to(from, below_seed);
+    u.button(below_seed, false);
+    assert!(u.app.ui.last_error.is_none(), "expected no error, got {:?}", u.app.ui.last_error);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(u.app.session.doc().unwrap().node(ph_inst).unwrap().parent, Some(grid_dest));
+    assert_eq!(anchors(&u, ph_inst), (None, None));
+    assert_eq!(grid_reading_cells(&u, grid_dest), vec![(grid_seed, 0, 0), (ph_inst, 0, 1)]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().node(ph_inst).unwrap().parent, Some(slot_inst));
+    assert_eq!(anchors(&u, ph_inst), (Some(1), Some(0)));
+}
+
+#[test]
+fn dragging_anchored_child_to_non_grid_parent_clears_anchors_and_multiselect_grid_drop_keeps_non_flow_anchors() {
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "Grid", "width": 240, "height": 180, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 2}}),
+        )
+        .unwrap());
+    let vertical = id(s
+        .execute("node.create", &json!({"type": "frame", "name": "Vertical", "x": 300, "width": 180, "height": 160, "props": {"layout": "vertical"}}))
+        .unwrap());
+    let rect = |s: &mut Session, parent: NodeId, name: &str, props: serde_json::Value| {
+        id(s.execute("node.create", &json!({"type": "rectangle", "parent": parent, "width": 60, "height": 30, "name": name, "props": props}))
+            .unwrap())
+    };
+    let a = rect(&mut s, grid, "A", json!({"gridColumn": 1, "gridRow": 0}));
+    let b = rect(&mut s, grid, "B", json!({}));
+    let c = rect(&mut s, grid, "C", json!({}));
+    let hidden_anchored = rect(&mut s, grid, "HiddenAnchored", json!({"visible": false, "gridColumn": 1, "gridRow": 1}));
+    let v1 = rect(&mut s, vertical, "V1", json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.extend([grid, vertical]);
+    u.frame(vec![]);
+
+    let anchors = |u: &Ui, i: NodeId| {
+        let cl = &u.app.session.doc().unwrap().node(i).unwrap().child_layout;
+        (cl.grid_column, cl.grid_row)
+    };
+
+    // (a) Drag anchored child A out of a normal grid into a non-grid parent: clears gridColumn/gridRow and undoes cleanly.
+    let undo_before = u.app.session.undo_depth().0;
+    let (a_pos, below_v1) = (u.row_at(a), u.row_at(v1) + vec2(0.0, 6.0));
+    u.drag_to(a_pos, below_v1);
+    u.button(below_v1, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().parent, Some(vertical));
+    assert_eq!(anchors(&u, a), (None, None));
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().parent, Some(grid));
+    assert_eq!(anchors(&u, a), (Some(1), Some(0)));
+
+    // (b) Multi-select drag [A, C, HiddenAnchored] above B within the grid:
+    // in-flow reading order becomes [A, C, B], A's flow anchor clears, while HiddenAnchored keeps its anchor.
+    u.app.run("select.set", json!({"ids": [a, c, hidden_anchored]}));
+    u.frame(vec![]);
+    let undo_before = u.app.session.undo_depth().0;
+    let (a_pos, above_b) = (u.row_at(a), u.row_at(b) - vec2(0.0, 4.0));
+    u.drag_to(a_pos, above_b);
+    u.button(above_b, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(anchors(&u, a), (None, None));
+    assert_eq!(anchors(&u, hidden_anchored), (Some(1), Some(1)), "non-flow hidden sibling keeps its anchor");
+    assert_eq!(grid_reading_cells(&u, grid), vec![(a, 0, 0), (c, 0, 1), (b, 1, 0)]);
+    assert_eq!(panel_order(&mut u, &[a, b, c, hidden_anchored]), vec![a, c, hidden_anchored, b]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(anchors(&u, a), (Some(1), Some(0)));
+    assert_eq!(anchors(&u, hidden_anchored), (Some(1), Some(1)));
+    assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (a, 0, 1), (c, 1, 0)]);
+    assert_eq!(panel_order(&mut u, &[a, b, c, hidden_anchored]), vec![b, a, c, hidden_anchored]);
+}
