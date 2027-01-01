@@ -16,7 +16,7 @@ use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 use crate::{
     BRANCH_INDEX, Branch, BranchState, FiniteValue, FormatError, MAX_MEMBER, NativeBranchEntry, NativeBranchIndex, NativeBranchState,
-    NativeVersionEntry, NativeVersionIndex, Snapshot, Version, io_err, is_valid_version_id, library, native_image_index,
+    NativeVersionEntry, NativeVersionIndex, Snapshot, Version, io_err, is_valid_version_id, library, native_image_index, read_back,
 };
 
 /// Fast Deflate level for freshly serialized JSON members: ~2.5-3x faster than level 3 on large
@@ -149,14 +149,37 @@ impl<W: Write> Write for MergeObject<W> {
     }
 }
 
-fn write_serialized_json_entry<W: Write + Seek, T: serde::Serialize>(
+/// Refuses to write more than `left` bytes.
+struct Limited<W: Write> {
+    inner: W,
+    left: u64,
+}
+
+impl<W: Write> Write for Limited<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(left) = self.left.checked_sub(buf.len() as u64) else {
+            return Err(std::io::Error::other(read_back::TOO_LARGE));
+        };
+        self.inner.write_all(buf)?;
+        self.left = left;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Write `payload`, the content of `doc`, as the member `name`, or fail past `limit` bytes of it.
+pub(crate) fn write_serialized_json_entry<W: Write + Seek, T: serde::Serialize>(
     writer: &mut ZipWriter<W>,
     name: &str,
     doc: &Document,
     payload: &T,
+    limit: u64,
 ) -> Result<(), FormatError> {
     writer.start_file(name, deflate_options(true)).map_err(io_err)?;
-    let mut buf = BufWriter::with_capacity(256 * 1024, writer);
+    let mut buf = BufWriter::with_capacity(256 * 1024, Limited { inner: writer, left: limit });
     let images = native_image_index(doc);
     write!(buf, r#"{{"format":"{}","version":{},"imageIndex":"#, crate::FORMAT, crate::VERSION).map_err(io_err)?;
     serde_json::to_writer(&mut buf, &images).map_err(io_err)?;
@@ -174,9 +197,9 @@ pub(crate) fn write_json_entry<W: Write + Seek>(
 ) -> Result<(), FormatError> {
     if allow_compact {
         let compact = crate::compact::CompactDocument::new(doc);
-        write_serialized_json_entry(writer, name, doc, &compact)
+        write_serialized_json_entry(writer, name, doc, &compact, u64::MAX)
     } else {
-        write_serialized_json_entry(writer, name, doc, doc)
+        write_serialized_json_entry(writer, name, doc, doc, u64::MAX)
     }
 }
 
@@ -252,6 +275,9 @@ pub(crate) fn write_versions<W: Write + Seek>(
 ///
 /// With `beside`, the images whose keys are content hashes are not written: each goes into
 /// `beside` under its member name, to be kept outside the archive (see [`crate::images_beside`]).
+///
+/// Fails when the document passes the largest `limit`; the caller holds the finished archive to it
+/// ([`read_back::check_document`]).
 pub(crate) fn write_archive<W: Write + Seek>(
     z: &mut ZipWriter<W>,
     doc: &Document,
@@ -259,10 +285,12 @@ pub(crate) fn write_archive<W: Write + Seek>(
     versions: &[Version],
     branches: &[Branch],
     mut beside: Option<&mut BTreeMap<String, ImageData>>,
+    limit: read_back::DocumentLimit,
 ) -> Result<(), FormatError> {
     let compact = crate::compact::CompactDocument::new(doc);
     let allow_compact = compact.is_compact();
-    write_serialized_json_entry(z, "document.json", doc, &compact)?;
+    // Reading refuses a larger one: better to fail now, before the file replaces another.
+    write_serialized_json_entry(z, "document.json", doc, &compact, read_back::largest_document(limit))?;
     let mut written = BTreeSet::new();
     let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
     for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {

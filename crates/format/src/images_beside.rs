@@ -22,7 +22,9 @@ use figcraft_doc::{Document, ImageData};
 use serde::{Deserialize, Serialize};
 use zip::{ZipArchive, ZipWriter};
 
-use crate::{Branch, FormatError, IMAGE_BUDGET, ImageBudget, MAX_VERSION_INDEX, Version, io_err, version_store};
+use crate::{
+    Branch, DocumentLimit, FormatError, IMAGE_BUDGET, ImageBudget, MAX_VERSION_INDEX, Version, document_limit, io_err, read_back, version_store,
+};
 
 /// The entry listing the members kept beside the archive.
 pub const IMAGES_BESIDE: &str = "recovery/images.json";
@@ -44,14 +46,26 @@ pub struct ImagesBeside {
 /// images keyed by content hash kept out of the archive. A document without such images gets
 /// the plain archive, with no list.
 pub fn save_bytes_images_beside(doc: &Document, versions: &[Version], branches: &[Branch]) -> Result<ImagesBeside, FormatError> {
+    save_bytes_images_beside_within(doc, versions, branches, document_limit)
+}
+
+/// [`save_bytes_images_beside`] for a reader that takes documents up to `limit`.
+pub fn save_bytes_images_beside_within(
+    doc: &Document,
+    versions: &[Version],
+    branches: &[Branch],
+    limit: DocumentLimit,
+) -> Result<ImagesBeside, FormatError> {
     let mut kept = BTreeMap::new();
     let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    version_store::write_archive(&mut z, doc, None, versions, branches, Some(&mut kept))?;
+    version_store::write_archive(&mut z, doc, None, versions, branches, Some(&mut kept), limit)?;
     if !kept.is_empty() {
         let list = serde_json::to_vec(&List { images: kept.keys().cloned().collect() }).map_err(io_err)?;
         version_store::write_deflated_bytes(&mut z, IMAGES_BESIDE, &list)?;
     }
     let archive = z.finish().map_err(io_err)?.into_inner();
+    // With its images put back it is only larger, and the limit no lower.
+    read_back::check_document(std::io::Cursor::new(&archive), archive.len() as u64, limit)?;
     let images = kept.into_iter().filter_map(|(name, img)| Some((image_member_key(&name)?.to_string(), img))).collect();
     Ok(ImagesBeside { archive, images })
 }

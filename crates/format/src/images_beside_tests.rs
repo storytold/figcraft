@@ -80,7 +80,7 @@ fn missing_or_altered_images_are_left_out_and_reported() {
 fn list_entries_that_name_no_image_are_skipped() {
     let doc = Document::new("Empty");
     let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    version_store::write_archive(&mut z, &doc, None, &[], &[], None).unwrap();
+    version_store::write_archive(&mut z, &doc, None, &[], &[], None, document_limit).unwrap();
     let hash = image_hash(b"x");
     let list = format!(r#"{{"images":["../{hash}","document.json","images/not-a-hash","images/{hash}"]}}"#);
     version_store::write_deflated_bytes(&mut z, IMAGES_BESIDE, list.as_bytes()).unwrap();

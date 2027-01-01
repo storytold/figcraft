@@ -51,9 +51,9 @@ pub use density::{pixel_density, placed_size};
 #[cfg(not(target_arch = "wasm32"))]
 pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
 #[cfg(not(target_arch = "wasm32"))]
-pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside};
+pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside, save_bytes_images_beside_within};
 pub use library::{is_valid_library_id, read_library, read_library_within};
-pub use read_back::reads_in_full;
+pub use read_back::{DocumentLimit, is_too_large, reads_in_full};
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
 pub use version_store::known_size;
@@ -635,9 +635,22 @@ pub fn save_bytes_with_history(
     versions: &[Version],
     branches: &[Branch],
 ) -> Result<Vec<u8>, FormatError> {
+    save_bytes_within(doc, thumbnail_png, versions, branches, document_limit)
+}
+
+/// [`save_bytes_with_history`] for a reader that takes documents up to `limit`.
+pub(crate) fn save_bytes_within(
+    doc: &Document,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[Version],
+    branches: &[Branch],
+    limit: DocumentLimit,
+) -> Result<Vec<u8>, FormatError> {
     let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches, None)?;
-    Ok(z.finish().map_err(io_err)?.into_inner())
+    version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches, None, limit)?;
+    let bytes = z.finish().map_err(io_err)?.into_inner();
+    read_back::check_document(std::io::Cursor::new(&bytes), bytes.len() as u64, limit)?;
+    Ok(bytes)
 }
 
 /// Read a `.figcraft` archive (or bare JSON) from bytes. Returns the document and any repairs made.
