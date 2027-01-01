@@ -317,10 +317,11 @@ impl WatchfaceSetup {
     }
 
     fn grid(ui: &mut egui::Ui, cells: &mut RawCells, table: egui::Id) -> bool {
+        use crate::controls::EditorUi as _;
         use crate::i18n::tr;
         let mut changed = false;
         for (i, label) in ["ACTIVE", "AOD"].into_iter().enumerate() {
-            ui.separator();
+            ui.rule();
             ui.label(label);
             egui::ScrollArea::horizontal().id_salt(("watchface_raw_h", i)).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new(("watchface_raw", i)).num_columns(5).show(ui, |ui| {

@@ -117,6 +117,31 @@ fn it_lifts_so_its_bottom_keeps_16_from_the_screens_bottom() {
 }
 
 #[test]
+fn shrinking_a_lifted_popover_keeps_its_top_edge_still() {
+    let ctx = context();
+    let mut t = 0.0;
+    let mut p = Popover::new("popover_stable_y", "Popup");
+    let open = Open::Anchor(pos2(900.0, 600.0));
+    let mut frame = |height: f32| {
+        let mut out = ctx.run_ui(input(&mut t, vec![]), |ui| {
+            p.show(ui.ctx(), open, Hold::default(), |ui| {
+                ui.allocate_exact_size(vec2(100.0, height), egui::Sense::hover());
+            });
+        });
+        out.textures_delta.clear();
+        p.rect
+    };
+    // Tall tab lifts the popover off the bottom of the screen.
+    frame(400.0);
+    let lifted = frame(400.0);
+    assert!(lifted.min.y < 600.0, "tall content lifts the popover: {lifted:?}");
+    // Switching to a shorter tab keeps the top edge pinned instead of jumping back down.
+    frame(120.0);
+    let shorter = frame(120.0);
+    assert!((shorter.min.y - lifted.min.y).abs() < 0.01, "shorter content keeps the top edge at {}: {shorter:?}", lifted.min.y);
+}
+
+#[test]
 fn the_header_drags_it_and_the_slot_does_not() {
     let ctx = context();
     let mut t = 0.0;

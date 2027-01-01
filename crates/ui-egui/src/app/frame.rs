@@ -66,6 +66,7 @@ impl FigApp {
     pub fn picker_control(&mut self, target: crate::colorpicker::PickerTarget, response: &egui::Response) {
         self.refresh_picker_control(&target, response);
         if response.clicked() {
+            crate::colorpicker::flush_pending_edits(self, &response.ctx);
             self.toggle_picker(target, Some(response.rect));
             if self.ui.picker.is_some() {
                 self.ui.picker_button_id = Some(response.id);
@@ -102,21 +103,21 @@ impl FigApp {
         if !edits_selection {
             return false;
         }
-        // The picker draws after the canvas, so its card comes from the previous frame.
-        let card = self.ui.picker_popover.as_ref();
+        // The picker draws after the canvas, so its cards come from the previous frame.
+        let cards: [Option<&crate::popover::Popover>; 2] = [self.ui.picker_popover.as_ref(), self.ui.stop_picker_popover.as_ref()];
+        let is_header_drag = |id| cards.iter().flatten().any(|c| c.header_drag_id() == id);
+        let in_any_card = |p| cards.iter().flatten().any(|c| c.rect.contains(p));
+        let rect_in_any_card = |r| cards.iter().flatten().any(|c| c.rect.contains_rect(r));
         // A drag changes the colour live; a press alone does not. Buttons, menus, swatches and the
         // paint-type switches are clicks and must not hide the selection while held (they used to,
         // which flickered it). Dragging the card by its header moves the popover, not the colour.
-        let header_drag = card.map(|c| c.header_drag_id());
-        let dragging = ctx.dragged_id().is_some_and(|id| header_drag != Some(id))
-            && ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(|p| card.is_some_and(|c| c.rect.contains(p))));
+        let dragging = ctx.dragged_id().is_some_and(|id| !is_header_drag(id))
+            && ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(in_any_card));
         // A value field keeps the keyboard after its click: hide until focus leaves the picker.
         // Only a text edit counts: every clicked control takes focus in egui, and a focused
         // palette square or swatch must not keep the selection hidden after the drag.
-        let typing = ctx.text_edit_focused()
-            && ctx
-                .memory(|m| m.focused())
-                .is_some_and(|id| ctx.read_response(id).is_some_and(|r| card.is_some_and(|c| c.rect.contains_rect(r.rect))));
+        let typing =
+            ctx.text_edit_focused() && ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_some_and(|r| rect_in_any_card(r.rect)));
         dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(self, ctx)
     }
 

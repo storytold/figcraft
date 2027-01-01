@@ -558,6 +558,10 @@ impl Session {
                 let doc = self.doc()?.clone();
                 if handle == crate::shape_handles::ShapeHandle::FontSize {
                     self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
+                } else if matches!(handle, crate::shape_handles::ShapeHandle::Radius { .. }) && within_slop(ev, start) {
+                    // A zero-radius handle is inset from the corner. A click there is not an
+                    // edit; returning to the press also restores the gesture's starting document.
+                    self.preview(|_, _| Ok(()))?;
                 } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
                     self.preview_props(id, &props)?;
                 }

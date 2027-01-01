@@ -178,13 +178,12 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
             let resp = widgets::dropdown(ui, label, col * 2.0 + 8.0, Some(Icon::Blend));
             menu_popup(&resp).width(200.0).show(|ui| {
                 let ctx = ui.ctx().clone();
-                if let Some(b) = blend_menu(ui, true, |b| preview_blend(app, &ctx, &ids, b)) {
+                if let Some(b) = blend_menu(ui, true, blend, |b| preview_blend(app, &ctx, &ids, b)) {
                     app.set_props(&ids, json!({"blend": b.label()}));
                 }
             });
         });
     }
-    ui.add_space(8.0);
 }
 
 /// The variable modes of the selected frames (sections, components, instances): a row per
@@ -271,7 +270,6 @@ fn mode_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], o
             });
         });
     }
-    ui.add_space(8.0);
     true
 }
 

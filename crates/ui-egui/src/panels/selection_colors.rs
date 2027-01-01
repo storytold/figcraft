@@ -233,8 +233,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
             });
         }
     });
-    ui.add_space(8.0);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
 }
 
 #[cfg(test)]

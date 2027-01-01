@@ -157,6 +157,38 @@ fn the_pen_draws_the_handles_of_the_point_being_dragged_and_a_curved_band() {
     assert!(band, "a curve leaving along the out handle");
 }
 
+/// The Pen's path is drawn over its stroke as wide at any zoom (#4285): at 2% the stroke is a
+/// fiftieth of a point, and the segments between the points could hardly be seen.
+#[test]
+fn the_pens_path_is_as_wide_when_zoomed_out() {
+    use egui::{Event, PointerButton};
+    let widths = [1.0, 0.02].map(|zoom| {
+        let mut u = Ui::new(Session::new());
+        u.app.session.ds_mut().unwrap().view.zoom = zoom;
+        u.app.run("tool.set", json!({"tool": "pen"}));
+        let (a, b) = (egui::pos2(600.0, 400.0), egui::pos2(700.0, 450.0));
+        // Both points are dragged, so the segment leaves and arrives along a handle; the one into the
+        // second point mirrors its drag.
+        let (out, into) = (a + egui::vec2(0.0, -60.0), b - egui::vec2(50.0, 30.0));
+        for (p, to) in [(a, out), (b, b + egui::vec2(50.0, 30.0))] {
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            u.frame(vec![Event::PointerMoved(p), button(p, true)]);
+            u.frame(vec![Event::PointerMoved(to)]);
+            u.frame(vec![button(to, false)]);
+        }
+        let accent = egui::epaint::ColorMode::Solid(crate::theme::ACCENT);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let near = |p: egui::Pos2, q: egui::Pos2| p.distance(q) < 1.0;
+        shapes.iter().find_map(|s| match s {
+            Shape::CubicBezier(c) if c.stroke.color == accent && c.points.iter().zip([a, out, into, b]).all(|(p, q)| near(*p, q)) => {
+                Some(c.stroke.width)
+            }
+            _ => None,
+        })
+    });
+    assert_eq!(widths, [Some(1.0); 2], "the curve is drawn one point wide at 100% and at 2%");
+}
+
 /// While drawing, the Pencil shows the stroke it will make, in its colour and weight (#256): in a
 /// dark theme the theme's text colour was white, so over a white shape nothing showed until the
 /// stroke was let go.
