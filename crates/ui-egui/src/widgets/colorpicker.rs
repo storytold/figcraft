@@ -2844,7 +2844,7 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, _f
                         ui.close();
                     }
                 }
-                ui.separator();
+                ui.rule();
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(tr("Level")).font(regular(11.0)).color(t.text_secondary));
