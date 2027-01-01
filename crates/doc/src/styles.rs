@@ -571,19 +571,25 @@ impl Variables {
         }
     }
 
-    /// Values as an export without colour calculations writes them, references included: see
+    /// Values as an export without calculations writes them, references included: see
     /// [`Flattener::value`].
     pub fn flattener(&self) -> Flattener<'_> {
         let mut out = BTreeSet::new();
         for var in &self.variables {
             let Some(coll) = self.collection_by_id(&var.collection) else { continue };
             if coll.modes.iter().any(|m| {
-                var.value_or_first(&m.id).is_some_and(|v| {
-                    v.type_of().is_none() && {
-                        let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
-                        self.reaches_calc(v, &modes).0 && self.resolve(&var.id, &modes).is_none()
-                    }
-                })
+                let Some(val) = var.value_or_first(&m.id).filter(|v| v.type_of().is_none()) else { return false };
+                let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
+                if !self.reaches_calc(val, &modes).0 {
+                    return false;
+                }
+                let Some(shown) = self.resolve(&var.id, &modes) else { return true };
+                // A target in another collection is exported with this collection in its default
+                // mode. If that loses a result, write the alias as a value in every source mode.
+                let VariableValue::Alias(target) = val else { return false };
+                coll.default_mode() != Some(&m.id)
+                    && self.get_by_id(target).is_some_and(|t| t.collection != var.collection)
+                    && self.resolve(target, &BTreeMap::new()) != Some(shown)
             }) {
                 out.insert(var.id.as_str());
             }
@@ -707,8 +713,8 @@ impl Variables {
 /// Values as an export that leaves out what resolves to nothing writes them ([`Variables::flattener`]).
 pub struct Flattener<'v> {
     vars: &'v Variables,
-    /// Colour calculations that resolve to nothing in some mode of their collection, and every
-    /// alias that leads to one.
+    /// Calculations missing a result, aliases whose target would lose a mode's result, and
+    /// every alias that leads to one.
     unreferenceable: BTreeSet<&'v str>,
 }
 
@@ -726,9 +732,8 @@ impl Flattener<'_> {
         }
     }
 
-    /// `val`, a value of `var` in `mode`, as [`Variables::flattened`] writes it, and an alias that
-    /// leads to a calculation some mode leaves out also as the value it shows here: a reference to
-    /// it would read nothing whenever that mode applies. None: it shows nothing in this mode.
+    /// Like [`Variables::flattened`], also resolving aliases to calculations when a reference
+    /// would give a missing or different result in some mode.
     pub fn value(&self, var: &Variable, mode: &str, val: &VariableValue) -> Option<VariableValue> {
         self.value_with(var, mode, val, None)
     }

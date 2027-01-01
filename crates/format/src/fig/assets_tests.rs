@@ -465,6 +465,77 @@ fn number_calculations_are_written_as_the_number_they_show() {
     assert!(clean_warnings.iter().all(|w| w != crate::CALCULATIONS_LEFT_OUT), "{clean_warnings:?}");
 }
 
+/// The calculation's own collection sees only the default Light value of base.
+fn calculation_aliases() -> Document {
+    use VariableValue::{Alias, Number};
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut doc = themed();
+    doc.variables.collections.push(Collection {
+        id: "c-mid".into(),
+        name: "Intermediate".into(),
+        modes: vec![Mode { id: "m-mid".into(), name: "Default".into() }],
+        extends: None,
+    });
+    let calc = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "base".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let theme = |id, light, dark| var(id, id, "c-theme", VariableType::Number, &[("m-light", light), ("m-dark", dark)]);
+    let alias = |id, target: &str| theme(id, Alias(target.into()), Alias(target.into()));
+    doc.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        var("calc", "calc", "c-space", VariableType::Number, &[("m-only", calc)]),
+        var("mid", "mid", "c-mid", VariableType::Number, &[("m-mid", Alias("calc".into()))]),
+        alias("direct", "calc"),
+        alias("indirect", "mid"),
+    ]);
+    doc
+}
+
+#[test]
+fn variable_exports_keep_source_modes_through_included_and_excluded_calculations() {
+    let doc = calculation_aliases();
+    let vars = &doc.variables;
+    let theme = vars.collection("Theme").unwrap();
+    for (name, other) in [("direct", "Spacing"), ("indirect", "Intermediate")] {
+        let collections = [theme, vars.collection(other).unwrap()];
+        let rest = crate::rest::export_variables(vars, &collections);
+        assert_eq!(rest["meta"]["variables"][name]["valuesByMode"], json!({"m-light": 14.0, "m-dark": 24.0}), "{name}");
+        let (tokens, _) = crate::dtcg::export(vars, &collections, doc.color_profile, Some("Dark"), &|_| true);
+        let token = &tokens["Theme"][name];
+        assert_eq!(token["$value"], 24.0, "{name}");
+        assert_eq!(token["$extensions"][crate::dtcg::EXTENSION]["modes"], json!({"Light": 14.0, "Dark": 24.0}), "{name}");
+    }
+}
+
+#[test]
+fn variable_aliases_to_flattened_or_omitted_calculations_keep_source_modes_in_fig() {
+    let mut doc = calculation_aliases();
+    let nodes = written(&doc);
+    // The intermediate alias sees the same default as its target, so it can stay a reference.
+    let mid = &named(&nodes, "mid")["variableDataValues"]["entries"][0]["variableData"];
+    assert_eq!(mid["value"]["alias"]["guid"], named(&nodes, "calc")["guid"]);
+    for name in ["direct", "indirect"] {
+        let entries = &named(&nodes, name)["variableDataValues"]["entries"];
+        assert_eq!(entries[0]["variableData"]["value"]["floatValue"], 14.0, "{name}");
+        assert_eq!(entries[1]["variableData"]["value"]["floatValue"], 24.0, "{name}");
+    }
+
+    // The calculation now fails in its only mode, but still resolves from Dark.
+    let base = doc.variables.variables.iter_mut().find(|v| v.id == "base").unwrap();
+    base.values.insert("m-light".into(), VariableValue::Alias("missing".into()));
+    let nodes = written(&doc);
+    let dark = &named(&nodes, "Theme")["variableSetModes"][1]["id"];
+    for name in ["direct", "indirect"] {
+        let entries = named(&nodes, name)["variableDataValues"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{name}");
+        assert_eq!(entries[0]["modeID"], *dark);
+        assert_eq!(entries[0]["variableData"]["value"]["floatValue"], 24.0);
+    }
+}
+
 /// A style of each kind linked from a layer, and one that nothing uses.
 fn styled() -> Document {
     let mut doc = Document::new("Styled");
