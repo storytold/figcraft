@@ -48,8 +48,8 @@ pub use open::MAX_RECENT;
 pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
+pub(crate) use open::{group_import, open, scale_import};
 use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert};
-pub(crate) use open::{open, scale_import};
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};

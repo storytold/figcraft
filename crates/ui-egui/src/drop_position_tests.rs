@@ -33,20 +33,23 @@ const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height
 
 #[test]
 fn a_dropped_file_is_centred_under_the_pointer_or_in_the_view() {
-    for (name, bytes) in [("Photo.png", png()), ("Mark.svg", SVG.to_vec())] {
-        let mut u = Ui::new(Session::new());
-        u.app.session.ds_mut().unwrap().view.cx = 5000.0;
-        u.app.session.ds_mut().unwrap().view.cy = 3000.0;
-        u.frame(vec![Event::PointerGone]);
-        let middle = u.app.to_page(u.app.canvas.rect.center());
-        let at = drop_file(&mut u, name, bytes.clone(), vec![]).center();
-        assert!(at.distance(middle) < 1.0, "{name}: at {at:?}, not in the middle of the view, {middle:?}");
+    for zoom in [1.0, 128.0] {
+        for (name, bytes) in [("Photo.png", png()), ("Mark.svg", SVG.to_vec())] {
+            let mut u = Ui::new(Session::new());
+            let view = &mut u.app.session.ds_mut().unwrap().view;
+            (view.cx, view.cy, view.zoom) = (5000.3, 3000.4, zoom);
+            u.frame(vec![Event::PointerGone]);
+            let middle = u.app.to_page(u.app.canvas.rect.center());
+            let at = drop_file(&mut u, name, bytes.clone(), vec![]).center();
+            assert!(at.distance(middle) * zoom < 1.0, "{name} at {zoom}: at {at:?}, not in the middle of the view, {middle:?}");
 
-        // With the pointer over the canvas, the file lands under it.
-        let pointer = u.app.canvas.rect.min + egui::vec2(100.0, 80.0);
-        let under = u.app.to_page(pointer);
-        let at = drop_file(&mut u, name, bytes, vec![Event::PointerMoved(pointer)]).center();
-        assert!(at.distance(under) < 1.0, "{name}: at {at:?}, not under the pointer, {under:?}");
+            // With the pointer over the canvas, the file lands under it.
+            let pointer = u.app.canvas.rect.min + egui::vec2(100.0, 80.0);
+            let under = u.app.to_page(pointer);
+            let at = drop_file(&mut u, name, bytes, vec![Event::PointerMoved(pointer)]).center();
+            assert_eq!(u.app.session.ds().unwrap().view.zoom, zoom);
+            assert!(at.distance(under) * zoom < 1.0, "{name} at {zoom}: at {at:?}, not under the pointer, {under:?}");
+        }
     }
 }
 

@@ -807,30 +807,47 @@ fn a_document_dropped_on_canvas_without_a_file_on_disk_opens_as_a_new_file() {
 fn dropping_several_files_on_canvas_places_them_side_by_side() {
     let dir = Temp::new();
     let paths: Vec<_> = ["a.svg", "b.svg", "c.svg"].iter().map(|n| dir.path(n)).collect();
+    // The artwork starts at another place in each file.
     for (path, (w, h)) in paths.iter().zip([(200, 100), (300, 40), (60, 260)]) {
-        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#f00"/></svg>"##);
+        let (x, y) = (w / 4, h / 5);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect x="{x}" y="{y}" width="{x}" height="{y}" fill="#f00"/></svg>"##
+        );
         std::fs::write(path, svg).unwrap();
     }
-    let mut u = Ui::new(Session::new());
-    u.app.ui.home = false;
-    u.frame(vec![]);
-    let pos = u.app.canvas.rect.center();
-    let files: Vec<egui::DroppedFileHandle> = paths.iter().map(|p| std::sync::Arc::new(Dropped(p.clone())) as egui::DroppedFileHandle).collect();
-    u.frame_raw(egui::RawInput { events: vec![Event::PointerMoved(pos)], dropped_files: files, ..Default::default() });
-    for _ in 0..4 {
-        u.frame(vec![]);
+    for (scaled, as_group) in [(false, false), (false, true), (true, false), (true, true)] {
+        for zoom in [0.25, 1.0, 64.0] {
+            let case = format!("at {zoom}, scaled: {scaled}, as groups: {as_group}");
+            let mut session = Session::new();
+            session.execute("pref.importAssetsAtZoom", &json!({"on": scaled})).unwrap();
+            session.execute("pref.importAssetsAsGroups", &json!({"on": as_group})).unwrap();
+            let mut u = Ui::new(session);
+            u.app.ui.home = false;
+            u.frame(vec![]);
+            u.app.session.ds_mut().unwrap().view.zoom = zoom;
+            let pos = u.app.canvas.rect.center();
+            let files: Vec<egui::DroppedFileHandle> =
+                paths.iter().map(|p| std::sync::Arc::new(Dropped(p.clone())) as egui::DroppedFileHandle).collect();
+            u.frame_raw(egui::RawInput { events: vec![Event::PointerMoved(pos)], dropped_files: files, ..Default::default() });
+            for _ in 0..4 {
+                u.frame(vec![]);
+            }
+            assert!(u.app.ui.pending_opens.is_empty(), "{case}");
+            let doc = u.app.session.doc().unwrap();
+            let page = u.app.session.page().unwrap();
+            let rects: Vec<_> = doc.node(page).unwrap().children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect();
+            assert_eq!(rects.len(), 3, "{case}");
+            for pair in rects.windows(2) {
+                let gap = pair[1].x0 - pair[0].x1;
+                assert!(gap > 0.0, "{case}: left to right with a gap: {rects:?}");
+                assert!(!scaled || gap * zoom < 100.0, "{case}: next to each other on the screen: {rects:?}");
+                assert!((pair[1].y0 - pair[0].y0).abs() < 1e-6, "{case}: from the same top: {rects:?}");
+            }
+            assert_eq!(u.app.session.ds().unwrap().view.zoom, zoom, "{case}");
+            let at = u.app.to_page(pos);
+            assert!(rects[0].center().distance(at) * zoom < 1.0, "{case}: the first under the pointer, {at:?}: {rects:?}");
+        }
     }
-    assert!(u.app.ui.pending_opens.is_empty());
-    let doc = u.app.session.doc().unwrap();
-    let page = u.app.session.page().unwrap();
-    let rects: Vec<_> = doc.node(page).unwrap().children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect();
-    assert_eq!(rects.len(), 3);
-    for pair in rects.windows(2) {
-        assert!(pair[1].x0 > pair[0].x1, "left to right with a gap: {rects:?}");
-        assert_eq!(pair[1].y0, pair[0].y0, "from the same top: {rects:?}");
-    }
-    let at = u.app.to_page(pos);
-    assert!(rects[0].center().distance(at) < 1.0, "the first under the pointer, {at:?}: {rects:?}");
 }
 
 #[test]

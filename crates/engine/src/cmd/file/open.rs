@@ -426,7 +426,7 @@ fn places_as_image(name: &str) -> bool {
 const PLACE_ALL_GAP: f64 = 20.0;
 
 /// `file.import {files}`: each file imported in turn, side by side from `x`, `y`, or as a row centred
-/// in the view, all in the one command (one undo step). Returns the placed layers' `ids`, and the
+/// there or in the view, all in the one command (one undo step). Returns the placed layers' `ids`, and the
 /// `warnings` of all of them.
 fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     const CMD: &str = "file.import";
@@ -447,7 +447,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     }
     let (at, centred) = import_point(s, p);
     let (mut x, y) = at;
-    let gap = PLACE_ALL_GAP * s.screen_scale();
+    let gap = PLACE_ALL_GAP * s.screen_scale(s.zoom());
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
     for f in files {
         let mut one = f.clone();
@@ -474,12 +474,20 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
 /// The most of the view's width or height an import scaled to the zoom takes.
 const IMPORT_VIEW_SHARE: f64 = 2.0 / 3.0;
 
+/// The size of a screen point on the canvas at `zoom`.
+fn screen_point(zoom: f64) -> f64 {
+    if zoom.is_finite() && zoom > 0.0 { zoom.recip() } else { 1.0 }
+}
+
 impl Session {
-    /// How many times its own size something is on the canvas to have that size on the screen, with
-    /// `pref.importAssetsAtZoom` on; 1 with it off.
-    fn screen_scale(&self) -> f64 {
-        let zoom = self.ds().map_or(1.0, |d| d.view.zoom);
-        if self.prefs.import_assets_at_zoom && zoom.is_finite() && zoom > 0.0 { zoom.recip() } else { 1.0 }
+    fn zoom(&self) -> f64 {
+        self.ds().map_or(1.0, |d| d.view.zoom)
+    }
+
+    /// How many times its own size something is on the canvas to have that size on the screen at `zoom`,
+    /// with `pref.importAssetsAtZoom` on; 1 with it off.
+    pub fn screen_scale(&self, zoom: f64) -> f64 {
+        if self.prefs.import_assets_at_zoom { screen_point(zoom) } else { 1.0 }
     }
 
     /// What an imported image or SVG of this size is scaled by: with `pref.importAssetsAtZoom` on, to
@@ -491,7 +499,7 @@ impl Session {
         let (vw, vh) = self.ds().map_or((0.0, 0.0), |d| (d.view.vw, d.view.vh));
         let share = |view: f64, length: f64| view * IMPORT_VIEW_SHARE / length;
         let fits = [share(vw, width), share(vh, height)].into_iter().filter(|k| k.is_finite() && *k > 0.0);
-        self.screen_scale() * fits.fold(1.0, f64::min)
+        self.screen_scale(self.zoom()) * fits.fold(1.0, f64::min)
     }
 }
 
@@ -501,6 +509,16 @@ fn import_point(s: &Session, p: &Value) -> ((f64, f64), bool) {
     let view = s.ds().map_or((0.0, 0.0), |d| (d.view.cx, d.view.cy));
     let (x, y) = (num(p, "x"), num(p, "y"));
     ((x.unwrap_or(view.0), y.unwrap_or(view.1)), boolean(p, "center").unwrap_or(x.is_none() && y.is_none()))
+}
+
+/// Make the imported SVG `frame` a group fitted to its layers, if it has any and `as_group` asks for one.
+/// Returns the size it comes in with.
+pub(crate) fn group_import(doc: &mut Document, frame: NodeId, as_group: bool) -> Result<(f64, f64)> {
+    if as_group && !doc.get(frame)?.children.is_empty() {
+        crate::cmd::structure::frame_to_group(doc, frame)?;
+    }
+    let n = doc.get(frame)?;
+    Ok((n.width, n.height))
 }
 
 /// Scale an imported SVG by `k`. A text's box ends on a whole unit, many screen points where the import is
@@ -531,6 +549,16 @@ pub(crate) fn scale_import(doc: &mut Document, id: NodeId, k: f64) -> Result<()>
         keep(&mut n.strokes);
         n.fill_lists_mut(&mut keep);
     }
+    fit_groups(doc, id)
+}
+
+/// Fit the groups in `id`, and `id` itself, to their layers, the innermost first.
+fn fit_groups(doc: &mut Document, id: NodeId) -> Result<()> {
+    for i in doc.subtree(id).into_iter().rev() {
+        if doc.get(i)?.kind.bounds_follow_children() {
+            doc.fit_to_children(i)?;
+        }
+    }
     Ok(())
 }
 
@@ -549,18 +577,18 @@ fn keep_line_height(n: &mut Node) {
     }
 }
 
-/// The top-left of an import of `size` centred on `at`: on a whole unit, or a whole screen point where
-/// the import is scaled down to its size on the screen.
+/// The top-left of an import of `size` centred on `at`: on a whole unit, or a whole screen point where a
+/// unit is larger than one.
 fn centred_corner(s: &Session, at: (f64, f64), size: (f64, f64)) -> (f64, f64) {
-    let step = s.screen_scale().min(1.0);
+    let step = screen_point(s.zoom()).min(1.0);
     let corner = |middle: f64, length: f64| ((middle - length / 2.0) / step).round() * step;
     (corner(at.0, size.0), corner(at.1, size.1))
 }
 
-/// Centre the imported layer `id` on `at`.
-fn centre_import(s: &mut Session, id: NodeId, at: (f64, f64)) -> Result<()> {
+/// Put the imported layer `id` at `at`, its middle or its top-left.
+fn place_import(s: &mut Session, id: NodeId, at: (f64, f64), centred: bool) -> Result<()> {
     let n = s.doc()?.get(id)?;
-    let corner = centred_corner(s, at, (n.width, n.height));
+    let corner = if centred { centred_corner(s, at, (n.width, n.height)) } else { at };
     s.doc_mut()?.get_mut(id)?.transform = figcraft_geom::Affine::translate(corner);
     Ok(())
 }
@@ -613,16 +641,10 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             let imported = figcraft_svg::import_svg_with_notes(s.doc_mut()?, &bytes, page, at.0, at.1, &file_stem(&name))
                 .map_err(|e| EngineError::Other(e.to_string()))?;
             let id = imported.frame;
-            let frame = s.doc()?.get(id)?;
-            let scale = s.import_scale((frame.width, frame.height));
+            let size = group_import(s.doc_mut()?, id, as_group)?;
+            let scale = s.import_scale(size);
             scale_import(s.doc_mut()?, id, scale)?;
-            if centred {
-                centre_import(s, id, at)?;
-            }
-            let doc = s.doc_mut()?;
-            if as_group && !doc.get(id)?.children.is_empty() {
-                crate::cmd::structure::frame_to_group(doc, id)?;
-            }
+            place_import(s, id, at, centred)?;
             s.set_selection(vec![id]);
             let mut out = json!({"id": id});
             if !imported.notes.is_empty() {
@@ -671,7 +693,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 && new_layer
                 && let Some(id) = out.get("id").and_then(crate::params::id_of)
             {
-                centre_import(s, id, at)?;
+                place_import(s, id, at, true)?;
             }
             Ok(out)
         }

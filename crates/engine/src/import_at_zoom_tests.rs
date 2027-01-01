@@ -86,38 +86,57 @@ fn an_import_larger_than_the_view_is_scaled_down_to_fit_in_it() {
     }
 }
 
-/// How far the middle of the layers `file.import` adds is from `at`, in the steps an import is placed by: units, or
-/// screen points where it is scaled down.
-fn off_centre(s: &mut Session, p: &Value, at: (f64, f64)) -> f64 {
+/// The box of all the layers `file.import` adds.
+fn imported_box(s: &mut Session, p: &Value) -> figcraft_geom::Rect {
     let out = s.execute("file.import", p).unwrap();
     let ids = out["ids"].as_array().cloned().unwrap_or_else(|| vec![out["id"].clone()]);
     let doc = s.doc().unwrap();
-    let all = ids.iter().map(|id| doc.world_bounds(id_of(id).unwrap()).unwrap()).reduce(|a, b| a.union(b)).unwrap();
-    let step = if s.prefs.import_assets_at_zoom { s.ds().unwrap().view.zoom.max(1.0) } else { 1.0 };
-    all.center().distance(at.into()) * step
+    ids.iter().map(|id| doc.world_bounds(id_of(id).unwrap()).unwrap()).reduce(|a, b| a.union(b)).unwrap()
+}
+
+fn svg(content: &str) -> Value {
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="101" height="43">{content}</svg>"#);
+    json!({"name": "mark.svg", "data": base64::engine::general_purpose::STANDARD.encode(svg)})
+}
+
+/// Files whose middle is between two units: images, and SVGs with more space on one side, artwork outside
+/// their viewport, or text in a group, whose box ends on a whole unit.
+fn files_to_place() -> Vec<(&'static str, Value)> {
+    let png = json!({"name": "photo.png", "data": sized_file("photo.png", (101, 43))["data"]});
+    vec![
+        ("an image", png.clone()),
+        ("an image with a width", with(png.clone(), "width", json!(30))),
+        ("several images", json!({"files": [png, png, png]})),
+        ("an SVG", svg(r#"<rect x="15" y="8" width="31" height="17"/>"#)),
+        ("an SVG with artwork outside", svg(r#"<rect x="-20" y="8" width="2001" height="17"/>"#)),
+        ("an SVG with text", svg(r#"<g id="logo"><text x="15" y="20" font-size="12">Logo</text></g><circle cx="80" cy="9" r="4"/>"#)),
+        ("an SVG with turned text", svg(r#"<g id="axis"><text transform="rotate(-90)" x="-60" y="20" font-size="12">Sales</text></g>"#)),
+    ]
 }
 
 #[test]
-fn an_import_is_centred_on_its_point_or_in_the_view() {
-    // Odd sizes, whose middle is between two units.
-    let without_place = |name: &str| json!({"name": name, "data": sized_file(name, (101, 43))["data"]});
-    let png = without_place("photo.png");
-    let several = json!({"files": [png, png, png]});
-    for on in [false, true] {
-        for zoom in [0.25, 1.0, 4.0] {
-            for p in [without_place("photo.png"), without_place("mark.svg"), with(png.clone(), "width", json!(30)), several.clone()] {
-                let mut s = session(on, zoom);
+fn an_import_is_centred_on_its_point_or_in_the_view_or_starts_at_its_point() {
+    for (what, p) in files_to_place() {
+        for (scaled, as_group) in [(false, false), (false, true), (true, false), (true, true)] {
+            for zoom in [0.02, 0.25, 1.0, 4.0, 128.0] {
+                let mut s = session(scaled, zoom);
+                s.execute("pref.importAssetsAsGroups", &json!({"on": as_group})).unwrap();
                 let view = &mut s.ds_mut().unwrap().view;
-                (view.cx, view.cy) = (700.0, -300.0);
-                let case = format!("{} at {zoom}, scaled: {on}", p.to_string().chars().take(20).collect::<String>());
-                assert!(off_centre(&mut s, &p, (700.0, -300.0)) < 1.0, "{case}: in the middle of the view");
-                let at = with(with(with(p, "x", json!(40)), "y", json!(60)), "center", json!(true));
-                assert!(off_centre(&mut s, &at, (40.0, 60.0)) < 1.0, "{case}: on its point");
+                (view.cx, view.cy) = (700.37, -300.49);
+                let case = format!("{what} at {zoom}, scaled: {scaled}, as a group: {as_group}");
+                let off = imported_box(&mut s, &p).center().distance((700.37, -300.49).into()) * zoom;
+                assert!(off < 1.0, "{case}: {off} points from the middle of the view");
+                let at = with(with(p.clone(), "x", json!(40.49)), "y", json!(60.37));
+                let off = imported_box(&mut s, &with(at.clone(), "center", json!(true))).center().distance((40.49, 60.37).into()) * zoom;
+                assert!(off < 1.0, "{case}: {off} points from its point");
+                let off = imported_box(&mut s, &at).origin().distance((40.49, 60.37).into()) * zoom;
+                assert!(off < 0.01, "{case}: its top-left {off} points from its point");
             }
         }
     }
     // An image that fills a layer leaves the layer where it is, and a dragged one takes the drag's box.
     let mut s = session(true, 1.0);
+    let png = json!({"name": "photo.png", "data": sized_file("photo.png", (101, 43))["data"]});
     let dragged = with(with(png.clone(), "drag", json!([101, 43])), "center", json!(true));
     let (x, y, w, h) = placed(&mut s, &with(with(dragged, "x", json!(0)), "y", json!(0)));
     assert_eq!((x, y, w.round(), h.round()), (0.0, 0.0, 101.0, 43.0));
@@ -125,18 +144,36 @@ fn an_import_is_centred_on_its_point_or_in_the_view() {
     assert_eq!(placed(&mut s, &with(png, "target", rect)), (300.0, 200.0, 10.0, 10.0));
 }
 
+/// An SVG imported as a group is placed and sized by the group's own box, not by the viewport it had.
+#[test]
+fn an_svg_imported_as_a_group_goes_by_its_artwork() {
+    let at = |p: Value| with(with(p, "x", json!(30)), "y", json!(60));
+    let padded = at(svg(r#"<rect x="15" y="8" width="31" height="17"/>"#));
+    let wide = at(svg(r#"<rect x="-20" y="8" width="2001" height="17"/>"#));
+    for scaled in [false, true] {
+        let mut s = session(scaled, 2.0);
+        s.execute("pref.importAssetsAsGroups", &json!({"on": true})).unwrap();
+        let (x, y, ..) = placed(&mut s, &padded);
+        assert_eq!((x, y), (30.0, 60.0), "its top-left is at the point, scaled: {scaled}");
+        let (x, y, w, _) = placed(&mut s, &wide);
+        assert_eq!((x, y), (30.0, 60.0), "its top-left is at the point, scaled: {scaled}");
+        let view = s.ds().unwrap().view.vw;
+        assert_eq!(w * 2.0 < view, scaled, "{} points wide in a view of {view}, scaled: {scaled}", w * 2.0);
+    }
+}
+
 #[test]
 fn a_scaled_svg_scales_its_artwork_and_stays_centred() {
-    for as_group in [false, true] {
+    // Around 30, 60: the 200 x 80 frame, with the artwork 20 inside it, or the group of the artwork.
+    for (as_group, left) in [(false, -50.0), (true, -20.0)] {
         let mut s = session(true, 0.5);
         s.execute("pref.importAssetsAsGroups", &json!({"on": as_group})).unwrap();
         let id = id_of(&s.execute("file.import", &with(file("mark.svg"), "center", json!(true))).unwrap()["id"]).unwrap();
         let doc = s.doc().unwrap();
         let art = doc.node(doc.get(id).unwrap().children[0]).unwrap();
         assert_eq!((art.width, art.height, art.stroke.weight), (100.0, 40.0, 4.0), "as a group: {as_group}");
-        // The frame is 200 x 80 around 30, 60, and the artwork 20 inside it.
         let b = doc.world_bounds(art.id).unwrap();
-        assert_eq!((b.x0, b.y0), (-50.0, 40.0), "as a group: {as_group}");
+        assert_eq!((b.x0, b.y0), (left, 40.0), "as a group: {as_group}");
     }
 }
 

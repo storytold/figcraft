@@ -94,7 +94,7 @@ fn cancel(app: &mut FigApp, message: String) {
     app.show_error(message);
 }
 
-/// Space between files dropped together on the canvas.
+/// Space between files dropped together on the canvas, scaled as they are.
 const IMPORT_GAP: f64 = 20.0;
 
 /// Import with the top-left at `corner`.
@@ -175,11 +175,12 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 opened(app, uid);
             }
             if canvas {
-                let placed = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
-                    let doc = &app.session.docs.iter().find(|d| Some(d.uid) == page.map(|p| p.0))?.doc;
-                    doc.world_bounds(NodeId(id))
+                let end = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
+                    let ds = app.session.docs.iter().find(|d| Some(d.uid) == page.map(|p| p.0))?;
+                    let placed = ds.doc.world_bounds(NodeId(id))?;
+                    Some((placed.x1 + IMPORT_GAP * app.session.screen_scale(ds.view.zoom), placed.y0))
                 });
-                beside = placed.map(|b| (b.x1 + IMPORT_GAP, b.y0)).or(beside);
+                beside = end.or(beside);
             }
             if !app.ui.fig_import_retries.is_empty() {
                 break;

@@ -2518,7 +2518,7 @@ everything; File ▸ Export says so in a toast and lists the limits in the expor
 {path | data + name, x?, y?, center?}}` adds it to the current page as a frame by default. The SVG viewport
 has its top-left at `x, y`, or is centred there with `center: true`. Without `x` and `y` it is centred in the view, as
 pasting does; images follow the same rules. With `pref.importAssetsAsGroups`
-on, the returned layer is a group fitted to the imported artwork. An SVG with no imported layers
+on, the returned layer is a group fitted to the imported artwork, and the group is what is placed. An SVG with no imported layers
 keeps its frame. It comes in editable: groups named from
 their `id`, transforms baked into the layers, `<rect>`/`<circle>`/`<ellipse>`/`<line>` (and paths
 tracing those outlines) as rectangles with their corner radius, ellipses and lines, everything else
