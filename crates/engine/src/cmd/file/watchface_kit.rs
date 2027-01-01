@@ -281,7 +281,10 @@ fn verify_pair(source: &Document, page: NodeId, active: &WatchfaceKitFace, aod: 
     if active.mode != SampleMode::Active || aod.mode != SampleMode::Aod {
         return Err(WatchfaceKitError::Mode);
     }
-    if [active.root.id, active.text.id, aod.root.id, aod.text.id].into_iter().collect::<BTreeSet<_>>().len() != 4 {
+    let keys = [active.root, active.text, aod.root, aod.text];
+    if keys.iter().map(|k| k.id).collect::<BTreeSet<_>>().len() != keys.len()
+        || keys.iter().map(|k| k.guid).collect::<BTreeSet<_>>().len() != keys.len()
+    {
         return Err(WatchfaceKitError::Identity);
     }
     if source.node_count() > 4096 || !source.images.is_empty() || source.published.is_some() || source.styles.len() > 2048 {
