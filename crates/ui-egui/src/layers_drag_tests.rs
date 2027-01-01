@@ -934,6 +934,23 @@ fn dropping_into_grid_preserves_untouched_sibling_order_and_mask_runs() {
     assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (a, 0, 1), (c, 1, 0)]);
     check_runs(&u, 0..3);
 
+    // Dropping D above B requests [D, B, A, C]. No insertion alone works, even with A unanchored.
+    let before = u.app.session.doc().unwrap().clone();
+    let undo_before = u.app.session.undo_depth().0;
+    let (d_pos, above_b) = (u.row_at(d), u.row_at(b) - vec2(0.0, 4.0));
+    u.drag_to(d_pos, above_b);
+    u.button(above_b, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(panel_order(&mut u, &[a, b, c, d]), vec![d, b, a, c]);
+    assert_eq!(grid_reading_cells(&u, grid), vec![(d, 0, 0), (b, 0, 1), (a, 1, 0), (c, 1, 1)]);
+    let doc = u.app.session.doc().unwrap();
+    let frame = doc.node(grid).unwrap();
+    assert!(doc.paint_runs(frame).into_iter().any(|run| frame.children[run] == [a, b, c]));
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+
     // 1. Append unrelated D below C: untouched [A, B, C] stays in stored order so A still masks B.
     let undo_before = u.app.session.undo_depth().0;
     let (d_pos, below_c) = (u.row_at(d), u.row_at(c) + vec2(0.0, 6.0));

@@ -1401,14 +1401,14 @@ fn drop_grid_layers(
     let flow_changed = desired_flow != current_flow;
 
     let mut scratch = doc.clone();
-    let mut clear_ids = Vec::new();
+    let mut clear_ids = BTreeSet::new();
     let mut unanchor = |scratch: &mut Document, id: NodeId| {
         if is_grid_anchored(scratch, id) {
             if let Some(n) = scratch.node_mut(id) {
                 n.child_layout.grid_column = None;
                 n.child_layout.grid_row = None;
             }
-            clear_ids.push(id);
+            clear_ids.insert(id);
         }
     };
     for &id in ids {
@@ -1439,13 +1439,12 @@ fn drop_grid_layers(
     for si in 0..=stored_remaining.len() {
         push_candidate(si);
     }
-    let find_keep_index = |scratch: &Document| {
-        stored_candidates.iter().copied().find(|&si| {
-            let mut candidate = stored_remaining.clone();
-            candidate.splice(si..si, ids.iter().copied());
-            grid_panel_order(scratch, al, &candidate) == desired
-        })
+    let matches_at = |scratch: &Document, si: usize| {
+        let mut candidate = stored_remaining.clone();
+        candidate.splice(si..si, ids.iter().copied());
+        grid_panel_order(scratch, al, &candidate) == desired
     };
+    let find_keep_index = |scratch: &Document| stored_candidates.iter().copied().find(|&si| matches_at(scratch, si));
 
     let mut keep_index = find_keep_index(&scratch);
     if keep_index.is_none() {
@@ -1460,6 +1459,30 @@ fn drop_grid_layers(
             unanchor(&mut scratch, victim);
         }
         keep_index = find_keep_index(&scratch);
+    }
+
+    let mut anchor_steps = Vec::new();
+    if keep_index.is_none() && stored_remaining.iter().any(|&id| doc.node(id).is_some_and(|n| n.is_mask && n.visible)) {
+        // Copying panel order into paint order can move a sibling outside its mask run.
+        // Retarget conflicting sibling anchors to their resolved cells and keep automatic layers automatic.
+        let (cells, _) = figcraft_layout::grid_place(&scratch, al, &desired_flow);
+        for cell in cells {
+            let id = cell.id;
+            if !moved_set.contains(&id)
+                && clear_ids.remove(&id)
+                && let Some(n) = scratch.node_mut(id)
+            {
+                n.child_layout.grid_column = Some(cell.column as u32);
+                n.child_layout.grid_row = Some(cell.row as u32);
+                let props = json!({"gridColumn": cell.column, "gridRow": cell.row});
+                anchor_steps.push(json!({"command": "node.set", "params": {"id": id, "props": props}}));
+            }
+        }
+        // Prefer the requested gap. Even if no slot matches, preserve the existing mask runs.
+        keep_index = Some(if matches_at(&scratch, at) { at } else { find_keep_index(&scratch).unwrap_or(at) });
+    }
+    if !clear_ids.is_empty() {
+        anchor_steps.push(json!({"command": "node.set", "params": {"ids": clear_ids, "props": {"gridColumn": null, "gridRow": null}}}));
     }
 
     let mut steps = Vec::new();
@@ -1486,7 +1509,7 @@ fn drop_grid_layers(
     if steps.is_empty()
         && all_within
         && final_stored == parent.children
-        && !clear_ids.is_empty()
+        && !anchor_steps.is_empty()
         && let Some(&first) = parent.children.first()
         && parent.children.len() >= 2
         && figcraft_engine::components::owning_instance(doc, parent.id).is_some()
@@ -1494,21 +1517,19 @@ fn drop_grid_layers(
     {
         // Unedited instance slots adopt their default content only when `children` changes.
         // Temporarily reorder and restore one sibling within this batch so the slot owns its
-        // content before `node.set` clears anchors (single undo step restores inheritance).
+        // content before `node.set` changes anchors (single undo step restores inheritance).
         steps.push(json!({"command": "node.reorder", "params": {"id": first, "index": 1}}));
         steps.push(json!({"command": "node.reorder", "params": {"id": first, "index": 0}}));
         needs_reparent = false;
     }
 
-    if steps.is_empty() && clear_ids.is_empty() {
+    if steps.is_empty() && anchor_steps.is_empty() {
         app.run("layers.reparent", json!({"ids": ids, "parent": parent.id, "index": reparent_index}));
     } else {
         if needs_reparent {
             steps.push(json!({"command": "layers.reparent", "params": {"ids": ids, "parent": parent.id, "index": reparent_index}}));
         }
-        if !clear_ids.is_empty() {
-            steps.push(json!({"command": "node.set", "params": {"ids": clear_ids, "props": {"gridColumn": null, "gridRow": null}}}));
-        }
+        steps.extend(anchor_steps);
         app.run("command.batch", json!({"label": "Move layer into", "commands": steps}));
     }
 }
