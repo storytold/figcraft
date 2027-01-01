@@ -984,7 +984,7 @@ fn a_code_shader_in_an_effect_style_carries_through_a_library() {
     ex(&mut s, "library.add", json!({"path": lib_path}));
     let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
     ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Moving", "ids": [r]}));
-    let applied = node(&s, r).effects;
+    let applied = node(&s, r).effects.clone();
     let Some(figcraft_doc::EffectKind::Shader(sh)) = applied.first().map(|e| &e.kind) else { panic!("no shader: {applied:?}") };
     assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(x + speed * time)", 1));
     assert!(matches!(sh.code(), Some(Ok(p)) if p.reads(figcraft_doc::ShaderInput::Time)), "it still plays");

@@ -325,11 +325,11 @@ fn only_the_field_edited_goes_over_and_the_rest_stays_each_variants_own() {
     let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
     ex(&mut s, "node.set", json!({"id": bg_l, "props": {"stroke": "#000000", "strokeWeight": 1, "strokeAlign": "outside", "dashes": [4, 2]}}));
     ex(&mut s, "node.set", json!({"id": label_l, "props": {"letterSpacing": 3}}));
-    let (stroke_l, spacing_l) = (node(&s, bg_l).stroke, text(&s, label_l).style.letter_spacing);
+    let (stroke_l, spacing_l) = (node(&s, bg_l).stroke.clone(), text(&s, label_l).style.letter_spacing);
     ex(&mut s, "component.multiEditVariants", json!({"on": true}));
 
     ex(&mut s, "node.set", json!({"id": bg_s, "props": {"strokeWeight": 5}}));
-    let stroke = node(&s, bg_l).stroke;
+    let stroke = node(&s, bg_l).stroke.clone();
     assert_eq!(stroke.weight, node(&s, bg_s).stroke.weight, "the weight went over");
     assert_eq!((stroke.align, stroke.dashes), (stroke_l.align, stroke_l.dashes), "its alignment and dashes are its own");
 
@@ -520,7 +520,7 @@ fn a_binding_replaces_or_drops_the_counterparts_under_another_name_of_the_field(
     ex(&mut s, "component.multiEditVariants", json!({"on": true}));
 
     ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": "ink"}));
-    let bound = node(&s, bg_l).bound;
+    let bound = node(&s, bg_l).bound.clone();
     assert_eq!(bound.len(), 1, "one binding for the one paint: {bound:?}");
     assert_eq!(bound.values().next(), node(&s, bg_s).bound.values().next());
     assert_eq!(fill(&s, bg_l), "111111");
@@ -812,7 +812,7 @@ fn a_variable_bound_on_a_resized_frame_leaves_its_childrens_bindings() {
     });
     let (card_s, card_l) = (layer(&s, small, "Card"), layer(&s, large, "Card"));
     let dot_l = layer(&s, card_l, "Dot");
-    let own = node(&s, dot_l).bound;
+    let own = node(&s, dot_l).bound.clone();
     ex(&mut s, "component.multiEditVariants", json!({"on": true}));
     ex(&mut s, "node.set", json!({"id": card_s, "props": {"width": 150, "fill": {"$var": "ink"}}}));
     assert_eq!(node(&s, card_l).bound.get("fill"), node(&s, card_s).bound.get("fill"), "the other Card took the variable");
@@ -896,7 +896,7 @@ fn creating_a_bound_layer_leaves_the_selected_variants_layers_alone() {
     ex(&mut s, "variable.create", json!({"collection": "T", "name": "paper", "type": "color", "value": "#fafafa"}));
     ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": "ink"}));
     ex(&mut s, "variable.bind", json!({"ids": [bg_l], "field": "fill", "variable": "paper"}));
-    let own = node(&s, bg_l).bound;
+    let own = node(&s, bg_l).bound.clone();
     s.set_selection(vec![bg_s]);
     ex(&mut s, "component.multiEditVariants", json!({"on": true}));
     let props = json!({"fill": {"$var": "ink"}});
@@ -1010,7 +1010,7 @@ fn bindings_go_over_one_by_one() {
     assert!(node(&s, bg_l).bound.contains_key("width"), "{:?}", node(&s, bg_l).bound);
     // Its first binding again: added to the counterpart's, not in place of them.
     ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "height", "variable": "Wide"}));
-    let bound = node(&s, bg_l).bound;
+    let bound = node(&s, bg_l).bound.clone();
     assert!(bound.contains_key("width") && bound.contains_key("height"), "{bound:?}");
 }
 
@@ -1118,7 +1118,7 @@ fn title_style(s: &mut Session) -> serde_json::Value {
 /// the layer's paragraph spacing.
 fn text_styling(s: &Session, id: NodeId) -> (figcraft_doc::TextStyle, f64, Option<figcraft_doc::StyleId>) {
     let t = text(s, id);
-    (t.style, t.paragraph_spacing, node(s, id).styles.text)
+    (t.style, t.paragraph_spacing, node(s, id).styles.text.clone())
 }
 
 #[test]
@@ -1226,7 +1226,7 @@ fn styling_chars_of_a_bound_text_leaves_the_counterparts_binding() {
     ex(&mut s, "variable.createCollection", json!({"name": "T"}));
     ex(&mut s, "variable.create", json!({"collection": "T", "name": "body", "type": "number", "value": 16}));
     ex(&mut s, "variable.bind", json!({"ids": [label_s, label_l], "field": "fontSize", "variable": "body"}));
-    let own = node(&s, label_l).bound;
+    let own = node(&s, label_l).bound.clone();
     assert!(own.contains_key("fontSize"));
     ex(&mut s, "component.multiEditVariants", json!({"on": true}));
     ex(&mut s, "text.style", json!({"id": label_s, "start": 0, "end": 1, "fontSize": 40}));

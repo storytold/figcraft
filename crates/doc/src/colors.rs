@@ -55,7 +55,8 @@ impl TextData {
 impl Node {
     /// Visit every colour of this node (not its children).
     pub fn for_each_color_mut(&mut self, f: &mut ColorVisitor) {
-        self.fills.iter_mut().chain(self.strokes.iter_mut()).for_each(|p| p.for_each_color_mut(f));
+        let (fills, strokes) = self.paint_lists_mut();
+        fills.iter_mut().chain(strokes).for_each(|p| p.for_each_color_mut(f));
         self.effects.iter_mut().for_each(|e| e.for_each_color_mut(f));
         self.grids.iter_mut().for_each(|g: &mut LayoutGrid| f(&mut g.color));
         match &mut self.kind {

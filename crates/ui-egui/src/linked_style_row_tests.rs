@@ -192,7 +192,8 @@ fn styled_images() -> (Ui, NodeId) {
     let (mut u, layer, _) = crate::crop_image_tests::setup();
     let doc = u.app.session.doc_mut().unwrap();
     let n = doc.get_mut(layer).unwrap();
-    n.fills.push(n.fills[0].clone());
+    let first = n.fills[0].clone();
+    n.fills.push(first);
     u.app.run("style.create", json!({"type": "paint", "name": "Brand/primary", "from": layer.0}));
     u.app.run("style.apply", json!({"ids": [layer], "style": "Brand/primary", "target": "fill"}));
     assert!(u.app.session.doc().unwrap().node(layer).unwrap().styles.fill.is_some(), "the setup: the images' style is linked");

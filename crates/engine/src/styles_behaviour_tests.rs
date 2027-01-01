@@ -71,7 +71,7 @@ fn shown(s: &Session, n: NodeId, kind: &str) -> String {
 }
 
 fn link(s: &Session, n: NodeId, kind: &str) -> Option<String> {
-    let r = node(s, n).styles;
+    let r = node(s, n).styles.clone();
     match kind {
         "paint" => r.fill,
         "stroke" => r.stroke,

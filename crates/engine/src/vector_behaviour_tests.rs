@@ -489,7 +489,7 @@ fn entering_and_leaving_vector_edit_mode() {
     ex(&mut s, "vector.edit.begin", json!({"id": id}));
     let after = s.doc().unwrap().node(id).unwrap().clone();
     assert!(matches!(after.kind, NodeKind::Vector { .. }), "the shape is a vector now");
-    assert_eq!((after.fills.clone(), after.strokes.clone()), (before.fills, before.strokes), "fills and strokes are kept");
+    assert_eq!((after.fills.clone(), after.strokes.clone()), (before.fills.clone(), before.strokes.clone()), "fills and strokes are kept");
     let (path, _) = figcraft_render::node_outline(s.doc().unwrap(), &after).unwrap();
     assert!((path.area().abs() - outline.area().abs()).abs() < 0.5, "the outline is kept, rounded corners included");
     s.undo().unwrap();

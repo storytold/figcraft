@@ -689,6 +689,7 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         if fills {
             crate::cmd::lists::take_character_fills(n);
         }
+        let (width, height) = (n.width, n.height);
         let list = if fills { &mut n.fills } else { &mut n.strokes };
         let at = idx.unwrap_or(list.len().saturating_sub(1));
         if list.is_empty() {
@@ -705,16 +706,16 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
                 figcraft_color::PaintKind::Image(old_img) if old_img.image == img.image => {
                     if old_img.rotation != img.rotation {
                         img.crop = None;
-                        img.crop = Some(img.placement_crop(iw, ih, n.width, n.height));
+                        img.crop = Some(img.placement_crop(iw, ih, width, height));
                     } else if img.crop.is_none() {
-                        img.crop = Some(old_img.placement_crop(iw, ih, n.width, n.height));
+                        img.crop = Some(old_img.placement_crop(iw, ih, width, height));
                     } else if ids.len() > 1 && old_img.scale_mode == figcraft_color::ImageScaleMode::Crop {
                         img.crop = old_img.crop;
                     }
                 }
                 _ => {
                     if img.crop.is_none() {
-                        img.crop = Some(img.placement_crop(iw, ih, n.width, n.height));
+                        img.crop = Some(img.placement_crop(iw, ih, width, height));
                     }
                 }
             }

@@ -88,7 +88,7 @@ fn check_child(s: &Session, root: NodeId, (k, line): (NodeId, NodeId), i: usize)
     assert_eq!(connector(s, line), want);
     let l = node(s, line);
     assert_eq!((l.stroke.cap_start, l.stroke.cap_end), (StrokeCap::Round, StrokeCap::Round));
-    assert_eq!((l.stroke.weight, l.strokes), (4.0, vec![Paint::solid(Color::from_rgb8_const(0x75, 0x75, 0x75))]));
+    assert_eq!((l.stroke.weight, l.strokes.clone()), (4.0, vec![Paint::solid(Color::from_rgb8_const(0x75, 0x75, 0x75))]));
     let pts = drawn(s, line);
     assert!(near(pts[0], Point::new(r.x1 + END_GAP, r.center().y)), "{pts:?}");
     assert!(near(*pts.last().unwrap(), Point::new(b.x0 - END_GAP, b.center().y)), "{pts:?}");

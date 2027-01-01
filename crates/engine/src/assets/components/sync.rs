@@ -716,7 +716,8 @@ fn keep_laid_out(doc: &Document, orig: &Node, o: &Node, n: &mut Node) {
     }
     // Only layers whose shape is their box (a vector's points scale with it).
     let boxed = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Text(_) | NodeKind::Rectangle | NodeKind::Ellipse { .. });
-    let derived = |s: Sizing| boxed && ((s == Sizing::Hug && n.layout.is_some()) || (s == Sizing::Fill && flows));
+    let stacks = n.layout.is_some();
+    let derived = |s: Sizing| boxed && ((s == Sizing::Hug && stacks) || (s == Sizing::Fill && flows));
     if derived(n.child_layout.sizing_h) {
         n.width = o.width;
     }

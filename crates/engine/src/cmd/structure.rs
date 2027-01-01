@@ -149,7 +149,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 .ok_or_else(|| bad("object.setThumbnail", "select a frame, or a section on a board"))?;
             clear_thumbnail(doc)?;
             let n = doc.get_mut(id)?;
-            n.plugin_data.insert("figcraft.thumbnail".into(), format!("{:032x}", n.guid.0));
+            let token = format!("{:032x}", n.guid.0);
+            n.plugin_data.insert("figcraft.thumbnail".into(), token);
             ok()
         }),
         spec!(
@@ -887,10 +888,10 @@ fn clear_outlined_strokes(fill: &mut Node) -> bool {
     if !network.has_segment_strokes() {
         return false;
     }
-    fill.styles.stroke = None;
     for edge in &mut network.segments {
         edge.stroke = None;
     }
+    fill.styles.stroke = None;
     // A live first-paint binding would otherwise recreate the cleared stroke.
     super::lists::remap_list_bindings(fill, super::lists::BoundList::Strokes, |_| None);
     true
@@ -926,9 +927,10 @@ fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<
 /// Blur endpoints are fractions of the old box. Map them through the
 /// old layer's transform relative to the new outline or its group.
 fn remap_outline_blur(target: &mut Node, xf: Affine, width: f64, height: f64) {
+    let (target_width, target_height) = (target.width.max(1e-12), target.height.max(1e-12));
     let into_target = |(x, y): (f64, f64)| {
         let p = xf * figcraft_geom::Point::new(x * width, y * height);
-        (p.x / target.width.max(1e-12), p.y / target.height.max(1e-12))
+        (p.x / target_width, p.y / target_height)
     };
     for effect in &mut target.effects {
         use figcraft_doc::EffectKind;
@@ -954,8 +956,8 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
                     Ok(r) => {
                         if let Some(v) = id_of(&r["id"]) {
                             let o = s.doc_mut()?.get_mut(v)?;
-                            (o.styles.fill, o.styles.effect) = (n.styles.fill, n.styles.effect);
-                            (o.constraints, o.child_layout, o.visible, o.locked) = (n.constraints, n.child_layout, n.visible, n.locked);
+                            (o.styles.fill, o.styles.effect) = (n.styles.fill.clone(), n.styles.effect.clone());
+                            (o.constraints, o.child_layout, o.visible, o.locked) = (n.constraints, n.child_layout.clone(), n.visible, n.locked);
                             out.push(v);
                         }
                     }
@@ -975,7 +977,7 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         // The stroke's paints (and its colour style) fill the outline.
         v.fills = n.strokes.clone();
         v.strokes.clear();
-        v.styles.fill = n.styles.stroke;
+        v.styles.fill = n.styles.stroke.clone();
         let segmented = matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes());
         if segmented {
             // Regions with their own colour keep it. The rest inherit these
@@ -1003,11 +1005,11 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         // Standing in for the layer, the outline keeps how it is drawn and placed.
-        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects, n.styles.effect);
-        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout, n.visible, n.locked);
+        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects.clone(), n.styles.effect.clone());
+        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout.clone(), n.visible, n.locked);
         if segmented {
-            v.var_modes = n.var_modes;
-            v.bound.extend(n.bound.into_iter().filter(|(key, _)| composite_binding(key)));
+            v.var_modes = n.var_modes.clone();
+            v.bound.extend(n.bound.iter().filter(|(key, _)| composite_binding(key)).map(|(key, var)| (key.clone(), var.clone())));
             // Both layers have the same parent and rotation. Only their
             // local origins differ, even for a singular parent transform.
             remap_outline_blur(&mut v, Affine::translate((-bb.x0, -bb.y0)), n.width, n.height);

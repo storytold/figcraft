@@ -1082,7 +1082,7 @@ fn auto_layout_instances_follow_their_main() {
     ex(&mut s, "node.set", json!({"id": chip, "props": {"gap": 10}}));
     assert_eq!(node(&s, i).width, 2.0 + 20.0 + 10.0 + 20.0 + 2.0, "the hug follows the main's gap and the instance's padding");
     ex(&mut s, "node.set", json!({"id": chip, "props": {"layout": "vertical"}}));
-    let l = node(&s, i).layout.unwrap();
+    let l = node(&s, i).layout.clone().unwrap();
     assert_eq!((l.mode, l.padding, l.gap), (LayoutMode::Vertical, [2.0; 4], 10.0));
     assert_eq!((node(&s, i).width, node(&s, i).height), (24.0, 2.0 + 20.0 + 10.0 + 20.0 + 2.0));
     // The direction is the main's: refused on the instance.

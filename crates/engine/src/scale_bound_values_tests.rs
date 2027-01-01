@@ -18,7 +18,7 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 fn gap(s: &Session, id: NodeId) -> f64 {
-    node(s, id).layout.map(|l| l.gap).unwrap_or(f64::NAN)
+    node(s, id).layout.clone().map(|l| l.gap).unwrap_or(f64::NAN)
 }
 
 /// Variables Gap = 8 (Dark 12) and Round = 4; a 56 x 24 horizontal auto layout frame holding two

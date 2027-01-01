@@ -1207,7 +1207,8 @@ fn localize(
         _ => {}
     }
     if let Some(styles) = styles {
-        for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
+        let refs = &mut n.styles;
+        for r in [&mut refs.fill, &mut refs.stroke, &mut refs.effect, &mut refs.grid, &mut refs.text] {
             *r = r.take().and_then(|s| styles.get(&s).cloned());
         }
         if let NodeKind::Text(t) = &mut n.kind {

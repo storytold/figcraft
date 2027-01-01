@@ -441,7 +441,8 @@ fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]
             to(t);
         }
     }
-    for p in n.fills.iter_mut().chain(n.strokes.iter_mut()) {
+    let (fills, strokes) = n.paint_lists_mut();
+    for p in fills.iter_mut().chain(strokes) {
         rename_pattern(&mut p.kind, map);
     }
     match n.board.as_mut() {

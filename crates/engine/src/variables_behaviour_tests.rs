@@ -339,7 +339,7 @@ fn auto_layout_bindings_go_with_the_auto_layout() {
     run(&mut s, "variable.bind", json!({"ids": [f], "field": "gap", "variable": "g"}));
     assert!(node(&s, f).layout.is_none(), "binding gap adds no auto layout");
     run(&mut s, "layout.add", json!({"ids": [f]}));
-    assert_eq!(node(&s, f).layout.map(|l| l.gap), Some(12.0), "the waiting binding applies to the new auto layout");
+    assert_eq!(node(&s, f).layout.clone().map(|l| l.gap), Some(12.0), "the waiting binding applies to the new auto layout");
 }
 
 #[test]

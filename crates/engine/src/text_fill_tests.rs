@@ -97,7 +97,7 @@ fn range_fill_sets_and_clears() {
     let fill_at = |s: &Session, i: usize| {
         let n = s.doc().unwrap().node(t).unwrap().clone();
         let tx = n.kind.text().unwrap().clone();
-        tx.style_at(i).fills.clone().unwrap_or(n.fills).first().and_then(|p| p.solid_color()).map(|c| c.to_hex())
+        tx.style_at(i).fills.clone().unwrap_or(n.fills.clone()).first().and_then(|p| p.solid_color()).map(|c| c.to_hex())
     };
     assert_eq!(fill_at(&s, 7), Some("0D99FF".into()));
     assert_ne!(fill_at(&s, 1), Some("0D99FF".into()));

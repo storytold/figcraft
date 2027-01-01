@@ -13,7 +13,7 @@ use crate::tools::{PointerEvent, PointerKind, ToolId};
 
 /// What sticker `k` sits on.
 fn on(s: &Session, k: NodeId) -> Option<NodeId> {
-    match node(s, k).board {
+    match node(s, k).board.clone() {
         Some(BoardItem::Sticker { on, .. }) => on,
         other => panic!("not a sticker: {other:?}"),
     }

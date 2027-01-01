@@ -101,7 +101,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     let n = doc.get_mut(nid)?;
                     n.map_region_links(|x| (x != sid).then(|| x.to_string()), |v| Some(v.to_string()));
                     n.motion.map_clip_styles(|x| (x != sid).then(|| x.to_string()));
-                    for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
+                    let refs = &mut n.styles;
+                    for r in [&mut refs.fill, &mut refs.stroke, &mut refs.effect, &mut refs.grid, &mut refs.text] {
                         if r.as_deref() == Some(sid.as_str()) {
                             *r = None;
                         }
@@ -1057,7 +1058,8 @@ pub fn sync_list_styles(doc: &mut Document, before: &Document, ids: &[NodeId]) {
             continue;
         }
         let Ok(n) = doc.get_mut(id) else { continue };
-        for (gone, r) in [(fill, &mut n.styles.fill), (stroke, &mut n.styles.stroke), (effect, &mut n.styles.effect), (grid, &mut n.styles.grid)] {
+        let refs = &mut n.styles;
+        for (gone, r) in [(fill, &mut refs.fill), (stroke, &mut refs.stroke), (effect, &mut refs.effect), (grid, &mut refs.grid)] {
             if gone {
                 *r = None;
             }
@@ -1177,11 +1179,11 @@ pub(crate) fn bind_variable(cmd: &str, doc: &mut Document, ids: &[NodeId], field
         match vid {
             Some(v) => {
                 if prev.as_deref() != Some(v) {
-                    rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, true);
+                    rebind_layer_paint_alpha(n, field, true);
                 }
                 n.bound.insert(field.to_string(), v.to_string());
             }
-            None if had => rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false),
+            None if had => rebind_layer_paint_alpha(n, field, false),
             None => {}
         }
     }
@@ -1223,6 +1225,12 @@ pub(crate) fn rebind_paint_alpha(fills: &mut [Paint], strokes: &mut [Paint], fie
         }
         color.a = 1.0;
     }
+}
+
+/// [`rebind_paint_alpha`] on a layer's own fills and strokes.
+pub(crate) fn rebind_layer_paint_alpha(n: &mut Node, field: &str, bind: bool) {
+    let (fills, strokes) = n.paint_lists_mut();
+    rebind_paint_alpha(fills, strokes, field, bind);
 }
 
 /// Drop the bindings of vector region `region` whose variable `gone` says, its paints keeping the

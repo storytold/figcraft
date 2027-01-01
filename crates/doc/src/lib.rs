@@ -1205,7 +1205,8 @@ impl Document {
                     pt.source = m.0;
                 }
             };
-            c.fills.iter_mut().chain(c.strokes.iter_mut()).for_each(remap);
+            let (fills, strokes) = c.paint_lists_mut();
+            fills.iter_mut().chain(strokes).for_each(remap);
             // A vector's regions and a text's styles are shared with the layer copied: only
             // written (and so unshared) when one of their paints tiles a copied layer.
             if c.own_paints().any(|p| matches!(&p.kind, figcraft_color::PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source)))) {

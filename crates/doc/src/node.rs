@@ -929,6 +929,11 @@ impl Node {
         self.fills.iter().chain(&self.strokes).chain(self.own_paints())
     }
 
+    /// The layer's fills and strokes, both to write (in that order).
+    pub fn paint_lists_mut(&mut self) -> (&mut Vec<Paint>, &mut Vec<Paint>) {
+        (&mut self.fills, &mut self.strokes)
+    }
+
     /// This main component's or set's documentation link (empty when it has none).
     pub fn docs_url(&self) -> &str {
         self.docs_url.as_deref().map_or("", String::as_str)

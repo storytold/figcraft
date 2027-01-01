@@ -47,7 +47,7 @@ fn cut(s: &Session, sh: NodeId) -> bool {
 }
 
 fn set_height(s: &Session, id: NodeId) -> Option<f64> {
-    match node(s, id).board {
+    match node(s, id).board.clone() {
         Some(BoardItem::Shape { fit, .. }) => fit.set_height,
         other => panic!("not a shape: {other:?}"),
     }
@@ -313,7 +313,7 @@ fn a_shape_saved_before_heights_were_kept_loads_as_tall_as_it_is() {
     let mut s = board();
     let (sh, text) = shape(&mut s, "rectangle");
     fill(&mut s, text);
-    let saved = serde_json::to_value(node(&s, sh).board).unwrap();
+    let saved = serde_json::to_value(node(&s, sh).board.clone()).unwrap();
     assert_eq!(saved["fit"]["setHeight"], json!(80.0));
 }
 
