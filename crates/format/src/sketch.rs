@@ -102,6 +102,11 @@ fn import_parts(
     if archive.document.get("colorSpace").and_then(Value::as_i64) == Some(2) {
         doc.color_profile = figcraft_doc::color::ColorProfile::DisplayP3;
     }
+    for p in doc.pages.clone() {
+        if let Some(figcraft_doc::NodeKind::Page { system_drawing, .. }) = doc.node_mut(p).map(|n| &mut n.kind) {
+            *system_drawing = true;
+        }
+    }
     warnings.extend(more);
     Ok((doc, warnings))
 }
