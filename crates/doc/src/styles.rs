@@ -578,18 +578,12 @@ impl Variables {
         for var in &self.variables {
             let Some(coll) = self.collection_by_id(&var.collection) else { continue };
             if coll.modes.iter().any(|m| {
-                let Some(val) = var.value_or_first(&m.id).filter(|v| v.type_of().is_none()) else { return false };
-                let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
-                if !self.reaches_calc(val, &modes).0 {
-                    return false;
-                }
-                let Some(shown) = self.resolve(&var.id, &modes) else { return true };
-                // A target in another collection is exported with this collection in its default
-                // mode. If that loses a result, write the alias as a value in every source mode.
-                let VariableValue::Alias(target) = val else { return false };
-                coll.default_mode() != Some(&m.id)
-                    && self.get_by_id(target).is_some_and(|t| t.collection != var.collection)
-                    && self.resolve(target, &BTreeMap::new()) != Some(shown)
+                var.value_or_first(&m.id).is_some_and(|v| {
+                    v.type_of().is_none() && {
+                        let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
+                        self.reaches_calc(v, &modes).0 && self.resolve(&var.id, &modes).is_none()
+                    }
+                })
             }) {
                 out.insert(var.id.as_str());
             }
@@ -713,18 +707,42 @@ impl Variables {
 /// Values as an export that leaves out what resolves to nothing writes them ([`Variables::flattener`]).
 pub struct Flattener<'v> {
     vars: &'v Variables,
-    /// Calculations missing a result, aliases whose target would lose a mode's result, and
-    /// every alias that leads to one.
+    /// Calculations that resolve to nothing in some mode of their collection, and every alias
+    /// that leads to one.
     unreferenceable: BTreeSet<&'v str>,
 }
 
 impl Flattener<'_> {
+    /// Whether `var`'s cross-collection alias to `target` reaches a calculation whose evaluated
+    /// result in a non-default mode of `var`'s collection differs from `target`'s own default
+    /// export value. Only those matching alias values flatten, so upstream aliases to `var` and
+    /// unrelated plain aliases in other modes of `var` stay intact.
+    fn loses_source_mode(&self, var: &Variable, target: &str) -> bool {
+        let Some(coll) = self.vars.collection_by_id(&var.collection) else { return false };
+        if self.vars.get_by_id(target).is_none_or(|t| t.collection == var.collection) {
+            return false;
+        }
+        let default_target = self.vars.resolve(target, &BTreeMap::new());
+        coll.modes.iter().any(|m| {
+            if coll.default_mode() == Some(&m.id) {
+                return false;
+            }
+            let Some(v) = var.value_or_first(&m.id) else { return false };
+            let VariableValue::Alias(t) = v else { return false };
+            if t != target {
+                return false;
+            }
+            let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
+            self.vars.reaches_calc(v, &modes).0 && self.vars.resolve(&var.id, &modes) != default_target
+        })
+    }
+
     fn value_with(&self, var: &Variable, mode: &str, val: &VariableValue, exported: Option<&BTreeSet<&str>>) -> Option<VariableValue> {
         match self.vars.flattened(var, mode, val)? {
             VariableValue::Alias(target)
-                if self.unreferenceable.contains(var.id.as_str())
-                    || self.unreferenceable.contains(target.as_str())
-                    || exported.is_some_and(|cols| self.vars.get_by_id(&target).is_none_or(|t| !cols.contains(t.collection.as_str()))) =>
+                if self.unreferenceable.contains(target.as_str())
+                    || exported.is_some_and(|cols| self.vars.get_by_id(&target).is_none_or(|t| !cols.contains(t.collection.as_str())))
+                    || self.loses_source_mode(var, &target) =>
             {
                 self.vars.resolve(&var.id, &BTreeMap::from([(var.collection.clone(), mode.to_string())]))
             }
