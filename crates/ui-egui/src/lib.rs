@@ -895,6 +895,7 @@ pub struct UiState {
     /// ([`pending_open::pending_opens`]), and the frames it has been drawn.
     pub pending_opens: Vec<pending_open::PendingOpen>,
     pub pending_open_frames: u8,
+    pub(crate) drop_rows: pending_open::DropRows,
     /// The latest successful file import's summary and compatibility notes.
     pub import_report: Option<import_report::Report>,
     pub(crate) fig_import_retries: std::collections::VecDeque<import_report::FigRetry>,
@@ -1141,6 +1142,7 @@ impl Default for UiState {
             last_error: None,
             pending_opens: Vec::new(),
             pending_open_frames: 0,
+            drop_rows: Default::default(),
             import_report: None,
             fig_import_retries: Default::default(),
             font_checks: Vec::new(),

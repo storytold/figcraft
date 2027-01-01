@@ -299,7 +299,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 pub(crate) struct FigRetry {
-    pending: crate::pending_open::PendingOpen,
+    pub(crate) pending: crate::pending_open::PendingOpen,
     partial: bool,
     // None until first draw, then the widget that had focus before the modal, if any.
     previous_focus: Option<Option<egui::Id>>,
@@ -312,8 +312,8 @@ pub(crate) fn offer_retry(app: &mut FigApp, command: &str, mut params: Value, pa
     let Some(source) = params.get("path").or_else(|| params.get("name")).and_then(Value::as_str) else { return false };
     let label = std::path::Path::new(source).file_name().and_then(|n| n.to_str()).unwrap_or(source).chars().take(512).collect();
     let (command, target) = if command == "file.import" && !partial {
-        let Ok(ds) = app.session.ds() else { return false };
-        ("file.import", Some(crate::pending_open::ImportTarget { uid: ds.uid, page: ds.page, name: ds.doc.name.clone() }))
+        let Some(target) = crate::pending_open::ImportTarget::shown(app) else { return false };
+        ("file.import", Some(target))
     } else {
         // A new tab keeps the existing partial result, including any edits and appended pages.
         params = if params.get("path").is_some() {

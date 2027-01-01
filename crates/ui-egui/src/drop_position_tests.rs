@@ -16,8 +16,8 @@ fn png() -> Vec<u8> {
 }
 
 /// Drops a file on the window with `events` in the same frame, then lets the import run.
-/// The imported layer's page position.
-fn drop_file(u: &mut Ui, name: &str, bytes: Vec<u8>, events: Vec<Event>) -> (f64, f64) {
+/// The imported layer's box on the page.
+fn drop_file(u: &mut Ui, name: &str, bytes: Vec<u8>, events: Vec<Event>) -> figcraft_geom::Rect {
     let file = std::sync::Arc::new(DroppedBytes(std::path::Path::new("figcraft-drop-position").join(name), bytes)) as egui::DroppedFileHandle;
     u.frame_raw(RawInput { events, dropped_files: vec![file], ..Default::default() });
     for _ in 0..4 {
@@ -26,23 +26,31 @@ fn drop_file(u: &mut Ui, name: &str, bytes: Vec<u8>, events: Vec<Event>) -> (f64
     let doc = u.app.session.doc().unwrap();
     let page = doc.node(u.app.session.page().unwrap()).unwrap();
     let id = *page.children.last().expect("the file is imported");
-    let b = doc.world_bounds(id).unwrap();
-    (b.x0, b.y0)
+    doc.world_bounds(id).unwrap()
 }
 
-#[test]
-fn a_file_dropped_with_no_pointer_position_lands_in_the_middle_of_the_view() {
-    let mut u = Ui::new(Session::new());
-    u.app.session.ds_mut().unwrap().view.cx = 5000.0;
-    u.app.session.ds_mut().unwrap().view.cy = 3000.0;
-    u.frame(vec![Event::PointerGone]);
-    let middle = u.app.to_page(u.app.canvas.rect.center());
-    assert_eq!(drop_file(&mut u, "Photo.png", png(), vec![]), (middle.x.round(), middle.y.round()), "not at the page's 0, 0, out of view");
+const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>"#;
 
-    // With the pointer over the canvas, the file lands under it.
-    let at = u.app.canvas.rect.min + egui::vec2(100.0, 80.0);
-    let under = u.app.to_page(at);
-    assert_eq!(drop_file(&mut u, "Photo.png", png(), vec![Event::PointerMoved(at)]), (under.x.round(), under.y.round()));
+#[test]
+fn a_dropped_file_is_centred_under_the_pointer_or_in_the_view() {
+    for zoom in [1.0, 128.0] {
+        for (name, bytes) in [("Photo.png", png()), ("Mark.svg", SVG.to_vec())] {
+            let mut u = Ui::new(Session::new());
+            let view = &mut u.app.session.ds_mut().unwrap().view;
+            (view.cx, view.cy, view.zoom) = (5000.3, 3000.4, zoom);
+            u.frame(vec![Event::PointerGone]);
+            let middle = u.app.to_page(u.app.canvas.rect.center());
+            let at = drop_file(&mut u, name, bytes.clone(), vec![]).center();
+            assert!(at.distance(middle) * zoom < 1.0, "{name} at {zoom}: at {at:?}, not in the middle of the view, {middle:?}");
+
+            // With the pointer over the canvas, the file lands under it.
+            let pointer = u.app.canvas.rect.min + egui::vec2(100.0, 80.0);
+            let under = u.app.to_page(pointer);
+            let at = drop_file(&mut u, name, bytes, vec![Event::PointerMoved(pointer)]).center();
+            assert_eq!(u.app.session.ds().unwrap().view.zoom, zoom);
+            assert!(at.distance(under) * zoom < 1.0, "{name} at {zoom}: at {at:?}, not under the pointer, {under:?}");
+        }
+    }
 }
 
 #[test]
@@ -54,6 +62,6 @@ fn csv_dropped_on_a_board_lands_at_the_pointer_and_reports_truncation() {
     let pos = u.app.to_page(at);
     let csv = vec!["cell"; figcraft_engine::board_table::MAX_COLUMNS + 1].join(",");
     let position = drop_file(&mut u, "example.csv", csv.into_bytes(), vec![Event::PointerMoved(at)]);
-    assert_eq!(position, (pos.x, pos.y));
+    assert_eq!((position.x0, position.y0), (pos.x, pos.y));
     assert!(u.app.ui.import_report.is_some(), "the extra column is reported");
 }

@@ -81,8 +81,8 @@ pub struct Prefs {
     /// Placed and pasted SVG artwork comes in as a group fitted to its layers instead of a frame
     /// (`pref.importAssetsAsGroups`, off by default).
     pub import_assets_as_groups: bool,
-    /// Imported images and SVGs come in at their own size on the screen, whatever the zoom, instead
-    /// of on the canvas (`pref.importAssetsAtZoom`, off by default).
+    /// Imported images and SVGs come in at their own size on the screen, whatever the zoom, or
+    /// smaller to fit in the view (`pref.importAssetsAtZoom`, off by default).
     pub import_assets_at_zoom: bool,
     pub show_new_masks: bool,
     pub rename_duplicates: bool,

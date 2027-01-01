@@ -1770,8 +1770,12 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   the wheel (#286).
 - `pref.importAssetsAsGroups {on?}` toggles importing SVG artwork as groups. It defaults to off.
 - `pref.importAssetsAtZoom {on?}`: images and SVGs added with `file.import` (dropped, pasted or
-  placed with a click in the window) and SVGs pasted to replace a layer take their own size on the screen at the current zoom instead
-  of on the canvas: a 200 px image is 400 px wide on the canvas at 50%. A given `width`, `drag` or
+  placed with a click in the window) and SVGs pasted to replace a layer take their own size on the screen at the current zoom (for a drop, the zoom when it was dropped) instead
+  of on the canvas: a 200 px image is 400 px wide on the canvas at 50%. One that would take more than
+  two thirds of the view's width or height is scaled down to that. One that `file.import` puts near the edge
+  of the view is scaled down further so that all of it shows, but not below a tenth of the view. With `room: [w, h]`
+  in canvas units, `file.import` fits such a file in that box instead of the room around its point; two thirds of
+  the view stays the most. A given `width`, `drag` or
   `target` wins, and `image.place` never scales. Off by default (#4286).
 - `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
@@ -2523,8 +2527,9 @@ everything; File ▸ Export says so in a toast and lists the limits in the expor
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
 {path | data + name, x?, y?, center?}}` adds it to the current page as a frame by default. The SVG viewport
-has its top-left at `x, y`, or is centred there with `center: true`, as pasting does. With `pref.importAssetsAsGroups`
-on, the returned layer is a group fitted to the imported artwork. An SVG with no imported layers
+has its top-left at `x, y`, or is centred there with `center: true`. Without `x` and `y` it is centred in the view, as
+pasting does; images follow the same rules. With `pref.importAssetsAsGroups`
+on, the returned layer is a group fitted to the imported artwork, and the group is what is placed. An SVG with no imported layers
 keeps its frame. It comes in editable: groups named from
 their `id`, transforms baked into the layers, `<rect>`/`<circle>`/`<ellipse>`/`<line>` (and paths
 tracing those outlines) as rectangles with their corner radius, ellipses and lines, everything else

@@ -644,7 +644,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "pref.importAssetsAtZoom",
             "Scale imported assets to the zoom level",
-            "{on?}  images and SVGs that `file.import` adds, and an `svg` given to `edit.pasteReplace`, take their own size on the screen at the current zoom, so at 50% they are twice as large on the canvas; a given `width`, `drag` or `target` wins; off by default → {on}",
+            "{on?}  images and SVGs that `file.import` adds, and an `svg` given to `edit.pasteReplace`, take their own size on the screen at the current zoom, so at 50% they are twice as large on the canvas, or smaller to fit two thirds of the view; one that `file.import` puts near the edge of the view gets smaller still to show whole, but not below a tenth of the view; a given `width`, `drag` or `target` wins; off by default → {on}",
             false,
             |s, p| kept_bool_pref(s, p, "pref.importAssetsAtZoom", |x| &mut x.import_assets_at_zoom)
         ),
