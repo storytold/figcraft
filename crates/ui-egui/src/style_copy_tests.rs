@@ -327,7 +327,9 @@ fn a_style_is_copied_from_its_row_with_the_keyboard() {
     assert!(clip.borrow().as_deref().is_some_and(|t| t.starts_with(crate::widgets::style_picker::STYLE_CLIP)));
     assert_eq!(clip.borrow().as_deref(), Some(shortcut_copy.as_str()), "shortcut and menu copy the same definition");
     to_region(&mut u, crate::a11y::Region::Canvas);
-    press(&mut u, egui::Key::Tab, Modifiers::CTRL | Modifiers::COMMAND);
+    let ctrl =
+        if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { Modifiers::CTRL } else { Modifiers::CTRL | Modifiers::COMMAND };
+    press(&mut u, egui::Key::Tab, ctrl);
     assert_eq!(u.app.session.doc().unwrap().name, "Target");
     paste(&mut u, &clip);
     assert_eq!(styles(&u).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Elevation"]);
