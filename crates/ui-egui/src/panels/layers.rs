@@ -720,11 +720,17 @@ pub(crate) fn delete_page(app: &mut FigApp, page: NodeId) {
     }
 }
 
+/// Vertical chrome between the Pages list and the Layers list: the padded `pages_edge` divider band
+/// (`SECTION_PAD_BOTTOM + 4 + 1 + SECTION_PAD`), the `Layers` header (`SECTION_HEADER_H`), and the
+/// `4 pt` gap before the first layer row.
+pub(crate) const PAGES_TO_LAYERS_CHROME: f32 =
+    crate::widgets::SECTION_PAD_BOTTOM + 4.0 + 1.0 + crate::widgets::SECTION_PAD + crate::widgets::SECTION_HEADER_H + 4.0;
+
 /// The pages list's height in a panel with `avail` below the Pages header: the height asked for
 /// (by default 40% of it), at least three rows, and leaving the layers their header and three rows.
 pub(crate) fn pages_list_height(asked: Option<f32>, avail: f32) -> f32 {
     let least = 3.0 * ROW;
-    let most = (avail - 40.0 - 3.0 * ROW).max(least);
+    let most = (avail - PAGES_TO_LAYERS_CHROME - 3.0 * ROW).max(least);
     asked.filter(|h| h.is_finite()).unwrap_or(avail * 0.4).clamp(least, most)
 }
 

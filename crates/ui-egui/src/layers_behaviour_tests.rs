@@ -905,12 +905,12 @@ fn dragging_up_the_line_under_a_short_pages_list_shrinks_it_at_once() {
 
 #[test]
 fn the_pages_list_keeps_three_rows_and_leaves_the_layers_room() {
-    use crate::layers::{ROW, pages_list_height};
+    use crate::layers::{PAGES_TO_LAYERS_CHROME, ROW, pages_list_height};
     // The default: 40% of the panel.
     assert_eq!(pages_list_height(None, 800.0), 320.0);
     // Dragged short or tall, it stays within three rows and the room the layers need.
     assert_eq!(pages_list_height(Some(0.0), 800.0), 3.0 * ROW);
-    assert_eq!(pages_list_height(Some(5000.0), 800.0), 800.0 - 40.0 - 3.0 * ROW);
+    assert_eq!(pages_list_height(Some(5000.0), 800.0), 800.0 - PAGES_TO_LAYERS_CHROME - 3.0 * ROW);
     assert_eq!(pages_list_height(Some(f32::NAN), 800.0), 320.0);
     // A panel too short for both keeps the three rows.
     assert_eq!(pages_list_height(Some(500.0), 100.0), 3.0 * ROW);
