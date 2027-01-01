@@ -20,7 +20,7 @@ fn snippet_preview(text: &str, max_bytes: usize) -> Cow<'_, str> {
 /// variable it comes from. Clicking a row copies its value.
 pub(crate) fn inspect_section(app: &mut FigApp, ui: &mut Ui, s: &figcraft_engine::devinspect::Section) {
     let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let rtl = widgets::rtl(ui);
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
@@ -106,7 +106,7 @@ const ASSET_THUMB: f32 = 40.0;
 /// export settings.
 fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcraft_engine::devinspect::Asset]) {
     let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let export_all = [(Icon::Export, tr("Export all"))];
     let all = widgets::section_header(ui, tr("Assets"), if assets.is_empty() { &[] } else { &export_all }, false).is_some();
     if assets.is_empty() {
@@ -334,7 +334,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     // A component's (or an instance's main component's) description and documentation link.
     let (description, url) = crate::component_panel::localized_component_docs(&doc, first);
     if !(description.is_empty() && url.is_empty()) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         widgets::section_header(ui, tr("Component documentation"), &[], false);
         crate::component_panel::docs_ui(app, ui, &description, &url);
     }
@@ -370,7 +370,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     let label = plugin.as_ref().map_or(lang.label(), |(_, label)| label.as_str());
     let played = if plugin.is_none() { crate::dev_mode::playground_section(app, ui, &doc, first, lang) } else { None };
     let generated = plugin.as_ref().and_then(|(id, _)| crate::dev_mode::plugin_code(app, ui.ctx(), first, id));
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let actions = [(Icon::Export, tr("Copy"))];
     let copy =
         widgets::section_header(ui, tr("Code"), if plugin.is_none() || matches!(generated, Some(Ok(_))) { &actions } else { &[] }, false).is_some();

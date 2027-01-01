@@ -184,7 +184,6 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
             });
         });
     }
-    ui.add_space(8.0);
 }
 
 /// The variable modes of the selected frames (sections, components, instances): a row per
@@ -271,7 +270,6 @@ fn mode_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], o
             });
         });
     }
-    ui.add_space(8.0);
     true
 }
 

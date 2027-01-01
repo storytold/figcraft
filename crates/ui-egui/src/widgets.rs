@@ -21,6 +21,15 @@ pub mod video_fill;
 pub const ROW_H: f32 = 32.0;
 pub const FIELD_H: f32 = 24.0;
 pub const PAD: f32 = 16.0;
+/// Vertical padding below a section divider: `12 pt` plus the `~4 pt` above an `11 pt` title
+/// inside [`SECTION_HEADER_H`] (`16 pt`) puts the title `16 pt` below the rule.
+pub const SECTION_PAD: f32 = 12.0;
+/// Vertical padding above a section divider after populated content: `12 pt` plus a `32 pt` row's
+/// `4 pt` bottom inset puts the last `24 pt` field `16 pt` above the rule, matching the `16 pt` top.
+pub const SECTION_PAD_BOTTOM: f32 = 12.0;
+/// Height of a panel section header band: `16 pt` leaves `~4 pt` below the title so a `32 pt` row
+/// (`4 pt` top inset) or `13 pt` sublabel sits `8 pt` below the title.
+pub const SECTION_HEADER_H: f32 = 16.0;
 /// A section's right margin: 8. The panel's grid is `16 | 88 | 8 | 88 | 8 | 24 | 8`: a 240 pt
 /// panel, its content 16 in from the left and 8 from the right, two 88 pt columns, an 8 pt gutter
 /// between them and 8 + 24 + 8 for the buttons at a row's end. FigCraft's own: the columns are
@@ -1783,14 +1792,14 @@ pub fn section_header_resp(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], d
     let t = Tokens::get(ui.ctx());
     let rtl = rtl(ui);
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, SECTION_HEADER_H), Sense::click());
     // Only an empty section's header acts as its `+` button; elsewhere it is a right-click target
     // alone, so it keeps the normal cursor.
     if resp.hovered() && !dim {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
     }
     ui.painter().text(
-        pos2(flip_x(rtl, rect, rect.min.x + PAD), rect.center().y),
+        pos2(flip_x(rtl, rect, rect.min.x + PAD), rect.center().y - 0.5),
         if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
         title,
         semibold(11.0),
@@ -1814,7 +1823,20 @@ pub fn section_header_resp(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], d
     if out.is_none() && dim && resp.clicked() {
         out = buttons.iter().position(|(icon, _)| *icon == Icon::Plus);
     }
+    mark_section_header(ui, rect.max.y);
     (out, resp)
+}
+
+fn section_header_bottom_id(ui: &Ui) -> Id {
+    Id::unique("figcraft_section_header_bottom").with(ui.layer_id())
+}
+
+/// Record a custom header's bottom y so the next [`section_separator`] can tell whether the
+/// section stayed empty (centered `8 pt` bottom) or had rows below it (`12 pt` bottom to match
+/// the `16 pt` optical top margin).
+pub fn mark_section_header(ui: &mut Ui, bottom_y: f32) {
+    let id = section_header_bottom_id(ui);
+    ui.data_mut(|d| d.insert_temp(id, bottom_y));
 }
 
 /// Runs `add` as the group of buttons at a row's right end: two 24 pt buttons 4 pt apart, the last
@@ -1919,6 +1941,27 @@ pub fn separator(ui: &mut Ui) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
     ui.painter().line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, t.border));
+}
+
+/// A panel section divider: [`SECTION_PAD`] (`8 pt`) above the `1 pt` rule after an empty header
+/// (keeping empty sections `40 pt` centered), or [`SECTION_PAD_BOTTOM`] (`12 pt`) after populated
+/// content (so a `32 pt` row's `4 pt` inset + `12 pt` = `16 pt`, matching the `16 pt` optical top
+/// above the next section's title), and [`SECTION_PAD`] (`8 pt`) below the rule.
+pub fn section_separator(ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let id = section_header_bottom_id(ui);
+    let empty = ui
+        .data_mut(|d| {
+            let prev = d.get_temp::<f32>(id);
+            d.remove::<f32>(id);
+            prev
+        })
+        .is_some_and(|y| ui.cursor().top() <= y + 0.5);
+    let above = if empty { SECTION_PAD + 2.0 } else { SECTION_PAD_BOTTOM };
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, above + 1.0 + SECTION_PAD), Sense::hover());
+    let y = rect.min.y + above + 0.5;
+    ui.painter().line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.0, t.border));
 }
 
 /// Paint a checkerboard (transparency) in `rect`.
@@ -2435,7 +2478,7 @@ pub fn note(ui: &mut Ui, text: &str, color: Color32) {
 pub fn sublabels(ui: &mut Ui, a: &str, b: Option<&str>) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, 12.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(w, 13.0), Sense::hover());
     let col = col_width(w);
     // Each label fits its column on one line (long translations end with an ellipsis, in full on hover).
     let a_w = if b.is_some() { col } else { w - PAD - PAD_RIGHT };

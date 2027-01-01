@@ -88,7 +88,7 @@ fn combine_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
 /// A component's description: a multi-line field, saved when it loses focus; and its documentation
 /// link, which the engine refuses unless it is a web link.
 fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, docs_url: &str) {
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::sublabels(ui, tr("Description"), None);
     if let Some(new) = widgets::multiline_field(ui, Id::unique(("comp_desc", id)), description, tr("Describe how and when to use this component"), 3)
     {
@@ -103,7 +103,6 @@ fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, 
         }
     });
     docs_link(app, ui, docs_url);
-    ui.add_space(8.0);
 }
 
 /// Opens a component's documentation link in the browser, through the platform's opener. It
@@ -227,7 +226,7 @@ fn type_icon(d: &PropDef) -> Icon {
 fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, name: &str, preferred: &[NodeId], only_preferred: bool) {
     let t = Tokens::get(ui.ctx());
     let comps = local_components(app, ui, doc);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     row(ui, 36.0, |ui| {
         ui.caption(egui::RichText::new(tr("Slot")).font(semibold(11.0)).color(t.text));
     });
@@ -326,7 +325,7 @@ fn name_width(ui: &Ui, default_w: f32, max: f32) -> f32 {
 /// edited on the set, which the section's button selects (#2346).
 fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &Node, set: NodeId) {
     let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if widgets::section_header(ui, tr("Current variant"), &[(Icon::ComponentSet, tr("Select component set"))], false) == Some(0) {
         app.run("select.set", json!({"ids": [set]}));
     }
@@ -457,7 +456,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     let defs = first.map(|c| prop_list(doc, c)).unwrap_or_default();
     let variants = if is_set { variant_options(doc, owner) } else { Vec::new() };
     let comps = local_components(app, ui, doc);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let existing: Vec<String> = defs.iter().map(|(k, _)| k.clone()).chain(variants.iter().map(|(k, _)| k.clone())).collect();
     let fresh = (1..).map(|k| format!("Property {k}")).find(|n| !existing.contains(n)).unwrap_or_else(|| "Property".into());
     let plus = header_with_plus(ui, tr("Properties"), tr("Create component property"));
@@ -876,7 +875,7 @@ fn bind_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     let t = Tokens::get(ui.ctx());
     let Some(comp) = owning_component(doc, n.id) else { return };
     let defs = prop_list(doc, comp);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     row(ui, 36.0, |ui| {
         ui.caption(egui::RichText::new(tr("Component property")).font(semibold(11.0)).color(t.text));
     });
@@ -1054,7 +1053,7 @@ fn overrides_ui(app: &mut FigApp, ui: &mut Ui, n: &Node) {
     if groups.is_empty() {
         return;
     }
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     row(ui, 36.0, |ui| {
         ui.caption(egui::RichText::new(tr("Overrides")).font(semibold(11.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1116,7 +1115,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     let comp_name = set.or(Some(*component)).and_then(|c| doc.node(c)).map(|c| c.name.clone()).unwrap_or_else(|| tr("Main component deleted").into());
     let comps = local_components(app, ui, doc);
     let nested = inside_instance(doc, id);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     row(ui, 36.0, |ui| {
         ui.caption(egui::RichText::new(if nested { tr("Nested instance") } else { tr("Instance") }).font(semibold(11.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1224,7 +1223,7 @@ fn instances_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     }
     let t = Tokens::get(ui.ctx());
     let comps = local_components(app, ui, doc);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     row(ui, 36.0, |ui| {
         ui.caption(egui::RichText::new(tr("Instance")).font(semibold(11.0)).color(t.text));
     });

@@ -30,6 +30,5 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) ->
     if let Some(new) = widgets::multiline_field(ui, field_id(id), source, tr("# Heading, - list item, ``` code"), rows) {
         app.run("node.set", json!({"id": id, "props": {"markdown": new}}));
     }
-    ui.add_space(8.0);
     true
 }

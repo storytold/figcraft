@@ -163,6 +163,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         .map(|m| m.branches.iter().map(|b| BranchRow { id: b.id.clone(), name: b.name.clone(), time: b.time, state: b.state }).collect())
         .unwrap_or_default();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(widgets::SECTION_PAD);
         if widgets::section_header(ui, tr("Branches"), &[(Icon::Plus, tr("Create branch"))], false).is_some() {
             action = Some(Action::NewBranch);
         }
