@@ -1,7 +1,5 @@
-use super::watchface_setup::{PreparedWatchface, SuggestionScope, WatchfaceSetup, hint, note};
+use super::watchface_setup::{PreparedWatchface, SuggestionScope, WatchfaceSetup, busy, hint, note};
 use crate::{FigApp, i18n::tr};
-use craft_ui::contract::{Props as _, Show as _};
-use craft_ui::display::{Spinner, SpinnerSize};
 use figcraft_engine::cmd::file::watchface_kit::{WatchfaceKitArchive, build_watchface_kit_bytes};
 use figcraft_engine::file_access::{self, Roots};
 use std::sync::{
@@ -281,7 +279,7 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
                 Phase::Running { .. } => {
                     let message = tr("Rendering both modes for all 1440 clock minutes. This may take several minutes.");
                     note(ui, message);
-                    Spinner::new().extent(SpinnerSize::Control).label(message).show(ui);
+                    busy(ui, message);
                     note(ui, tr("Closing this dialog abandons the result; rendering may continue until it completes."));
                 }
                 Phase::Ready { archive, .. } => {

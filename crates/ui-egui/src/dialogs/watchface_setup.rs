@@ -353,6 +353,19 @@ pub(super) fn note(ui: &mut egui::Ui, text: impl AsRef<str>) -> egui::Response {
     ui.add(crate::controls::Caption::new(text.as_ref()))
 }
 
+/// The busy mark beside a status message, named by that message. The message is on screen, so the
+/// mark itself carries no label: a labelled spinner would repeat it as a tooltip.
+pub(super) fn busy(ui: &mut egui::Ui, message: &str) {
+    use craft_ui::contract::{Props as _, Show as _};
+    use craft_ui::display::{Spinner, SpinnerSize};
+    let side = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        Spinner::new().extent(SpinnerSize::Control).id(response.id.with("arc")).show_at(ui, rect);
+    }
+    crate::a11y::progress(&response, message);
+}
+
 pub(super) fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add(crate::controls::Caption::new(egui::RichText::new(text).color(ui.visuals().weak_text_color())));
 }

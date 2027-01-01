@@ -1,9 +1,9 @@
 //! Native-only review transaction. The worker owns no UI, picker or document write access.
-use super::{DocState, PreparedWatchface, RawCells, SampleMode, SetupError, SuggestionScope, WatchfaceKitFace, WatchfaceSetup, hint, note, recheck};
+use super::{
+    DocState, PreparedWatchface, RawCells, SampleMode, SetupError, SuggestionScope, WatchfaceKitFace, WatchfaceSetup, busy, hint, note, recheck,
+};
 use crate::controls::EditorUi as _;
 use crate::i18n::tr;
-use craft_ui::contract::{Props as _, Show as _};
-use craft_ui::display::{Spinner, SpinnerSize};
 use figcraft_engine::cmd::file::watchface_kit::{
     WatchfaceKitError,
     suggestion::{Padding, Pending, Requests},
@@ -223,7 +223,7 @@ impl WatchfaceSetup {
         if self.suggesting() {
             ui.horizontal(|ui| {
                 let message = tr("Checking all 1,440 minutes in both modes…");
-                Spinner::new().extent(SpinnerSize::Control).label(message).show(ui);
+                busy(ui, message);
                 crate::a11y::announce(&note(ui, message), message);
                 if ui.action(tr("Cancel suggestion")).clicked() {
                     self.cancel_suggestion();
