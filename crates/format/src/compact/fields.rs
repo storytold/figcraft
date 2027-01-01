@@ -13,8 +13,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Repeat, Segment,
-    Shared, StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
+    ExportSetting, Guide, LAYER_BYTES, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeFields, NodeGuid, NodeKind,
+    Region, Repeat, Segment, Shared, StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
 use serde::de::MapAccess;
@@ -34,21 +34,22 @@ macro_rules! compact_mirror_fields {
             $( pub(super) $vfield: Option<$vty>, )*
         }
 
+        /// Write the fields that differ. One at the same address in both is in a part the two layers share.
         pub(super) fn serialize_mirror_diff_fields<S: SerializeMap>(
             map: &mut S,
             src: &Node,
             node: &Node,
         ) -> Result<(), S::Error> {
-            if !eq_vec_exact(&node.guides, &src.guides) {
+            if !std::ptr::eq(&node.guides, &src.guides) && !eq_vec_exact(&node.guides, &src.guides) {
                 map.serialize_entry("guides", &node.guides)?;
             }
             $(
-                if !$beq(&node.$bfield, &src.$bfield) {
+                if !std::ptr::eq(&node.$bfield, &src.$bfield) && !$beq(&node.$bfield, &src.$bfield) {
                     map.serialize_entry($bkey, &node.$bfield)?;
                 }
             )*
             $(
-                if !$veq(&node.$vfield, &src.$vfield) {
+                if !std::ptr::eq(&node.$vfield, &src.$vfield) && !$veq(&node.$vfield, &src.$vfield) {
                     map.serialize_entry($vkey, &node.$vfield)?;
                 }
             )*
@@ -163,7 +164,7 @@ compact_mirror_fields! {
 /// `compact_mirror_fields!`.
 #[allow(dead_code)]
 fn every_node_field_visited(n: &Node) {
-    let Node {
+    let NodeFields {
         id: _,
         guid: _,
         name: _,
@@ -218,7 +219,7 @@ fn every_node_field_visited(n: &Node) {
         measurements: _,
         board: _,
         markdown: _,
-    } = n;
+    } = n.fields();
 }
 
 use sha2::Digest;
@@ -344,7 +345,7 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
         .sum();
     let resources_bytes: usize =
         node.dev_resources.iter().map(|r| r.url.len().saturating_add(r.name.len()).saturating_add(std::mem::size_of::<DevResource>())).sum();
-    std::mem::size_of::<Node>()
+    LAYER_BYTES
         .saturating_add(node.name.len())
         .saturating_add(node.dev_note.len())
         .saturating_add(node.docs_url().len())

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use figcraft_doc::color::Paint;
 use figcraft_doc::proto::Interaction;
 use figcraft_doc::{
-    Annotation, CodeLink, DevResource, Document, Effect, ExportSetting, Guide, LayoutGrid, Measurement, Node, NodeId, NodeKind, Region, Segment,
-    VectorNetwork, Vertex,
+    Annotation, CodeLink, DevResource, Document, Effect, ExportSetting, Guide, LAYER_BYTES, LayoutGrid, Measurement, Node, NodeId, NodeKind, Region,
+    Segment, VectorNetwork, Vertex,
 };
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
@@ -92,7 +92,7 @@ fn est_kind_bytes(kind: &NodeKind) -> usize {
 
 pub(super) fn est_node_bytes(n: &Node) -> usize {
     let ov: usize = n.overrides.iter().fold(0, |a, s| a.saturating_add(s.len()).saturating_add(24));
-    size_of::<Node>()
+    LAYER_BYTES
         .saturating_add(n.name.len())
         .saturating_add(n.dev_note.len())
         .saturating_add(n.docs_url().len())

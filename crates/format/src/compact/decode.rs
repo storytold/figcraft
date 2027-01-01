@@ -14,8 +14,8 @@ use figcraft_doc::anim::motion::TimelineSettings;
 use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
-    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, Libraries, Node,
-    NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
+    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, LAYER_BYTES, Libraries,
+    Node, NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
 };
 use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -276,7 +276,7 @@ impl<'de> Visitor<'de> for NodesMapVisitor {
             let entry = map.next_value::<CompactNodeEntry>()?;
             let charge = match &entry {
                 CompactNodeEntry::Full { node, .. } => est_node_bytes(node),
-                CompactNodeEntry::Mirror(_) => std::mem::size_of::<Node>(),
+                CompactNodeEntry::Mirror(_) => LAYER_BYTES,
             };
             charged = charged.saturating_add(charge);
             if charged > self.budget {
@@ -394,7 +394,6 @@ impl NodeAccumulator {
         node.transform = Affine::IDENTITY;
         node.visible = true;
         node.opacity = 1.0;
-        node.scale_factor = 1.0;
         apply_full_patch(&mut node, self.patch);
         Ok(CompactNodeEntry::Full { node: Box::new(node), vector_ref })
     }
@@ -558,10 +557,10 @@ fn resolve_chain(
                     Some(idx) => Some(lookup_vector(vectors, idx)?),
                     None => None,
                 };
-                // `size_of::<Node>()` was already charged in `NodesMapVisitor`; charge the
+                // `LAYER_BYTES` was already charged in `NodesMapVisitor`; charge the
                 // incremental pre-clone cost before cloning to prevent OOM spikes.
                 let pre_charge = est_node_bytes(src).saturating_add(vref_net.map_or(0, |v| est_vector_bytes(v)));
-                let raw_mirror_charge = std::mem::size_of::<Node>();
+                let raw_mirror_charge = LAYER_BYTES;
                 charge_budget(charged, pre_charge.saturating_sub(raw_mirror_charge), budget)?;
                 let mut node = (**src).clone();
                 node.id = m.id;

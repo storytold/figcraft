@@ -28,6 +28,7 @@ mod image_data;
 pub mod library;
 mod markdown;
 pub mod node;
+mod node_json;
 pub mod plugin_store;
 pub mod props;
 pub mod proto;
@@ -66,6 +67,7 @@ pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
 pub use markdown::*;
 pub use node::*;
+pub use node_json::NodeFields;
 pub use plugin_store::PluginStore;
 pub use props::*;
 pub use repeat::{MAX_APPLIED_LAYERS, MAX_PATTERN_DEPTH, MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
@@ -1611,6 +1613,8 @@ mod ids_tests;
 mod image_data_tests;
 #[cfg(test)]
 mod markdown_tests;
+#[cfg(test)]
+mod node_json_tests;
 #[cfg(test)]
 mod print_tests;
 #[cfg(test)]

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    BoardTimer, Comment, DesignReview, DevSnapshot, Document, ImageData, ImagePreset, Libraries, NodeGuid, NodeId, NodeKind, Repeat, RepeatKind,
-    Segment, TextData, VectorNetwork, Vertex, Vote, VoteRecord,
+    BoardTimer, Comment, DesignReview, DevSnapshot, Document, ImageData, ImagePreset, Libraries, Node, NodeGuid, NodeId, NodeKind, NodeLook,
+    NodeRare, Repeat, RepeatKind, Segment, TextData, VectorNetwork, Vertex, Vote, VoteRecord,
 };
 use figcraft_geom::Affine;
 
@@ -349,6 +349,24 @@ fn mirror_and_vref_amplification_bombs_are_rejected_within_memory_budget() {
     vref_recs.push_str("]}");
     let err2 = decode_delta_snapshot(&make_raw_delta_payload(&vref_recs, None), 16 << 20, Limits::default().max_nodes).unwrap_err();
     assert!(matches!(err2, Error::TooLarge(_)), "vref bomb must fail TooLarge, got {err2:?}");
+}
+
+#[test]
+fn a_layer_is_charged_for_the_parts_it_may_not_share() {
+    let layer = size_of::<Node>() + size_of::<NodeLook>() + size_of::<NodeRare>();
+    let n = 500;
+    let full = |i: usize| format!(r#"{{"r":"full","pos":"a{i:04}1","node":{{"id":{i},"name":"","parent":1,"type":"group","width":1,"height":1}}}}"#);
+    let mirror = |i: usize| format!(r#"{{"r":"mirror","id":{i},"parent":1,"pos":"a{i:04}1","source":2}}"#);
+    for of in [&full as &dyn Fn(usize) -> String, &mirror] {
+        let layers: Vec<String> = std::iter::once(full(2)).chain((3..n + 2).map(of)).collect();
+        let json = format!(
+            r#"{{"meta":{{"name":"L"}},"records":[{{"r":"full","pos":"a0","node":{{"id":1,"name":"P","type":"page","width":0,"height":0}}}},{}]}}"#,
+            layers.join(",")
+        );
+        let decode = |budget| decode_delta_snapshot_with_budget(&make_raw_delta_payload(&json, None), 16 << 20, 2 * n, budget);
+        assert!(matches!(decode(n * layer), Err(Error::TooLarge(_))));
+        decode(2 * n * layer).unwrap();
+    }
 }
 
 #[test]
