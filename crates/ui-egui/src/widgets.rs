@@ -2633,11 +2633,21 @@ mod section_spacing_tests {
         let div_above_pos = *divs.iter().rev().find(|&&y| y < pos_hdr.min.y).expect("divider above Position");
         let pos_top_gap = pos_hdr.min.y - div_above_pos;
 
-        let inst_hdr = text_rect(&shapes, min_x, "Instance");
+        // The top selection header also reads "Instance"; the section header is the lower one.
+        let mut inst_rects: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.pos.x >= min_x && t.galley.text() == "Instance" => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .collect();
+        inst_rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert!(inst_rects.len() >= 2, "expected both selection header and Instance section header, got {inst_rects:?}");
+        let inst_hdr = *inst_rects.last().unwrap();
         let div_above_inst = *divs.iter().rev().find(|&&y| y < inst_hdr.min.y).expect("divider above Instance");
         let inst_top_gap = inst_hdr.min.y - div_above_inst;
 
-        assert!((inst_top_gap - pos_top_gap).abs() <= 1.0, "Instance top gap ({inst_top_gap:.1}pt) should match Position ({pos_top_gap:.1}pt)");
+        assert!((inst_top_gap - pos_top_gap).abs() <= 0.5, "Instance top gap ({inst_top_gap:.1}pt) should match Position ({pos_top_gap:.1}pt)");
     }
 
     #[test]
