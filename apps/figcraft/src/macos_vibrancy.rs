@@ -10,13 +10,10 @@
 //! tags or modifications to the window hierarchy.
 
 use objc2::{ClassType, rc::Retained, runtime::NSObjectProtocol};
-use objc2_app_kit::{
-    NSApplication, NSAppearance, NSAppearanceCustomization,
-    NSView, NSVisualEffectView,
-};
+use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSApplication, NSView, NSVisualEffectView};
 use objc2_foundation::{MainThreadMarker, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
+use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy, clear_vibrancy};
 
 pub struct Vibrancy {
     view: Retained<NSView>,
@@ -29,15 +26,9 @@ impl Vibrancy {
             return;
         }
 
-        let name = if dark {
-            "NSAppearanceNameDarkAqua"
-        } else {
-            "NSAppearanceNameAqua"
-        };
+        let name = if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" };
 
-        if let Some(appearance) =
-            NSAppearance::appearanceNamed(&NSString::from_str(name))
-        {
+        if let Some(appearance) = NSAppearance::appearanceNamed(&NSString::from_str(name)) {
             self.view.setAppearance(Some(&appearance));
             self.dark = Some(dark);
         }
@@ -60,13 +51,12 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> Option<Vibrancy> {
     // Find the native content view matching our window handle.
     let app = NSApplication::sharedApplication(mtm);
 
-    let Some(view) = app.windows().to_vec()
+    let Some(view) = app
+        .windows()
+        .to_vec()
         .into_iter()
         .filter_map(|window| window.contentView())
-        .find(|view| {
-            Retained::as_ptr(view).cast::<std::ffi::c_void>()
-                == appkit.ns_view.as_ptr().cast_const()
-        })
+        .find(|view| Retained::as_ptr(view).cast::<std::ffi::c_void>() == appkit.ns_view.as_ptr().cast_const())
     else {
         log::warn!("Could not find Figcraft's native view");
         return None;
@@ -76,12 +66,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> Option<Vibrancy> {
     let before = view.subviews().to_vec();
 
     // Install native macOS vibrancy.
-    if let Err(e) = apply_vibrancy(
-        cc,
-        NSVisualEffectMaterial::Titlebar,
-        None,
-        Some(10.0),
-    ) {
+    if let Err(e) = apply_vibrancy(cc, NSVisualEffectMaterial::Titlebar, None, Some(10.0)) {
         log::warn!("Failed to apply vibrancy: {e}");
         return None;
     }
@@ -90,9 +75,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> Option<Vibrancy> {
     let after = view.subviews().to_vec();
 
     for child in &after {
-        let existed = before.iter().any(|old| {
-            Retained::as_ptr(old) == Retained::as_ptr(child)
-        });
+        let existed = before.iter().any(|old| Retained::as_ptr(old) == Retained::as_ptr(child));
 
         if existed {
             continue;
@@ -104,10 +87,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> Option<Vibrancy> {
             if let Some(layer) = child.layer() {
                 // Keep the vibrancy layer behind wgpu's Metal rendering layer.
                 layer.setZPosition(-1.0);
-                return Some(Vibrancy {
-                  view: child.clone(),
-                  dark: None,
-                });
+                return Some(Vibrancy { view: child.clone(), dark: None });
             }
         }
     }

@@ -736,10 +736,7 @@ fn main() -> eframe::Result {
             let vibrancy = macos_vibrancy::install(cc);
             #[cfg(target_os = "macos")]
             cc.egui_ctx.data_mut(|data| {
-                data.insert_temp(
-                    egui::Id::unique(figcraft_ui_egui::MACOS_VIBRANCY_ID),
-                    vibrancy.is_some(),
-                );
+                data.insert_temp(egui::Id::unique(figcraft_ui_egui::MACOS_VIBRANCY_ID), vibrancy.is_some());
             });
             Ok(Box::new(App {
                 queue,
