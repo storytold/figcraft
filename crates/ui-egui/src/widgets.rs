@@ -1943,10 +1943,11 @@ pub fn separator(ui: &mut Ui) {
     ui.painter().line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, t.border));
 }
 
-/// A panel section divider: [`SECTION_PAD`] (`8 pt`) above the `1 pt` rule after an empty header
-/// (keeping empty sections `40 pt` centered), or [`SECTION_PAD_BOTTOM`] (`12 pt`) after populated
-/// content (so a `32 pt` row's `4 pt` inset + `12 pt` = `16 pt`, matching the `16 pt` optical top
-/// above the next section's title), and [`SECTION_PAD`] (`8 pt`) below the rule.
+/// A panel section divider: [`SECTION_PAD`] + `2 pt` (`14 pt`) above the `1 pt` rule after an
+/// empty header (centering empty sections optically at `~16 pt` top and bottom), or
+/// [`SECTION_PAD_BOTTOM`] (`12 pt`) after populated content (so a `32 pt` row's `4 pt` inset +
+/// `12 pt` = `16 pt`, matching the `16 pt` optical top above the next section's title), and
+/// [`SECTION_PAD`] (`12 pt`) below the rule.
 pub fn section_separator(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let id = section_header_bottom_id(ui);
@@ -2510,5 +2511,109 @@ mod step_tests {
         assert!(stored_from_step(None, 4.66, 4.7, Some(1)));
         assert!(!stored_from_step(Some(0.0), 4.66, 4.8, Some(1)));
         assert!(!stored_from_step(Some(0.0), 4.66, 4.7, None));
+    }
+}
+
+#[cfg(test)]
+mod section_spacing_tests {
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::layers_drag_tests::Ui;
+    use crate::live_tests::flat;
+    use crate::theme::Tokens;
+
+    fn right_panel_dividers(shapes: &[egui::Shape], min_x: f32) -> Vec<f32> {
+        let mut ys: Vec<f32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::LineSegment { points: [a, b], .. } if (a.y - b.y).abs() < 0.5 && a.x >= min_x && (b.x - a.x).abs() >= 180.0 => Some(a.y),
+                _ => None,
+            })
+            .collect();
+        ys.sort_by(f32::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        ys
+    }
+
+    fn text_rect(shapes: &[egui::Shape], min_x: f32, label: &str) -> egui::Rect {
+        shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.pos.x >= min_x && t.galley.text() == label => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text {label:?} in right panel"))
+    }
+
+    #[test]
+    fn populated_and_empty_inspector_sections_have_balanced_margins() {
+        let mut s = Session::new();
+        let id =
+            s.execute("node.create", &json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let t = Tokens::get(&u.ctx);
+
+        // Right panel sits on the right edge of the 1440pt viewport.
+        let min_x = 1180.0;
+        let divs = right_panel_dividers(&shapes, min_x);
+
+        // Populated section: Fill (has one default fill row).
+        let fill_hdr = text_rect(&shapes, min_x, "Fill");
+        let div_above_fill = *divs.iter().rev().find(|&&y| y < fill_hdr.min.y).expect("divider above Fill");
+        let div_below_fill = *divs.iter().find(|&&y| y > fill_hdr.max.y).expect("divider below Fill");
+        let fill_row_bottom = shapes
+            .iter()
+            .filter_map(|sh| match sh {
+                egui::Shape::Rect(r)
+                    if r.fill == t.field && r.rect.min.x >= min_x && r.rect.min.y > fill_hdr.min.y && r.rect.max.y < div_below_fill =>
+                {
+                    Some(r.rect.max.y)
+                }
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(fill_row_bottom.is_finite(), "Fill section should render a field row");
+
+        let fill_top_gap = fill_hdr.min.y - div_above_fill;
+        let fill_bottom_gap = div_below_fill - fill_row_bottom;
+        assert!(
+            (fill_top_gap - fill_bottom_gap).abs() <= 3.0,
+            "Fill top ({fill_top_gap:.1}pt) and bottom ({fill_bottom_gap:.1}pt) margins should stay balanced"
+        );
+        assert!(fill_bottom_gap >= 14.0, "Fill bottom margin ({fill_bottom_gap:.1}pt) should not collapse");
+
+        // Empty section: Stroke (no strokes on a fresh rectangle).
+        let stroke_hdr = text_rect(&shapes, min_x, "Stroke");
+        let div_above_stroke = *divs.iter().rev().find(|&&y| y < stroke_hdr.min.y).expect("divider above Stroke");
+        let div_below_stroke = *divs.iter().find(|&&y| y > stroke_hdr.max.y).expect("divider below Stroke");
+        let stroke_top_gap = stroke_hdr.min.y - div_above_stroke;
+        let stroke_bottom_gap = div_below_stroke - stroke_hdr.max.y;
+        assert!(
+            (stroke_top_gap - stroke_bottom_gap).abs() <= 3.0,
+            "Empty Stroke top ({stroke_top_gap:.1}pt) and bottom ({stroke_bottom_gap:.1}pt) margins should stay balanced"
+        );
+    }
+
+    #[test]
+    fn video_filled_top_level_rectangle_has_single_divider_before_video_playback() {
+        let mut s = Session::new();
+        let id =
+            s.execute("node.create", &json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let doc = s.doc_mut().unwrap();
+        let clip = figcraft_format::add_image(doc, figcraft_format::video::test_clip(&[30, 220]).unwrap()).unwrap().0;
+        doc.get_mut(figcraft_doc::NodeId(id)).unwrap().fills = vec![figcraft_color::Paint::image(clip, figcraft_color::ImageScaleMode::Fill)];
+        let mut u = Ui::new(s);
+        u.app.ui.right_tab = crate::state::RightTab::Prototype;
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let min_x = 1180.0;
+        let divs = right_panel_dividers(&shapes, min_x);
+        let interactions = text_rect(&shapes, min_x, "Interactions");
+        let playback = text_rect(&shapes, min_x, "Video playback");
+        let between: Vec<f32> = divs.into_iter().filter(|&y| y > interactions.max.y && y < playback.min.y).collect();
+        assert_eq!(between.len(), 1, "expected a single divider between Interactions and Video playback, got {between:?}");
     }
 }

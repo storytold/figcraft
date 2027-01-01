@@ -198,18 +198,30 @@ fn list_components(doc: &Document) -> Vec<(NodeId, String)> {
 
 /// A section header row with a title and a "+" button; returns the button response.
 fn header_with_plus(ui: &mut Ui, title: &str, tip: &str) -> egui::Response {
+    use crate::a11y::Tip as _;
     let t = Tokens::get(ui.ctx());
-    let mut plus = None;
-    row(ui, 36.0, |ui| {
-        ui.caption(egui::RichText::new(title).font(semibold(11.0)).color(t.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            plus = Some(icons::button(ui, Icon::Plus, 24.0, false, tip));
-        });
-    });
-    match plus {
-        Some(p) => p,
-        None => ui.allocate_response(vec2(0.0, 0.0), Sense::hover()),
+    let rtl = widgets::rtl(ui);
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, widgets::SECTION_HEADER_H), Sense::hover());
+    ui.painter().text(
+        egui::pos2(widgets::flip_x(rtl, rect, rect.min.x + widgets::PAD), rect.center().y - 0.5),
+        if rtl { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER },
+        title,
+        semibold(11.0),
+        t.text,
+    );
+    let r = widgets::flip_rect(
+        rtl,
+        rect,
+        egui::Rect::from_min_size(egui::pos2(rect.max.x - widgets::PAD_RIGHT - 24.0, rect.center().y - 12.0), vec2(24.0, 24.0)),
+    );
+    let resp = ui.interact(r, ui.scope_id().with(("hdr_plus", title)), Sense::click()).tip(tip);
+    if resp.hovered() {
+        ui.painter().rect_filled(r, egui::CornerRadius::same(5), t.hover);
     }
+    icons::paint(ui.painter(), widgets::icon_glyph_rect(r), Icon::Plus, t.icon);
+    widgets::mark_section_header(ui, rect.max.y);
+    resp
 }
 
 fn type_icon(d: &PropDef) -> Icon {

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::menu::{menu_item, menu_popup, row};
 use super::{
-    Align2, Color32, CornerRadius, Document, ExportFormat, ExportSetting, FigApp, Icon, Id, NodeId, PAD, Paint, Rect, Sense, Stroke, Tip, Tokens, Ui,
-    a11y, icons, pos2, regular, semibold, tr, trf, vec2, widgets,
+    Color32, CornerRadius, Document, ExportFormat, ExportSetting, FigApp, Icon, Id, NodeId, PAD, Paint, Rect, Sense, Stroke, Tip, Tokens, Ui, a11y,
+    icons, pos2, regular, semibold, tr, trf, vec2, widgets,
 };
 
 /// Limit layout work while keeping the original text available to copy.
@@ -19,12 +19,9 @@ fn snippet_preview(text: &str, max_bytes: usize) -> Cow<'_, str> {
 /// One group of inspected properties: label, value (with a swatch for colours) and the style or
 /// variable it comes from. Clicking a row copies its value.
 pub(crate) fn inspect_section(app: &mut FigApp, ui: &mut Ui, s: &figcraft_engine::devinspect::Section) {
-    let t = Tokens::get(ui.ctx());
     widgets::section_separator(ui);
-    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    let rtl = widgets::rtl(ui);
-    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-    ui.painter().text(pos2(widgets::flip_x(rtl, hr, hr.min.x + PAD), hr.center().y), align, tr(s.title), semibold(11.0), t.text);
+    widgets::section_header(ui, tr(s.title), &[], false);
+    ui.add_space(4.0);
     for p in &s.rows {
         prop_row(app, ui, p);
     }

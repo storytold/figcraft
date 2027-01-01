@@ -672,7 +672,6 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     } else {
         interactions(app, ui, &doc, page, &node);
     }
-    widgets::section_separator(ui);
     scroll_section(app, ui, &doc, &sel, &node);
     crate::proto_media::playback_section(app, ui, &doc, &sel);
 }
@@ -1846,6 +1845,7 @@ fn scroll_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId],
     if !in_frame && !is_frame {
         return;
     }
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Scroll behavior"), &[], false);
     if in_frame {
         row(ui, 32.0, |ui| {
