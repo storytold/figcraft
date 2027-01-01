@@ -199,9 +199,9 @@ impl Exporter<'_> {
                     // A group is no outline, and image fills paint their own alpha: the layer's
                     // pixels are what is shaded.
                     let inner = if shadow::inner_from_pixels(doc, n) {
-                        shadow::inner_shadow_of(&layer, view.scale, sh)
+                        shadow::inner_shadow_of(&layer, view.scale, caster.system, sh)
                     } else {
-                        shape.as_ref().and_then(|o| shadow::inner_shadow(o, w, h, xf, view.scale, sh))
+                        shape.as_ref().and_then(|o| shadow::inner_shadow(o, w, h, xf, view.scale, caster.system, sh))
                     };
                     if let Some(p) = inner {
                         out.inner.push(Raster::new(&p, rect, self.ink()));

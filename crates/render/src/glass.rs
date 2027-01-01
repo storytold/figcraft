@@ -694,7 +694,7 @@ fn shape_fields(shape: &Outline, xf: Affine, w: u32, h: u32, m: u32, r: usize, r
     if let Some((edge, shift)) = whole_shape(shape, xf, m, r) {
         return Some((Fields::of(edge, reach), shift));
     }
-    let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m)?;
+    let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m, false)?;
     Some((Fields::new(&cov, -i64::from(m), -i64::from(m), r, reach), (0, 0)))
 }
 
@@ -751,7 +751,7 @@ fn whole_shape(shape: &Outline, xf: Affine, m: u32, r: usize) -> Option<(Arc<Edg
     let compute = || {
         // Rastered against the shape's own bounds (not the window), so the margin can't move a
         // coverage value.
-        let raster = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((1.0 - x0, 1.0 - y0)) * own, rw as u32, rh as u32)?;
+        let raster = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((1.0 - x0, 1.0 - y0)) * own, rw as u32, rh as u32, false)?;
         let mut win = Pixmap::new(ww as u32, wh as u32)?;
         let (row, at) = (raster.width() as usize * 4, (margin as usize, margin as usize));
         let stride = win.width() as usize * 4;
