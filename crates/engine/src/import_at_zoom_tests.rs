@@ -12,11 +12,15 @@ use figcraft_geom::Shape as _;
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect x="10" y="10" width="50" height="20" fill="none" stroke="#000" stroke-width="2"/></svg>"##;
 
 fn file(name: &str) -> Value {
+    sized_file(name, (100, 40))
+}
+
+fn sized_file(name: &str, (w, h): (u32, u32)) -> Value {
     let bytes = if name.ends_with("svg") {
-        SVG.as_bytes().to_vec()
+        SVG.replace("width=\"100\" height=\"40\"", &format!("width=\"{w}\" height=\"{h}\"")).into_bytes()
     } else {
         let mut out = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(100, 40).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
     };
     json!({"name": name, "data": base64::engine::general_purpose::STANDARD.encode(bytes), "x": 30, "y": 60})
@@ -50,6 +54,75 @@ fn an_import_keeps_its_size_on_the_screen_when_the_preference_is_on() {
             assert_eq!(on, (30.0, 60.0, 100.0 / zoom, 40.0 / zoom), "{name}, on, at {zoom}");
         }
     }
+}
+
+#[test]
+fn an_import_larger_than_the_view_is_scaled_down_to_fit_in_it() {
+    for name in ["photo.png", "mark.svg"] {
+        for (w, h) in [(3000, 500), (500, 3000)] {
+            for zoom in [0.25, 1.0, 4.0] {
+                let case = format!("{name}, {w} x {h}, at {zoom}");
+                let file = sized_file(name, (w, h));
+                let (own_w, own_h) = (f64::from(w), f64::from(h));
+                let off = placed(&mut session(false, zoom), &file);
+                assert_eq!((off.2, off.3), (own_w, own_h), "{case}, off");
+
+                let mut s = session(true, zoom);
+                let on = placed(&mut s, &file);
+                let (view, shown) = (&s.ds().unwrap().view, (on.2 * zoom, on.3 * zoom));
+                assert!(shown.0 < view.vw && shown.1 < view.vh, "{case}: {shown:?} on the screen");
+                assert!(shown.0 > view.vw / 2.0 || shown.1 > view.vh / 2.0, "{case}: {shown:?} on the screen");
+                assert!((on.2 / on.3 - own_w / own_h).abs() < 1e-6, "{case}: {on:?}");
+                // Each of several images has the same limit.
+                if name == "photo.png" {
+                    let one = json!({"name": name, "data": file["data"]});
+                    let ids = s.execute("file.import", &json!({"files": [one, one]})).unwrap()["ids"].clone();
+                    let doc = s.doc().unwrap();
+                    let widths: Vec<_> = ids.as_array().unwrap().iter().map(|id| doc.get(id_of(id).unwrap()).unwrap().width).collect();
+                    assert!(widths.len() == 2 && widths.iter().all(|w| (w - on.2).abs() < 1e-6), "{case}: {widths:?}");
+                }
+            }
+        }
+    }
+}
+
+/// How far the middle of the layers `file.import` adds is from `at`, in the steps an import is placed by: units, or
+/// screen points where it is scaled down.
+fn off_centre(s: &mut Session, p: &Value, at: (f64, f64)) -> f64 {
+    let out = s.execute("file.import", p).unwrap();
+    let ids = out["ids"].as_array().cloned().unwrap_or_else(|| vec![out["id"].clone()]);
+    let doc = s.doc().unwrap();
+    let all = ids.iter().map(|id| doc.world_bounds(id_of(id).unwrap()).unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    let step = if s.prefs.import_assets_at_zoom { s.ds().unwrap().view.zoom.max(1.0) } else { 1.0 };
+    all.center().distance(at.into()) * step
+}
+
+#[test]
+fn an_import_is_centred_on_its_point_or_in_the_view() {
+    // Odd sizes, whose middle is between two units.
+    let without_place = |name: &str| json!({"name": name, "data": sized_file(name, (101, 43))["data"]});
+    let png = without_place("photo.png");
+    let several = json!({"files": [png, png, png]});
+    for on in [false, true] {
+        for zoom in [0.25, 1.0, 4.0] {
+            for p in [without_place("photo.png"), without_place("mark.svg"), with(png.clone(), "width", json!(30)), several.clone()] {
+                let mut s = session(on, zoom);
+                let view = &mut s.ds_mut().unwrap().view;
+                (view.cx, view.cy) = (700.0, -300.0);
+                let case = format!("{} at {zoom}, scaled: {on}", p.to_string().chars().take(20).collect::<String>());
+                assert!(off_centre(&mut s, &p, (700.0, -300.0)) < 1.0, "{case}: in the middle of the view");
+                let at = with(with(with(p, "x", json!(40)), "y", json!(60)), "center", json!(true));
+                assert!(off_centre(&mut s, &at, (40.0, 60.0)) < 1.0, "{case}: on its point");
+            }
+        }
+    }
+    // An image that fills a layer leaves the layer where it is, and a dragged one takes the drag's box.
+    let mut s = session(true, 1.0);
+    let dragged = with(with(png.clone(), "drag", json!([101, 43])), "center", json!(true));
+    let (x, y, w, h) = placed(&mut s, &with(with(dragged, "x", json!(0)), "y", json!(0)));
+    assert_eq!((x, y, w.round(), h.round()), (0.0, 0.0, 101.0, 43.0));
+    let rect = s.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 10, "height": 10})).unwrap()["id"].clone();
+    assert_eq!(placed(&mut s, &with(png, "target", rect)), (300.0, 200.0, 10.0, 10.0));
 }
 
 #[test]

@@ -425,8 +425,8 @@ fn places_as_image(name: &str) -> bool {
 /// Space between the files `file.import {files}` places side by side.
 const PLACE_ALL_GAP: f64 = 20.0;
 
-/// `file.import {files}`: each file imported in turn, side by side from `x`, `y` (default the view's
-/// centre), all in the one command (one undo step). Returns the placed layers' `ids`, and the
+/// `file.import {files}`: each file imported in turn, side by side from `x`, `y`, or as a row centred
+/// in the view, all in the one command (one undo step). Returns the placed layers' `ids`, and the
 /// `warnings` of all of them.
 fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     const CMD: &str = "file.import";
@@ -445,9 +445,9 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("`files` takes images only, not {}", file_stem(&name))));
         }
     }
-    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-    let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
-    let gap = PLACE_ALL_GAP * s.import_scale();
+    let (at, centred) = import_point(s, p);
+    let (mut x, y) = at;
+    let gap = PLACE_ALL_GAP * s.screen_scale();
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
     for f in files {
         let mut one = f.clone();
@@ -460,6 +460,9 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
             x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + gap);
         }
     }
+    if centred {
+        centre_row(s, &ids, at)?;
+    }
     s.set_selection(ids.clone());
     let mut out = json!({"ids": ids});
     if !warnings.is_empty() {
@@ -468,13 +471,36 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The most of the view's width or height an import scaled to the zoom takes.
+const IMPORT_VIEW_SHARE: f64 = 2.0 / 3.0;
+
 impl Session {
-    /// How many times its own size an imported image or SVG is on the canvas: with
-    /// `pref.importAssetsAtZoom` on, what the zoom takes to show it at that size on the screen.
-    pub fn import_scale(&self) -> f64 {
+    /// How many times its own size something is on the canvas to have that size on the screen, with
+    /// `pref.importAssetsAtZoom` on; 1 with it off.
+    fn screen_scale(&self) -> f64 {
         let zoom = self.ds().map_or(1.0, |d| d.view.zoom);
         if self.prefs.import_assets_at_zoom && zoom.is_finite() && zoom > 0.0 { zoom.recip() } else { 1.0 }
     }
+
+    /// What an imported image or SVG of this size is scaled by: with `pref.importAssetsAtZoom` on, to
+    /// its own size on the screen, or as much smaller as fits [`IMPORT_VIEW_SHARE`] of the view.
+    pub(crate) fn import_scale(&self, (width, height): (f64, f64)) -> f64 {
+        if !self.prefs.import_assets_at_zoom {
+            return 1.0;
+        }
+        let (vw, vh) = self.ds().map_or((0.0, 0.0), |d| (d.view.vw, d.view.vh));
+        let share = |view: f64, length: f64| view * IMPORT_VIEW_SHARE / length;
+        let fits = [share(vw, width), share(vh, height)].into_iter().filter(|k| k.is_finite() && *k > 0.0);
+        self.screen_scale() * fits.fold(1.0, f64::min)
+    }
+}
+
+/// Where `file.import` puts what it adds, and whether that is its middle (`center`, or no `x` and `y`:
+/// in the middle of the view) or its top-left.
+fn import_point(s: &Session, p: &Value) -> ((f64, f64), bool) {
+    let view = s.ds().map_or((0.0, 0.0), |d| (d.view.cx, d.view.cy));
+    let (x, y) = (num(p, "x"), num(p, "y"));
+    ((x.unwrap_or(view.0), y.unwrap_or(view.1)), boolean(p, "center").unwrap_or(x.is_none() && y.is_none()))
 }
 
 /// Scale an imported SVG by `k`. A text's box ends on a whole unit, many screen points where the import is
@@ -525,10 +551,32 @@ fn keep_line_height(n: &mut Node) {
 
 /// The top-left of an import of `size` centred on `at`: on a whole unit, or a whole screen point where
 /// the import is scaled down to its size on the screen.
-pub fn centred_import(at: (f64, f64), size: (f64, f64), import_scale: f64) -> (f64, f64) {
-    let step = import_scale.min(1.0);
+fn centred_corner(s: &Session, at: (f64, f64), size: (f64, f64)) -> (f64, f64) {
+    let step = s.screen_scale().min(1.0);
     let corner = |middle: f64, length: f64| ((middle - length / 2.0) / step).round() * step;
     (corner(at.0, size.0), corner(at.1, size.1))
+}
+
+/// Centre the imported layer `id` on `at`.
+fn centre_import(s: &mut Session, id: NodeId, at: (f64, f64)) -> Result<()> {
+    let n = s.doc()?.get(id)?;
+    let corner = centred_corner(s, at, (n.width, n.height));
+    s.doc_mut()?.get_mut(id)?.transform = figcraft_geom::Affine::translate(corner);
+    Ok(())
+}
+
+/// Centre the row of imported layers `ids` on `at`.
+fn centre_row(s: &mut Session, ids: &[NodeId], at: (f64, f64)) -> Result<()> {
+    let doc = s.doc()?;
+    let Some(row) = ids.iter().filter_map(|id| doc.world_bounds(*id)).reduce(|a, b| a.union(b)) else { return Ok(()) };
+    let (x, y) = centred_corner(s, at, (row.width(), row.height()));
+    let by = figcraft_geom::Affine::translate((x - row.x0, y - row.y0));
+    let doc = s.doc_mut()?;
+    for id in ids {
+        let n = doc.get_mut(*id)?;
+        n.transform = by * n.transform;
+    }
+    Ok(())
 }
 
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -554,8 +602,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.import", "pass `path` or `data`"));
     };
     let page = s.page()?;
-    let (x, y) = (num(p, "x"), num(p, "y"));
-    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    let (at, centred) = import_point(s, p);
     if !places_as_image(&name) && ["target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
     }
@@ -563,19 +610,16 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
             let as_group = s.prefs.import_assets_as_groups;
-            let scale = s.import_scale();
-            let doc = s.doc_mut()?;
-            let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
-            let imported =
-                figcraft_svg::import_svg_with_notes(doc, &bytes, page, x, y, &file_stem(&name)).map_err(|e| EngineError::Other(e.to_string()))?;
+            let imported = figcraft_svg::import_svg_with_notes(s.doc_mut()?, &bytes, page, at.0, at.1, &file_stem(&name))
+                .map_err(|e| EngineError::Other(e.to_string()))?;
             let id = imported.frame;
-            scale_import(doc, id, scale)?;
-            // Centred on the point (a paste lands in the middle of the view).
-            if boolean(p, "center").unwrap_or(false)
-                && let Some(n) = doc.node_mut(id)
-            {
-                n.transform = figcraft_geom::Affine::translate(centred_import((x, y), (n.width, n.height), scale));
+            let frame = s.doc()?.get(id)?;
+            let scale = s.import_scale((frame.width, frame.height));
+            scale_import(s.doc_mut()?, id, scale)?;
+            if centred {
+                centre_import(s, id, at)?;
             }
+            let doc = s.doc_mut()?;
             if as_group && !doc.get(id)?.children.is_empty() {
                 crate::cmd::structure::frame_to_group(doc, id)?;
             }
@@ -615,14 +659,21 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let mut place = json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)});
+            let mut place = json!({"data": b64, "x": at.0, "y": at.1, "name": file_stem(&name)});
             for key in ["target", "width", "drag"] {
                 if let Some(v) = p.get(key) {
                     place[key] = v.clone();
                 }
             }
-            let scale = s.import_scale();
-            crate::cmd::create::place_image_scaled(s, &place, scale)
+            let out = crate::cmd::create::place_image_scaled(s, &place, Session::import_scale)?;
+            let new_layer = ["target", "drag"].iter().all(|k| p.get(*k).is_none_or(Value::is_null));
+            if centred
+                && new_layer
+                && let Some(id) = out.get("id").and_then(crate::params::id_of)
+            {
+                centre_import(s, id, at)?;
+            }
+            Ok(out)
         }
     }
 }

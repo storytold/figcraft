@@ -806,9 +806,9 @@ fn a_document_dropped_on_canvas_without_a_file_on_disk_opens_as_a_new_file() {
 #[test]
 fn dropping_several_files_on_canvas_places_them_side_by_side() {
     let dir = Temp::new();
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#f00"/></svg>"##;
     let paths: Vec<_> = ["a.svg", "b.svg", "c.svg"].iter().map(|n| dir.path(n)).collect();
-    for path in &paths {
+    for (path, (w, h)) in paths.iter().zip([(200, 100), (300, 40), (60, 260)]) {
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#f00"/></svg>"##);
         std::fs::write(path, svg).unwrap();
     }
     let mut u = Ui::new(Session::new());
@@ -827,7 +827,10 @@ fn dropping_several_files_on_canvas_places_them_side_by_side() {
     assert_eq!(rects.len(), 3);
     for pair in rects.windows(2) {
         assert!(pair[1].x0 > pair[0].x1, "left to right with a gap: {rects:?}");
+        assert_eq!(pair[1].y0, pair[0].y0, "from the same top: {rects:?}");
     }
+    let at = u.app.to_page(pos);
+    assert!(rects[0].center().distance(at) < 1.0, "the first under the pointer, {at:?}: {rects:?}");
 }
 
 #[test]
@@ -869,8 +872,8 @@ fn canvas_import_uses_queued_page_and_restores_the_page_selected_while_waiting()
     let doc = &u.app.session.docs[target_index].doc;
     assert_eq!(doc.page_of(imported), Some(first_page));
     let bounds = doc.world_bounds(imported).unwrap();
-    assert!((bounds.x0 - queued_params["x"].as_f64().unwrap()).abs() < 1.0);
-    assert!((bounds.y0 - queued_params["y"].as_f64().unwrap()).abs() < 1.0);
+    assert!((bounds.center().x - queued_params["x"].as_f64().unwrap()).abs() < 1.0);
+    assert!((bounds.center().y - queued_params["y"].as_f64().unwrap()).abs() < 1.0);
     assert_eq!(doc.node(second_page).unwrap().children, [second_page_shape]);
     assert_eq!(u.app.session.ds().unwrap().uid, other_uid);
     assert_eq!(u.app.session.docs[target_index].page, second_page, "the page selected during the wait is restored");

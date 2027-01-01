@@ -97,6 +97,13 @@ fn cancel(app: &mut FigApp, message: String) {
 /// Space between files dropped together on the canvas.
 const IMPORT_GAP: f64 = 20.0;
 
+/// Import with the top-left at `corner`.
+fn start_at(params: &mut Value, corner: (f64, f64)) {
+    params["x"] = json!(corner.0);
+    params["y"] = json!(corner.1);
+    params["center"] = json!(false);
+}
+
 /// Frames the card is drawn before the files open: egui lays a new card out invisibly on its first
 /// frame, so the second one is the first the window shows.
 const FRAMES_BEFORE_OPENING: u8 = 2;
@@ -147,14 +154,14 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
     ctx.request_repaint();
     if app.ui.pending_open_frames >= FRAMES_BEFORE_OPENING && !reading {
         app.ui.pending_open_frames = 0;
-        // Files dropped together land side by side: each starts where the previous one ends.
-        let mut next_x: Option<f64> = None;
+        // Files dropped together land side by side: each starts where the previous one ends, at its top.
+        let mut beside: Option<(f64, f64)> = None;
         let mut files = std::mem::take(&mut app.ui.pending_opens).into_iter();
         for mut pending in files.by_ref() {
             let command = pending.command;
             let canvas = command == "file.import" && pending.params.get("x").is_some();
-            if canvas && let Some(x) = next_x {
-                pending.params["x"] = json!(x);
+            if canvas && let Some(corner) = beside {
+                start_at(&mut pending.params, corner);
             }
             let page = pending.target.as_ref().map(|t| (t.uid, t.page));
             let opened = pending.opened.take();
@@ -168,21 +175,21 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 opened(app, uid);
             }
             if canvas {
-                let right = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
+                let placed = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
                     let doc = &app.session.docs.iter().find(|d| Some(d.uid) == page.map(|p| p.0))?.doc;
-                    doc.world_bounds(NodeId(id)).map(|b| b.x1)
+                    doc.world_bounds(NodeId(id))
                 });
-                next_x = right.map(|r| r + IMPORT_GAP).or(next_x);
+                beside = placed.map(|b| (b.x1 + IMPORT_GAP, b.y0)).or(beside);
             }
             if !app.ui.fig_import_retries.is_empty() {
                 break;
             }
         }
         app.ui.pending_opens.extend(files);
-        if let Some(x) = next_x
+        if let Some(corner) = beside
             && let Some(next) = app.ui.pending_opens.iter_mut().find(|p| p.command == "file.import" && p.params.get("x").is_some())
         {
-            next.params["x"] = json!(x);
+            start_at(&mut next.params, corner);
         }
         return;
     }

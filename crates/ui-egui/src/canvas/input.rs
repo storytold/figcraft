@@ -231,7 +231,8 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
                 node = None;
                 ("board.mindMapImage", json!({"id": n}))
             }
-            (None, None) => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y})),
+            // An image or a drawing is centred on the point; a table starts there.
+            (None, None) => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y, "center": ext != "csv"})),
         };
         let read = if path.exists() {
             params["path"] = json!(path.to_string_lossy());

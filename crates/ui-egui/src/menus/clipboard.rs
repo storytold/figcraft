@@ -87,7 +87,7 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         let image = if let Some(path) = file {
             let read = figcraft_engine::file_access::read_capped(&path, figcraft_doc::ImageData::MAX_BYTES)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| with_pixel_size(bytes).ok_or_else(|| crate::unreadable(&path.to_string_lossy())));
+                .and_then(|bytes| readable_image(bytes).ok_or_else(|| crate::unreadable(&path.to_string_lossy())));
             match read {
                 Ok(image) => Some(image),
                 Err(why) => {
@@ -117,15 +117,11 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
             }
             pixels
         };
-        if let Some((bytes, (w, h))) = image {
+        if let Some(bytes) = image {
             if dev_mode_refuses(app, "edit.paste") {
                 return;
             }
             use base64::Engine as _;
-            let density = figcraft_format::pixel_density(&bytes);
-            let (w, h) = figcraft_format::placed_size(w, h, density, figcraft_engine::cmd::create::PLACED_IMAGE_MAX_SIDE);
-            let scale = app.session.import_scale();
-            let (w, h) = (w * scale, h * scale);
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             // A mind map node selected or being typed in shows the image above its text.
             if at.is_none()
@@ -143,8 +139,7 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
                 return;
             }
             // Centred in the view; Paste here puts its top-left at the point, as it does layers.
-            let (x, y) = if at.is_some() { (cx, cy) } else { figcraft_engine::cmd::file::centred_import((cx, cy), (w, h), scale) };
-            app.run("file.import", json!({"data": b64, "name": "Pasted image.png", "x": x, "y": y}));
+            app.run("file.import", json!({"data": b64, "name": "Pasted image.png", "x": cx, "y": cy, "center": at.is_none()}));
             return;
         }
         // Not ours: any other text is newer (another app's text, SVG, a comment link) and wins.
@@ -187,7 +182,7 @@ pub(crate) fn paste_mind_image(app: &mut FigApp) -> bool {
             }
         },
         None => {
-            let Some((bytes, _)) = clipboard_pixels(app) else { return false };
+            let Some(bytes) = clipboard_pixels(app) else { return false };
             bytes
         }
     };
@@ -413,9 +408,9 @@ fn paste_on_board(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bo
     true
 }
 
-/// The clipboard's encoded image and its pixel dimensions.
-fn clipboard_pixels(app: &mut FigApp) -> Option<(Vec<u8>, (u32, u32))> {
-    app.services.clipboard_get_png().and_then(with_pixel_size).or_else(|| with_pixel_size(encoded_clipboard_image(app)?))
+/// The clipboard's image, encoded.
+fn clipboard_pixels(app: &mut FigApp) -> Option<Vec<u8>> {
+    app.services.clipboard_get_png().and_then(readable_image).or_else(|| readable_image(encoded_clipboard_image(app)?))
 }
 
 const MAX_PASTED_IMAGE_PIXELS: u64 = 100_000_000;
@@ -427,10 +422,9 @@ fn check_pasted_dimensions((w, h): (u32, u32)) -> image::ImageResult<()> {
     Ok(())
 }
 
-fn with_pixel_size(png: Vec<u8>) -> Option<(Vec<u8>, (u32, u32))> {
-    use image::GenericImageView as _;
-    let dimensions = decode_pasted_image(&png).ok()?.dimensions();
-    Some((png, dimensions))
+/// The image's `bytes`, when they decode.
+fn readable_image(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    decode_pasted_image(&bytes).is_ok().then_some(bytes)
 }
 
 pub(crate) fn decode_pasted_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
