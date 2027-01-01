@@ -14,8 +14,8 @@ use figcraft_doc::anim::motion::TimelineSettings;
 use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
-    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, LAYER_BYTES, Libraries,
-    Node, NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
+    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, LAYER_BYTES, LayerPool,
+    Libraries, Node, NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
 };
 use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -461,13 +461,15 @@ fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatEr
     let mut resolved: HashMap<NodeId, Arc<Node>> = HashMap::with_capacity(ids.len());
     let mut resolving: Vec<NodeId> = Vec::new();
     let mut in_stack: HashMap<NodeId, bool> = HashMap::new();
+    let mut pool = LayerPool::default();
 
     for root_id in ids {
         if resolved.contains_key(&root_id) {
             continue;
         }
-        resolve_chain(root_id, &mut raw, &vectors, &mut resolved, &mut resolving, &mut in_stack, &mut charged, budget)?;
+        resolve_chain(root_id, &mut raw, &vectors, &mut resolved, &mut resolving, &mut in_stack, &mut pool, &mut charged, budget)?;
     }
+    drop(pool);
 
     let mut doc = Document::without_pages(wire.name);
     doc.kind = wire.kind;
@@ -504,6 +506,7 @@ fn resolve_chain(
     resolved: &mut HashMap<NodeId, Arc<Node>>,
     stack: &mut Vec<NodeId>,
     in_stack: &mut HashMap<NodeId, bool>,
+    pool: &mut LayerPool,
     charged: &mut usize,
     budget: usize,
 ) -> Result<(), FormatError> {
@@ -540,7 +543,7 @@ fn resolve_chain(
     while let Some(id) = stack.pop() {
         in_stack.remove(&id);
         let Some(entry) = raw.remove(&id) else { continue };
-        let node = match entry {
+        let mut node = match entry {
             CompactNodeEntry::Full { mut node, vector_ref } => {
                 // `est_node_bytes(&node)` was already charged in `NodesMapVisitor`.
                 if let Some(idx) = vector_ref {
@@ -579,6 +582,8 @@ fn resolve_chain(
                 node
             }
         };
+        // Copies changed alike each came with their own: they share the first one's.
+        pool.share(&mut node);
         resolved.insert(id, Arc::new(node));
     }
     Ok(())

@@ -129,6 +129,10 @@ fn mirrored_layers_are_elided_and_roundtrip_deterministically() {
     let (back, issues) = from_json(text).unwrap();
     assert!(issues.is_empty(), "{issues:?}");
     assert_docs_exact(&doc, &back);
+    // A copy that looks like its source shares the look instead of holding one of its own.
+    for n in back.nodes().filter(|n| matches!(n.kind, NodeKind::Rectangle)) {
+        assert!(n.source.is_none_or(|s| back.node(s).unwrap().look.ptr_eq(&n.look)), "`{}` of {:?}", n.name, n.parent);
+    }
 
     // Resaving produces byte-identical document.json.
     let mut second_json = Vec::new();

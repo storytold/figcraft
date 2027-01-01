@@ -62,6 +62,33 @@ fn copies_share_their_mains_look_and_an_override_unshares_only_its_layer() {
 }
 
 #[test]
+fn copies_changed_alike_share_their_look_once_the_file_is_opened_again() {
+    let mut s = Session::new();
+    let (main, bg, ..) = card(&mut s);
+    let made: Vec<NodeId> = (0..2).map(|i| idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 300 * (i + 1), "y": 0})))).collect();
+    let own: Vec<NodeId> = made.iter().map(|i| copy_of(&s, *i, bg)).collect();
+    for id in &own {
+        ex(&mut s, "node.set", json!({"id": id, "props": {"fill": "#0000ff"}}));
+    }
+    assert!(!shares(&s, own[0], own[1]));
+
+    let path = std::env::temp_dir().join(format!("figcraft-shared-looks-{}.figcraft", std::process::id()));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut s = Session::empty();
+    ex(&mut s, "file.open", json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    assert!(shares(&s, own[0], own[1]) && !shares(&s, own[0], bg));
+    let json = |s: &Session| serde_json::to_string(s.doc().unwrap()).unwrap();
+    let opened = json(&s);
+
+    // They are still two layers: a change of one leaves the other.
+    ex(&mut s, "node.set", json!({"id": own[0], "props": {"fill": "#00ff00"}}));
+    assert_eq!((fill(&s, own[0]), fill(&s, own[1]), fill(&s, bg)), ("00FF00".into(), "0000FF".into(), "EEEEEE".into()));
+    s.undo().unwrap();
+    assert_eq!(json(&s), opened);
+}
+
+#[test]
 fn a_copy_that_only_equals_its_main_keeps_its_own_look() {
     let mut s = Session::new();
     let (main, bg, ..) = card(&mut s);

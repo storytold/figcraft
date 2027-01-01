@@ -20,6 +20,7 @@ pub mod colors;
 pub mod comments;
 pub mod design_review;
 pub mod facilitation;
+mod fingerprint;
 pub mod font_record;
 pub mod geometry;
 pub mod handoff;
@@ -74,7 +75,7 @@ pub use props::*;
 pub use repeat::{MAX_APPLIED_LAYERS, MAX_PATTERN_DEPTH, MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
 pub use shader_code::*;
-pub use share::same_look;
+pub use share::{LayerPool, same_look};
 pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
@@ -1644,6 +1645,8 @@ mod repeat_tests;
 mod section_tone_tests;
 #[cfg(test)]
 mod shader_code_tests;
+#[cfg(test)]
+mod share_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

@@ -432,6 +432,11 @@ fn full_metadata_and_design_review_roundtrip_matches_legacy_json() {
     let decoded = decode_delta_snapshot(&encode_delta_snapshot(&replica).unwrap(), 64 << 20, Limits::default().max_nodes).unwrap();
     assert_eq!(decoded.document().design_review.radii.len(), figcraft_doc::MAX_RADII);
     assert_docs_json_eq(legacy.document(), decoded.document(), "full metadata parity");
+    // A copy that looks like its source shares the look instead of holding one of its own.
+    let doc = decoded.document();
+    for n in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Rectangle)) {
+        assert!(n.source.is_none_or(|s| doc.node(s).unwrap().look.ptr_eq(&n.look)), "`{}` of {:?}", n.name, n.parent);
+    }
 }
 
 #[test]
