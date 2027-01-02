@@ -191,8 +191,20 @@ impl Document {
         }
         let mut d = self.clone();
         for i in ids {
+            let system = self.system_drawing(i);
             if let Some(n) = d.node_mut(i) {
-                n.fill_lists_mut(&mut |ps| ps.iter_mut().filter(|p| !p.show_in_export).for_each(|p| p.visible = false));
+                // The system's graphics still cut what a frame clips with such a fill: at 0% it
+                // stays one.
+                let keeps = system && n.clip && !n.children.is_empty();
+                n.fill_lists_mut(&mut |ps| {
+                    for p in ps.iter_mut().filter(|p| !p.show_in_export) {
+                        if keeps {
+                            p.opacity = 0.0;
+                        } else {
+                            p.visible = false;
+                        }
+                    }
+                });
             }
         }
         std::borrow::Cow::Owned(d)

@@ -56,9 +56,10 @@ fn alpha_fills(doc: &Document, n: &Node, counts: impl Fn(&Paint) -> bool) -> boo
 }
 
 /// Whether `n`'s inner shadows are cast from around its pixels, not its outline: groups (no
-/// outline of their own) and layers whose fills paint their own alpha (see [`alpha_fills`]).
+/// outline of their own) and layers whose fills paint their own alpha (see [`alpha_fills`]). On a page
+/// the system's graphics draw, a fill that is see-through altogether doesn't count.
 pub fn inner_from_pixels(doc: &Document, n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group) || alpha_fills(doc, n, |f| f.visible)
+    matches!(n.kind, NodeKind::Group) || alpha_fills(doc, n, |f| f.visible && (f.opacity > 0.0 || !doc.system_drawing(n.id)))
 }
 
 fn outlines(doc: &Document, n: &Node, fill_counts: fn(&Paint) -> bool) -> Option<Vec<Outline>> {
@@ -252,6 +253,14 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
 /// An inner shadow in a `w` × `h` layer whose `shape` maps through `xf`: everything outside the
 /// shape (shrunk by the spread) at the offset, blurred, tinted and clipped to the shape.
 pub fn inner_shadow(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, s: &Shadow) -> Option<Pixmap> {
+    let mut p = inner_shadow_uncut(shape, w, h, xf, scale, s)?;
+    fx::mask_by(&mut p, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h)?, false);
+    Some(p)
+}
+
+/// [`inner_shadow`] before the shape cuts it: at full strength where the shape's edge crosses a
+/// pixel (and past it), for a layer that is cut as a whole.
+pub(crate) fn inner_shadow_uncut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, s: &Shadow) -> Option<Pixmap> {
     let (dx, dy) = (s.offset.0 * scale, s.offset.1 * scale);
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
     if !(dx.is_finite() && dy.is_finite()) {
@@ -265,7 +274,7 @@ pub fn inner_shadow(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, s: 
     let pad = if reach.is_finite() { reach.ceil().clamp(0.0, 2048.0) as u32 + 2 } else { 2 };
     let at = Affine::translate((f64::from(pad) + dx, f64::from(pad) + dy)) * xf;
     let big = spread_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2)?;
-    inner_from(big, pad, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h)?, scale, s)
+    inner_from(big, pad, (w, h), scale, s)
 }
 
 /// An inner shadow for a layer that isn't one outline (a group): cast inwards from everything
@@ -283,15 +292,17 @@ pub fn inner_shadow_of(cover: &Pixmap, scale: f64, s: &Shadow) -> Option<Pixmap>
     let mut big = Pixmap::new(cover.width() + pad * 2, cover.height() + pad * 2)?;
     big.draw_pixmap(at + whole_px(dx), at + whole_px(dy), cover.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     fx::morph(&mut big, -whole_px(spread));
-    inner_from(big, pad, cover, scale, s)
+    let mut out = inner_from(big, pad, (cover.width(), cover.height()), scale, s)?;
+    fx::mask_by(&mut out, cover, false);
+    Some(out)
 }
 
 /// The inner shadow `s` from `big`: what casts it (the shape at the shadow's offset, less its
 /// spread), `pad` pixels larger each way than the layer, whose pixels `cover` the shape.
-fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, s: &Shadow) -> Option<Pixmap> {
+fn inner_from(mut big: Pixmap, pad: u32, (w, h): (u32, u32), scale: f64, s: &Shadow) -> Option<Pixmap> {
     fx::invert_alpha(&mut big);
     fx::blur(&mut big, s.radius / 2.0 * scale);
-    let mut out = Pixmap::new(cover.width(), cover.height())?;
+    let mut out = Pixmap::new(w, h)?;
     let pad = i32::try_from(pad).ok()?;
     out.draw_pixmap(
         -pad,
@@ -301,7 +312,6 @@ fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, s: &Shadow)
         Transform::identity(),
         None,
     );
-    fx::mask_by(&mut out, cover, false);
     fx::tint(&mut out, color4(s.color));
     Some(out)
 }

@@ -165,3 +165,23 @@ fn for_export_turns_off_text_fills_hidden_from_exports() {
     let orig = d.node(t).unwrap().kind.text().unwrap();
     assert_eq!(shown(&orig.runs[0].style.fills), [true], "the document itself is untouched");
 }
+
+/// On a page drawn as the system draws, a clipping frame's fill hidden from exports stays at 0%: what
+/// the frame clips is cut together with it.
+#[test]
+fn for_export_keeps_a_clipping_frames_fill_at_nothing_for_the_system() {
+    for system in [true, false] {
+        let mut d = Document::new("hidden");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = system;
+        }
+        let f = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.create(f, NodeKind::Rectangle, "In it", 0.0, 0.0, 5.0, 5.0).unwrap();
+        let n = d.get_mut(f).unwrap();
+        (n.clip, n.fills) = (true, vec![Paint { show_in_export: false, ..Paint::solid(RED) }]);
+        let e = d.for_export();
+        let fill = &e.node(f).unwrap().fills[0];
+        assert_eq!((fill.visible, fill.opacity), if system { (true, 0.0) } else { (false, 1.0) });
+    }
+}
