@@ -49,7 +49,7 @@ impl Pixels {
 }
 
 /// The first page of `pdf` rendered back at `scale` pixels per point, over nothing.
-fn rendered_back(pdf: &[u8], scale: f32) -> Pixels {
+pub(crate) fn rendered_back(pdf: &[u8], scale: f32) -> Pixels {
     use craft_pdf::raster::{Options, RenderCache, render};
     let file = craft_pdf::open_slice(pdf, None).unwrap();
     let options = Options { scale: [scale, scale], background: [0; 4], ..Default::default() };
@@ -243,6 +243,56 @@ fn plus_darker_over_a_blurring_layer_under_a_mask_matches_the_png() {
     d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
     let (diff, _) = pdf_vs_png(&d, f);
     assert!(diff <= 3, "{diff} (normal: {normal})");
+}
+
+#[test]
+fn a_blurring_plus_darker_layer_under_a_blurring_mask_matches_the_png() {
+    // The mask's own blur masks too: the pane's blur reads the grey under it as the mask lets it through (whole).
+    let (mut d, f, _, pane) = scene(false);
+    solid(&mut d, f, "FFFFFF");
+    let blur = |r| vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(r)), visible: true }];
+    let mask = d.create(f, NodeKind::Rectangle, "Mask", 20.0, 20.0, 200.0, 120.0).unwrap();
+    solid(&mut d, mask, "FFFFFF");
+    let m = d.get_mut(mask).unwrap();
+    m.fills[0].opacity = 0.2;
+    (m.is_mask, m.effects) = (true, blur(8.0));
+    let back = d.create(f, NodeKind::Rectangle, "Back", 20.0, 20.0, 200.0, 120.0).unwrap();
+    solid(&mut d, back, "B0B0B0");
+    d.reparent(pane, f, None).unwrap();
+    let n = d.get_mut(pane).unwrap();
+    n.fills.clear();
+    (n.effects, n.blend) = (blur(4.0), BlendMode::PlusDarker);
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+}
+
+#[test]
+fn a_mask_blurs_from_further_than_a_plus_darker_layer_it_masks() {
+    // On a clear page, the mask's wide blur reaches a red block beside the small pane, whose own blur doesn't.
+    let (mut d, f, _, pane) = scene(false);
+    for c in d.node(f).unwrap().children.clone() {
+        if c != pane {
+            d.remove(c).unwrap();
+        }
+    }
+    d.get_mut(f).unwrap().fills.clear();
+    let blur = |r| vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(r)), visible: true }];
+    let block = d.create(f, NodeKind::Rectangle, "Block", 0.0, 0.0, 90.0, 160.0).unwrap();
+    solid(&mut d, block, "E03030");
+    let mask = d.create(f, NodeKind::Rectangle, "Mask", 0.0, 0.0, 240.0, 160.0).unwrap();
+    solid(&mut d, mask, "FFFFFF");
+    let m = d.get_mut(mask).unwrap();
+    m.fills[0].opacity = 0.2;
+    (m.is_mask, m.effects) = (true, blur(40.0));
+    let back = d.create(f, NodeKind::Rectangle, "Back", 0.0, 0.0, 240.0, 160.0).unwrap();
+    solid(&mut d, back, "B0B0B0");
+    d.reparent(pane, f, None).unwrap();
+    let n = d.get_mut(pane).unwrap();
+    (n.transform, n.width, n.height) = (figcraft_geom::Affine::translate((100.0, 60.0)), 40.0, 40.0);
+    n.fills.clear();
+    (n.effects, n.blend) = (blur(2.0), BlendMode::PlusDarker);
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
 }
 
 #[test]

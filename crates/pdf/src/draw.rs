@@ -548,7 +548,14 @@ impl<'a> Exporter<'a> {
             self.masking += 1;
             // The mask is drawn by itself: a blend in it reaches only the mask.
             self.scopes.push(Scope::Run { mask: None, layers: vec![mask_id] });
-            self.node(&mut ms, mask_id, xf, depth + 1, true);
+            // One with background blur or glass in it is an image: they read what lies under the mask.
+            match self.mask_pixels(mask_id, depth, shown) {
+                Some((pix, view)) => {
+                    let image = Raster::new(&pix, Self::view_rect(&view), self.ink());
+                    self.place_raster(&mut ms, &image, 1.0, BlendMode::Normal);
+                }
+                None => self.node(&mut ms, mask_id, xf, depth + 1, true),
+            }
             self.scopes.pop();
             self.masking -= 1;
             ms.finish();

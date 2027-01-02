@@ -90,3 +90,167 @@ fn pdf_places_the_backdrop_image() {
     d.get_mut(pane).unwrap().effects = vec![Effect::layer_blur()];
     assert!(both > images(&d, f), "{both}");
 }
+
+/// The PDF draws a mask with a background blur as the PNG export does (#4406): cut by the page's edge, with a
+/// layer blur too, reading an earlier layer of its mask group (a translucent one too), with plus darker, and in an auto
+/// layout that paints its first child on top, where what it masks isn't under it.
+#[test]
+fn a_masks_backdrop_effects_mask_as_in_the_png() {
+    let blur = || Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)), visible: true };
+    type Setup = fn(&mut Document, NodeId, NodeId);
+    /// The mask in a mask group over a white rectangle, on a transparent page.
+    fn grouped(d: &mut Document, f: NodeId, m: NodeId) -> NodeId {
+        d.get_mut(f).unwrap().fills.clear();
+        d.get_mut(m).unwrap().is_mask = false;
+        let side = d.create(f, NodeKind::Rectangle, "Side", 60.0, 40.0, 40.0, 80.0).unwrap();
+        solid(d, side, "FFFFFF");
+        let g = d.create(f, NodeKind::Group, "Mask group", 0.0, 0.0, 1.0, 1.0).unwrap();
+        d.reparent(side, g, None).unwrap();
+        d.reparent(m, g, None).unwrap();
+        d.reparent(g, f, Some(0)).unwrap();
+        d.get_mut(g).unwrap().is_mask = true;
+        g
+    }
+    // Each with the coverage it reaches at least.
+    let cases: [(&str, u8, Setup); 8] = [
+        ("inside the page", 200, |_, _, _| {}),
+        ("over the page's edge", 200, |d, _, m| d.get_mut(m).unwrap().width = 200.0),
+        ("with a layer blur", 200, |d, _, m| d.get_mut(m).unwrap().effects.push(Effect::layer_blur())),
+        ("in a mask group", 200, |d, f, m| _ = grouped(d, f, m)),
+        ("in a translucent mask group", 100, |d, f, m| {
+            let g = grouped(d, f, m);
+            d.get_mut(g).unwrap().opacity = 0.5;
+        }),
+        ("with plus darker", 200, |d, _, m| d.get_mut(m).unwrap().blend = figcraft_color::BlendMode::PlusDarker),
+        ("over its frame's own strokes, on a transparent page", 200, |d, f, _| {
+            let n = d.get_mut(f).unwrap();
+            (n.strokes, n.clip) = (std::mem::take(&mut n.fills), false);
+            (n.stroke.weight, n.stroke.align) = (60.0, figcraft_doc::StrokeAlign::Inside);
+        }),
+        ("first child on top, on a transparent page", 40, |d, f, _| {
+            let n = d.get_mut(f).unwrap();
+            n.fills.clear();
+            n.layout = Some(figcraft_doc::AutoLayout { reverse_z: true, ..Default::default() });
+        }),
+    ];
+    for (why, least, setup) in cases {
+        let (mut d, f, mask) = scene(EffectKind::Glass(Glass::default()));
+        for c in d.node(f).unwrap().children.clone() {
+            if c != mask {
+                d.remove(c).unwrap();
+            }
+        }
+        let n = d.get_mut(mask).unwrap();
+        n.fills = vec![Paint::solid(Color { a: 0.2, ..Color::WHITE })];
+        (n.effects, n.is_mask) = (vec![blur()], true);
+        setup(&mut d, f, mask);
+        let content = d.create(f, NodeKind::Rectangle, "Content", 0.0, 0.0, 240.0, 160.0).unwrap();
+        solid(&mut d, content, "0000FF");
+        let opts = PdfOptions::default();
+        let mut ex = Exporter::new(&d, &opts);
+        (ex.page_rect, ex.page_ids) = (Rect::new(0.0, 0.0, 240.0, 160.0), vec![f]);
+        let id = d.node(f).unwrap().children[0];
+        let (pix, view) = ex.mask_pixels(id, 1, false).unwrap();
+        let png = figcraft_render::render_node(&d, f, view.scale).unwrap();
+        // Blue through the mask: as much as the mask's alpha, over the red page or nothing.
+        let (ox, oy) = ((view.origin.0 * view.scale).round() as u32, (view.origin.1 * view.scale).round() as u32);
+        let mut seen = [255, 0];
+        for (x, y) in (2..view.width - 2).step_by(3).flat_map(|x| (2..view.height - 2).step_by(3).map(move |y| (x, y))) {
+            let (got, want) = (pix.pixel(x, y).unwrap().alpha(), png.pixel(x + ox, y + oy).unwrap());
+            let want = if want.alpha() == 255 { 255 - ((u32::from(want.red()) * 255) / 0xE0).min(255) as u8 } else { want.alpha() };
+            assert!(got.abs_diff(want) <= 4, "{why}: at ({x}, {y}) the PDF masks with {got}, the PNG with {want}");
+            seen = [seen[0].min(got), seen[1].max(got)];
+        }
+        assert!(seen[1] > least, "{why}: the blur masks too: {seen:?}");
+        let (diff, _) = crate::plus_darker_tests::pdf_vs_png(&d, f);
+        assert!(diff <= 4, "{why}: the exported PDF is {diff} off the PNG");
+    }
+}
+
+/// A group's inner shadow lies over its layers, so a mask in it doesn't read that.
+#[test]
+fn a_mask_doesnt_read_its_groups_inner_shadow() {
+    let (mut d, f, mask) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0)));
+    let g = d.create(f, NodeKind::Group, "Group", 0.0, 0.0, 1.0, 1.0).unwrap();
+    let under = d.create(g, NodeKind::Rectangle, "Under", 80.0, 40.0, 120.0, 80.0).unwrap();
+    solid(&mut d, under, "FFFFFF");
+    d.reparent(mask, g, None).unwrap();
+    let n = d.get_mut(mask).unwrap();
+    (n.is_mask, n.mask_type) = (true, figcraft_doc::MaskType::Luminance);
+    let content = d.create(g, NodeKind::Rectangle, "Content", 80.0, 40.0, 120.0, 80.0).unwrap();
+    solid(&mut d, content, "0000FF");
+    let mut shadow = Effect::inner_shadow();
+    if let EffectKind::InnerShadow(s) = &mut shadow.kind {
+        (s.offset, s.radius, s.color) = ((40.0, 0.0), 0.0, Color { a: 0.5, ..Color::BLACK });
+    }
+    d.get_mut(g).unwrap().effects = vec![shadow];
+    let (diff, _) = crate::plus_darker_tests::pdf_vs_png(&d, f);
+    assert!(diff <= 4, "{diff}");
+}
+
+/// A mask reads its group's drop shadow only where that is drawn before the group's layers: in a pass-through group with
+/// a layer that blends with what lies under the group.
+#[test]
+fn a_mask_reads_its_groups_drop_shadow_as_in_the_png() {
+    use figcraft_color::BlendMode;
+    for blend in [BlendMode::Normal, BlendMode::PassThrough] {
+        let (mut d, f, mask) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0)));
+        for c in d.node(f).unwrap().children.clone() {
+            if c != mask {
+                d.remove(c).unwrap();
+            }
+        }
+        d.get_mut(f).unwrap().fills.clear();
+        let g = d.create(f, NodeKind::Group, "Group", 0.0, 0.0, 1.0, 1.0).unwrap();
+        // Its shadow falls under the mask.
+        let side = d.create(g, NodeKind::Rectangle, "Side", 0.0, 40.0, 50.0, 80.0).unwrap();
+        solid(&mut d, side, "FFFFFF");
+        d.reparent(mask, g, None).unwrap();
+        let n = d.get_mut(mask).unwrap();
+        (n.fills, n.is_mask) = (vec![Paint::solid(Color { a: 0.2, ..Color::WHITE })], true);
+        let content = d.create(g, NodeKind::Rectangle, "Content", 80.0, 40.0, 120.0, 80.0).unwrap();
+        solid(&mut d, content, "0000FF");
+        d.get_mut(content).unwrap().blend = BlendMode::Screen;
+        let mut shadow = Effect::drop_shadow();
+        if let EffectKind::DropShadow(s) = &mut shadow.kind {
+            (s.offset, s.radius, s.color, s.show_behind) = ((120.0, 0.0), 0.0, Color::BLACK, true);
+        }
+        let n = d.get_mut(g).unwrap();
+        (n.effects, n.blend) = (vec![shadow], blend);
+        let (diff, _) = crate::plus_darker_tests::pdf_vs_png(&d, f);
+        assert!(diff <= 4, "{blend:?}: {diff}");
+    }
+}
+
+/// A frame's fill goes on into the print bleed under a mask with a background blur, so the blur doesn't fade at the trim.
+#[test]
+fn a_masks_background_blur_doesnt_fade_at_the_trim() {
+    let (mut d, f, mask) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)));
+    let n = d.get_mut(mask).unwrap();
+    (n.transform, n.is_mask) = (Affine::translate((170.0, 40.0)), true);
+    let content = d.create(f, NodeKind::Rectangle, "Content", 0.0, 0.0, 300.0, 160.0).unwrap();
+    solid(&mut d, content, "0000FF");
+    let opts = PdfOptions { print: figcraft_doc::PrintSettings { bleed: 10.0, ..Default::default() }, ..Default::default() };
+    let back = crate::plus_darker_tests::rendered_back(&crate::export_pdf(&d, &[f], &opts).unwrap(), 2.0);
+    let at = |x: f64| back.at(((x + 10.0) * 2.0) as u32, 180);
+    for x in [200.0, 238.0, 241.0, 248.0] {
+        assert!(at(x)[2] >= 250 && at(x)[0] <= 5, "at {x}: {:?}", at(x));
+    }
+}
+
+/// A mask's own background blur masks too, as on the canvas: its image is drawn in the soft mask (#4406).
+#[test]
+fn pdf_draws_a_masks_background_blur() {
+    let (mut d, f, pane) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)));
+    d.get_mut(pane).unwrap().is_mask = true;
+    let content = d.create(f, NodeKind::Rectangle, "Content", 0.0, 0.0, 240.0, 160.0).unwrap();
+    solid(&mut d, content, "FFFFFF");
+    let images = |d: &Document| {
+        let pdf = crate::export_pdf(d, &[f], &PdfOptions::default()).unwrap();
+        String::from_utf8_lossy(&pdf).matches("/Subtype/Image").count()
+    };
+    let with = images(&d);
+    d.get_mut(pane).unwrap().effects.clear();
+    let without = images(&d);
+    assert!(with > without, "{with} / {without}");
+}
