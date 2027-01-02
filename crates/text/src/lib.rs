@@ -104,15 +104,15 @@ fn cost(t: &figcraft_doc::TextData, l: &TextLayout) -> usize {
     let coords = l
         .glyphs
         .iter()
-        .filter(|g| !g.coords.is_empty() && seen.insert(g.coords.as_ptr()))
+        .filter(|g| seen.insert(g.coords.as_ptr()))
         .map(|g| std::mem::size_of_val(g.coords.as_ref()).saturating_add(2 * std::mem::size_of::<usize>()));
     base.into_iter().chain(styles.map(style_storage)).chain(coords).fold(0, usize::saturating_add)
 }
 
-/// Bytes the cached layouts may hold together, and the most one may take (a layout past it isn't
-/// kept): many sizes of a large text, changed one after another, can't pile up.
+/// Bytes the cached layouts may hold together. A layout that alone takes more isn't kept; any smaller one
+/// is, and starts the cache over when it doesn't fit beside the others: many sizes of a large text,
+/// changed one after another, can't pile up.
 const LAYOUT_CACHE_BYTES: usize = 256 << 20;
-const LAYOUT_CACHED_MAX_BYTES: usize = 32 << 20;
 
 impl Cached {
     fn is_for(&self, t: &figcraft_doc::TextData, w: Option<u64>, h: Option<u64>) -> bool {
@@ -208,7 +208,7 @@ impl LayoutCache {
         layout: &std::sync::Arc<TextLayout>,
         bytes: usize,
     ) {
-        if bytes > LAYOUT_CACHED_MAX_BYTES {
+        if bytes > LAYOUT_CACHE_BYTES {
             return;
         }
         if let Some(bucket) = self.buckets.get_mut(&key) {
