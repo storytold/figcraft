@@ -198,6 +198,11 @@ mod platform {
                         let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(true));
                         hwnd.ShowWindow(co::SW::MINIMIZE);
                         hwnd.ShowWindow(co::SW::RESTORE);
+                        // Minimizing handed the top spot to the next window; restoring alone
+                        // does not always take it back (the other window stays on top of the
+                        // maximized one), so raise this window explicitly.
+                        let _ = hwnd.BringWindowToTop();
+                        let _ = hwnd.SetForegroundWindow();
                         let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(false));
                     }
                 }
