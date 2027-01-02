@@ -1495,6 +1495,31 @@ impl Document {
         self.link_layer_text_styles();
     }
 
+    /// Record as an override the interactions an instance's layer doesn't share with its main
+    /// layer. Files saved after a Penpot import can lack the record, and an edit of the main
+    /// component would then replace the layer's interactions with the main layer's.
+    pub fn record_own_interactions(&mut self) {
+        let own: Vec<NodeId> = self
+            .nodes()
+            .filter(|n| !n.overrides.contains("interactions"))
+            .filter(|n| {
+                let main = n.source.and_then(|s| self.node(s));
+                // An instance keeps its own interactions without an override of its main's.
+                main.is_some_and(|m| {
+                    !matches!(m.kind, NodeKind::Component { .. })
+                        && !(m.interactions.len() == n.interactions.len()
+                            && m.interactions.iter().zip(&n.interactions).all(|(a, b)| a.same_definition(b)))
+                })
+            })
+            .map(|n| n.id)
+            .collect();
+        for id in own {
+            if let Some(n) = self.nodes.get_mut(&id) {
+                n.make_mut().overrides.insert("interactions".into());
+            }
+        }
+    }
+
     /// Text layers linked to a text style whose chars carry no link (files from before per-char
     /// links, importers that link layers): every char links to it, what it sets unlike the style
     /// kept as a local change; a layer whose style is gone unlinks.

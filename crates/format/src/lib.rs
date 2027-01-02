@@ -592,6 +592,7 @@ fn parse_json_counting(text: &str) -> Result<(Document, Vec<String>, ImageIndex,
         doc.repair();
     }
     let removed = before.saturating_sub(doc.node_count());
+    doc.record_own_interactions();
     // Reported, not repaired: the code stays as written for whoever fixes it.
     issues.extend(doc.shader_issues());
     Ok((doc, issues, images, removed))
