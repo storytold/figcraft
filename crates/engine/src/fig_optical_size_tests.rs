@@ -37,3 +37,42 @@ fn a_fig_import_sets_the_optical_size_to_the_text_size() {
     assert_eq!(opsz(&back, "Body"), Some(17.0));
     assert_eq!(opsz(&back, "Title"), Some(34.0));
 }
+
+/// macOS only, as above: in an instance on another variable mode, the optical size is that of the
+/// text size of this mode.
+#[test]
+fn a_fig_import_sets_the_optical_size_to_the_text_size_of_the_mode() {
+    if !std::path::Path::new("/System/Library/Fonts/SFNS.ttf").exists() {
+        return;
+    }
+    figcraft_text::fontdb::scan_system_fonts();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let id = |r: serde_json::Value| r["id"].as_u64().unwrap();
+    let card = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 80, "name": "Card"})).unwrap());
+    let props = json!({"fontFamily": "SF Pro", "fontStyle": "Regular", "fontSize": 34});
+    let text = id(s.execute("text.create", &json!({"text": "Handgloves", "x": 0, "y": 0, "parent": card, "name": "Title", "props": props})).unwrap());
+    let card = id(s.execute("component.create", &json!({"ids": [card]})).unwrap());
+    s.execute("variable.createCollection", &json!({"name": "Screen", "modes": ["Desktop", "Mobile"]})).unwrap();
+    let values = json!({"Desktop": 34, "Mobile": 17});
+    s.execute("variable.create", &json!({"collection": "Screen", "name": "title", "type": "number", "values": values})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [text], "field": "fontSize", "variable": "title"})).unwrap();
+    let phone = id(s.execute("frame.create", &json!({"x": 0, "y": 200, "width": 300, "height": 200, "name": "Phone"})).unwrap());
+    s.execute("instance.create", &json!({"component": card, "x": 0, "y": 0, "parent": phone})).unwrap();
+    let mut doc = s.doc().unwrap().clone();
+    let screen = doc.variables.collection("Screen").unwrap();
+    let (screen, mobile) = (screen.id.clone(), screen.modes[1].id.clone());
+    doc.node_mut(figcraft_doc::NodeId(phone)).unwrap().var_modes.insert(screen, mobile);
+
+    let (bytes, _) = figcraft_format::fig::export(&doc, None).unwrap();
+    let back = crate::cmd::file::load_fig(&bytes, "x").unwrap().unwrap().doc;
+    let f = figcraft_text::fontdb::find_face("SF Pro", "Regular").unwrap();
+    if f.axis("opsz").is_none() || f.instance("Regular").is_none() {
+        return;
+    }
+    let phone = back.nodes().find(|n| n.name == "Phone").unwrap().id;
+    let title = back.subtree(phone).into_iter().filter_map(|i| back.node(i)).find(|n| n.name == "Title").unwrap();
+    let NodeKind::Text(td) = &title.kind else { panic!("{:?}", title.kind) };
+    assert_eq!(td.style.font_size, 17.0);
+    assert_eq!(td.style.variations.get("opsz"), Some(&17.0));
+}

@@ -1628,6 +1628,68 @@ pub(crate) fn apply_paint_bindings_on_load(doc: &mut Document) {
     doc.mark_dirty(pending);
 }
 
+/// Settle the bound layers inside a `.fig` file's instances before the document is first shown.
+/// Where an instance is on another variable mode than its main, the file saves the sizes and places
+/// its layers have there, but a layer sized by a variable still has the main's size, and the other
+/// bound values are the main's too. They are set with no new layout, as the saved one is right
+/// already; only a layer that fills its parent along its other side takes that side from it.
+pub(crate) fn settle_instance_bindings_on_load(doc: &mut Document) {
+    use figcraft_doc::Sizing;
+    if doc.nodes().all(|n| n.var_modes.is_empty()) {
+        return;
+    }
+    let pending = doc.take_dirty();
+    let bound = doc.nodes().filter(|n| !n.bound.is_empty() && crate::components::inside_instance(doc, n.id)).map(|n| n.id).collect();
+    let is_size = |f: &str| matches!(f, "width" | "height");
+    apply_bindings_matching(doc, Some(&bound), |f| !is_size(f) && !f.starts_with(crate::components::PROP_BINDING));
+    let mut filled = std::collections::BTreeSet::new();
+    for id in bound {
+        let Some(n) = doc.node(id) else { continue };
+        let modes = doc.modes_for(id);
+        let size = |field: &str, saved: f64| match n.bound.get(field).and_then(|v| doc.variables.resolve(v, &modes)) {
+            Some(VariableValue::Number(x)) if x.is_finite() => (x * scale_of(doc, id)).max(0.0),
+            _ => saved,
+        };
+        let (mut w, mut h) = (size("width", n.width), size("height", n.height));
+        // Like the layout, which limits no other layer.
+        if n.layout.is_some() || super::arrange::in_auto_layout_flow(doc, id) {
+            let cl = &n.child_layout;
+            (w, h) = (figcraft_layout::clamp_size(w, cl.min_w, cl.max_w), figcraft_layout::clamp_size(h, cl.min_h, cl.max_h));
+        }
+        // The file has neither side for this mode, also when the bound one is the main's.
+        if n.bound.keys().any(|f| is_size(f)) && [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill) {
+            filled.extend(n.parent);
+        }
+        figcraft_layout::set_size(doc, id, w, h);
+    }
+    // Outermost first. The layout only gives a bound layer the side it fills or hugs, which the file
+    // doesn't have. The rest is in place already, and resizing what is around would move it again.
+    let mut filled: Vec<_> = filled.into_iter().collect();
+    filled.sort_by_key(|f| doc.ancestors(*f).len());
+    for frame in filled {
+        let sized = |n: &figcraft_doc::Node| {
+            n.bound.keys().any(|f| is_size(f))
+                && [n.child_layout.sizing_h, n.child_layout.sizing_v].iter().any(|s| *s != Sizing::Fixed)
+                && (n.id == frame || super::arrange::in_auto_layout_flow(doc, n.id))
+        };
+        let saved: Vec<_> = doc.subtree(frame).into_iter().filter_map(|i| doc.node_arc(i)).map(|n| (n.clone(), sized(n))).collect();
+        figcraft_layout::layout_frame(doc, frame, &crate::measure::TextMeasure);
+        for (saved, sized) in saved {
+            if doc.node(saved.id).is_none_or(|n| *n == *saved) {
+                continue;
+            }
+            let Some(n) = doc.node_mut(saved.id) else { continue };
+            if sized {
+                n.transform = saved.transform;
+            } else {
+                *n = (*saved).clone();
+            }
+        }
+    }
+    doc.take_dirty();
+    doc.mark_dirty(pending);
+}
+
 /// The bound fields holding a length: what the Scale tool scales, so what an instance's scale
 /// factor multiplies a number variable by (#2090).
 pub(crate) const LENGTH_FIELDS: &[&str] = &[
