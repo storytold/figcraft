@@ -92,6 +92,23 @@ fn an_instance_keeps_its_memory_and_reports_panel_changes() {
 }
 
 #[test]
+fn disabled_panel_buttons_cannot_be_pressed_and_keep_their_state_on_readback() {
+    let source = json!({"controls":[
+        {"type":"button","name":"apply","style":"primary","disabled":true},
+        {"type":"button","name":"cancel","style":"secondary"}
+    ]});
+    let panel = Panel::parse(&source.to_string()).unwrap();
+    assert!(!panel.control("apply").unwrap().is_pressable(16));
+    assert!(panel.control("cancel").unwrap().is_pressable(16));
+    assert_eq!(json!(panel)["controls"], source["controls"]);
+    for bad in [json!({"type":"button","style":"wrong"}), json!({"type":"button","disabled":"false"}), json!({"type":"text","disabled":true})] {
+        let mut control = bad;
+        control["name"] = json!("field");
+        assert!(Panel::parse(&json!({"controls":[control]}).to_string()).is_err());
+    }
+}
+
+#[test]
 fn settings_go_through_the_host() {
     let m = v2_module(
         r#"(data (i32.const 0) "k") (data (i32.const 10) "[1,2]") (data (i32.const 20) "\"far too long\"")"#,

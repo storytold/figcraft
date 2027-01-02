@@ -1139,14 +1139,14 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
 }
 
 /// Parameters or panel controls in two columns (label, field `field_w` wide); buttons in a row share
-/// one line, the first button filled; with plugin API `api` 10 a named image is pressed like a
+/// one line, the first button filled by default; with plugin API `api` 10 a named image is pressed like a
 /// button. Returns what the user did to which control.
 fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, api: u32, t: &Tokens, field_w: f32) -> Vec<Used> {
     // A tap can commit a field and press a button in one frame. Apply the field change before
     // delivering the button event, regardless of the controls' visual order.
     let mut used = Vec::new();
     let mut button_hits = Vec::new();
-    let mut first_button = true;
+    let mut first_button = !params.iter().any(|b| b.button_primary() == Some(true));
     egui::Grid::new(("plugin_controls", salt)).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
         for row in params.chunk_by(|a, b| a.kind == ParamKind::Button && b.kind == ParamKind::Button) {
             let Some(p) = row.first() else { continue };
@@ -1176,7 +1176,20 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
                 ParamKind::Button => {
                     let button = ui
                         .horizontal(|ui| {
-                            let pressed = row.iter().filter(|b| widgets::button(ui, b.title(), std::mem::take(&mut first_button), true).clicked());
+                            let pressed = row.iter().filter(|b| {
+                                let first = std::mem::take(&mut first_button);
+                                let primary = b.button_primary().unwrap_or(first);
+                                let resp = widgets::button(ui, b.title(), primary, !b.disabled);
+                                // The plugin supplied a literal label, never a tooltip with a shortcut.
+                                if b.title().contains("  ") {
+                                    crate::a11y::named_button(&resp, b.title());
+                                    resp.ctx.accesskit_node_builder(resp.id, |n| n.clear_keyboard_shortcut());
+                                }
+                                if b.disabled {
+                                    crate::a11y::disabled(&resp);
+                                }
+                                !b.disabled && resp.clicked()
+                            });
                             pressed.last().map(|b| Used::Set(b.name.clone(), Value::Null))
                         })
                         .inner;

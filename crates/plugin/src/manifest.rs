@@ -306,6 +306,14 @@ pub struct PluginCommand {
     pub params: Vec<Param>,
 }
 
+/// Emphasis chosen by the author of a panel button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ButtonStyle {
+    Primary,
+    Secondary,
+}
+
 /// A command parameter: a form field in the app, a key of `params` everywhere.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Param {
@@ -330,6 +338,12 @@ pub struct Param {
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    /// Optional emphasis for a panel button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<ButtonStyle>,
+    /// A disabled button stays visible but cannot trigger a callback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 /// The kind of value a parameter takes.
@@ -357,6 +371,11 @@ pub enum ParamKind {
 }
 
 impl Param {
+    /// The button's explicit emphasis, if the panel overrides the default.
+    pub fn button_primary(&self) -> Option<bool> {
+        self.style.map(|style| style == ButtonStyle::Primary)
+    }
+
     /// The label shown in the form.
     pub fn title(&self) -> &str {
         if self.label.is_empty() { &self.name } else { &self.label }
@@ -371,7 +390,7 @@ impl Param {
     /// plugin written for API `api` 10 or later) an image with a name.
     pub fn is_pressable(&self, api: u32) -> bool {
         match self.kind {
-            ParamKind::Button => true,
+            ParamKind::Button => !self.disabled,
             ParamKind::Image => api >= 10 && !self.name.is_empty(),
             _ => false,
         }
@@ -432,6 +451,9 @@ impl Param {
     fn check(&mut self) -> Result<(), String> {
         if !(matches!(self.kind, ParamKind::Note | ParamKind::Image) && self.name.is_empty()) {
             check_id("parameter name", &self.name, MAX_NAME)?;
+        }
+        if self.kind != ParamKind::Button && (self.style.is_some() || self.disabled) {
+            return Err(format!("parameter `{}`: only buttons take `style` or `disabled`", self.name));
         }
         let max = if self.kind == ParamKind::Note { MAX_TEXT } else { MAX_LABEL };
         self.label = clean("parameter label", &self.label, max)?;

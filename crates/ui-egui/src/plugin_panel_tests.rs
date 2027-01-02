@@ -800,6 +800,60 @@ fn tab_reaches_a_named_image_and_enter_or_space_presses_it() {
     assert_eq!(last_event(&u)["control"], "logo");
 }
 
+#[test]
+fn a_disabled_button_blocks_clicks_and_events_and_tab_reaches_the_primary_action() {
+    use egui::accesskit::Role;
+    for api in [10, 16] {
+        let mut s = Session::new();
+        let spec = json!({"placement":"sidebar","controls":[
+            {"type":"button","name":"wait","label":"Wait","style":"secondary","disabled":true},
+            {"type":"button","name":"apply","label":"Add  item","style":"primary"}
+        ]});
+        let id = "org.test.actions";
+        open_plugin(&mut s, id, api, &module_showing(&spec));
+        let err = s.execute("plugin.event", &json!({"id":id,"control":"wait"})).unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let wait = centre(&mut u, "Wait", Role::Button);
+        let add = centre(&mut u, "Add  item", Role::Button);
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let button = |label: &str| nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Button && n.label() == Some(label)).unwrap();
+        assert!(button("Wait").is_disabled());
+        assert_eq!(button("Add  item").keyboard_shortcut(), None);
+        let accent = crate::theme::Tokens::get(&u.ctx).accent;
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.contains(add) && r.fill==accent)));
+        let before = layers(&u);
+        u.button(wait, true);
+        u.button(wait, false);
+        assert_eq!(layers(&u), before);
+        let press = |u: &mut Ui, key, modifiers| {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            u.frame(vec![event(true), event(false)]);
+            u.frame(vec![]);
+        };
+        press(&mut u, egui::Key::F6, egui::Modifiers::SHIFT);
+        for _ in 0..100 {
+            let name = crate::a11y::focused_name(&u.ctx);
+            assert_ne!(name, "Wait");
+            if name == "Add  item" {
+                break;
+            }
+            press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+        }
+        assert_eq!(crate::a11y::focused_name(&u.ctx), "Add  item");
+        assert_eq!(layers(&u), before);
+        press(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(last_event(&u)["control"], "apply");
+        // The test module makes a rectangle for every callback. API 16 delivers the resulting
+        // document change once too, whereas API 10 only receives the button event.
+        assert_eq!(layers(&u), before + 1 + usize::from(api == 16));
+        assert!(figcraft_engine::plugins::pending_panel_events(&u.app.session).is_empty());
+    }
+}
+
 /// `plugin.event` presses a named picture headless with API 10; a picture without a name can't be
 /// addressed, and an image is no field (a value sent with it is ignored).
 #[test]
