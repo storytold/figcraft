@@ -11,8 +11,8 @@ use eframe::wgpu::{AdapterInfo, Backend, Backends, DeviceType, Dx12Compiler, Dx1
 
 use crate::control_server::bind;
 use crate::graphics::{
-    ATTEMPT_ENV, Attempt, Display, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, choose, current, display_gpu, follow_monitors, monitor_gpu,
-    names, next, port_wait, restart_command,
+    ATTEMPT_ENV, Attempt, Display, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, caught, choose, current, display_gpu, follow_monitors,
+    monitor_gpu, names, next, port_wait, restart_command,
 };
 
 /// What eframe offers when `WGPU_BACKEND` isn't set.
@@ -133,7 +133,9 @@ fn every_attempt_compiles_with_fxc_and_leaves_the_indirect_validation_out() {
         if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
             assert!(!create.instance_descriptor.flags.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
         }
-        if std::env::var_os("WGPU_POWER_PREF").is_none() {
+        if let Some(preference) = PowerPreference::from_env() {
+            assert_eq!(create.power_preference, preference);
+        } else {
             // The high-performance GPU of a laptop with two drew garbage under nouveau (#316), but
             // it is still tried when the power-saving one fails.
             let want = if attempt.fast { PowerPreference::HighPerformance } else { PowerPreference::LowPower };
@@ -245,6 +247,18 @@ fn a_window_on_warp_starts_again_with_opengl_offered_or_says_why_it_ended() {
 fn a_graphics_failure_while_starting_up_starts_the_next_attempt() {
     let plan = Plan::new(None, false, false, DEFAULTS, None, false);
     assert_eq!(finish(&plan, eframe::Error::Wgpu(WgpuError::NoSurfaceFormatsAvailable)), (true, vec![(1, false)]));
+}
+
+#[test]
+fn an_unsupported_surface_at_startup_retries_the_gpu() {
+    let plan = Plan::new(None, false, false, DEFAULTS, None, false);
+    // Payload of egui-wgpu's Option::expect when the adapter loses the surface.
+    let surface = || "The surface isn't supported by this adapter".to_owned();
+    let error = caught(Err(Box::new(surface())), 0).expect_err("unsupported startup surface");
+    assert_eq!(finish(&plan, error), (true, vec![(1, false)]));
+    assert!(std::panic::catch_unwind(|| caught(Err(Box::new(surface())), STARTUP_FRAMES)).is_err());
+    let unrelated = std::panic::catch_unwind(|| caught(Err(Box::new(42_u32)), 0)).expect_err("unrelated panic propagates");
+    assert_eq!(unrelated.downcast_ref::<u32>(), Some(&42));
 }
 
 const NVIDIA: (u32, u32) = (0x10de, 0x1c03);

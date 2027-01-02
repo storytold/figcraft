@@ -41,7 +41,8 @@
 //! that is its only other try); and on Windows last OpenGL with lower requirements, each on its own
 //! so that OpenGL starts only when Direct3D 12 failed. An OpenGL start on Windows can still hang on
 //! an input language change. The attempts are a fixed list, so this ends; the message the last one
-//! shows names what was tried.
+//! shows names what was tried. An unsupported surface reported by egui-wgpu as a panic during
+//! startup follows the same retry path (see [`caught`]).
 //!
 //! Every other start asks for the power-saving GPU: the canvas is drawn on the processor and the GPU only
 //! shows the window, so a faster GPU gains nothing. eframe's default, the high-performance GPU,
@@ -444,6 +445,25 @@ impl Plan {
         crate::startup::failed(error, quiet, tried.as_deref());
         result
     }
+}
+
+/// Run the native window inside an unwind boundary so [`caught`] can handle a lost startup surface.
+pub fn run_native(options: eframe::NativeOptions, app: eframe::AppCreator<'_>) -> std::thread::Result<eframe::Result> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::run_native(figcraft_ui_egui::channel::name(), options, app)))
+}
+
+/// egui-wgpu calls `expect` when the window has no default surface configuration (#3723).
+/// Let startup retry that failure just as it retries a returned surface error.
+pub fn caught(run: std::thread::Result<eframe::Result>, frames: u64) -> eframe::Result {
+    let panic = match run {
+        Ok(result) => return result,
+        Err(panic) => panic,
+    };
+    let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+    if frames < STARTUP_FRAMES && message == Some("The surface isn't supported by this adapter") {
+        return Err(eframe::egui_wgpu::WgpuError::NoSurfaceFormatsAvailable.into());
+    }
+    std::panic::resume_unwind(panic)
 }
 
 /// The app with the same arguments as attempt `attempt`, and after a window on WARP (`warp`) with
