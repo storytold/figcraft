@@ -75,7 +75,7 @@ impl Store {
                 ));
             }
         }
-        let used_all: u64 = self.files.keys().map(|id| self.bytes(id)).sum();
+        let used_all = self.total_bytes();
         let fits = |n: u64| {
             for &(times, _, used) in &blocks {
                 let cap = max_ip.saturating_mul(u64::from(times));
@@ -169,6 +169,7 @@ impl Store {
         let (links, bytes_kept) = (vec![edit.clone(), view.clone()], (bytes.len() + LOG_HEADER) as u64);
         let entry = Entry { meta, links, log: None, bytes: bytes_kept, forced: 0, parked: None, opened_written };
         self.files.insert(id.clone(), entry);
+        self.check_capacity();
         let info = self.files.get(&id).map(|e| self.info(&id, e, None)).ok_or("the file vanished")?;
         match ip {
             Some(ip) => log::info!("event=published file={id} bytes={} ip={ip} by=public", bytes.len()),
@@ -237,11 +238,12 @@ impl Store {
         let due: Vec<String> =
             self.files.iter().filter(|(_, e)| e.log.is_none() && self.expires(&e.meta).is_some_and(|x| x <= t)).map(|(id, _)| id.clone()).collect();
         for id in &due {
-            match self.remove(id) {
+            match self.remove_file(id) {
                 Ok(()) => log::info!("event=expired file={id}"),
                 Err(e) => log::warn!("event=expire_failed file={id} reason={e:?}"),
             }
         }
+        self.check_capacity();
         due
     }
 

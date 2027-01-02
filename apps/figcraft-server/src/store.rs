@@ -55,6 +55,7 @@ use crate::directory::{Directory, DirectoryConfig};
 use crate::disk::{self, ACTIONS, ASSET_ACTIONS, LIBRARY, LINKS, LOG, LOG_HEADER, META, SNAPSHOT, USAGE};
 
 mod backend;
+mod capacity;
 mod files;
 mod journal;
 mod library;
@@ -314,6 +315,12 @@ struct Entry {
     opened_written: u64,
 }
 
+impl Entry {
+    fn accounted_bytes(&self) -> u64 {
+        self.bytes.saturating_add(self.log.as_ref().map_or(0, |l| l.pending.len() as u64))
+    }
+}
+
 /// A file everyone left lately, kept loaded so a join soon after neither reads it nor rewrites it
 /// (#1074): its session and its log (synced, its state compacted as on any close).
 struct Parked {
@@ -380,6 +387,7 @@ pub struct Store {
     cfg: StoreConfig,
     key: String,
     files: BTreeMap<String, Entry>,
+    capacity: capacity::Capacity,
     /// What was skipped at startup or found damaged since, for the operator.
     problems: Vec<String>,
     /// The plugin directory.
@@ -551,6 +559,7 @@ impl Store {
             cfg,
             key,
             files: BTreeMap::new(),
+            capacity: capacity::Capacity::default(),
             problems: Vec::new(),
             directory,
             abuse,
@@ -695,7 +704,11 @@ impl Store {
 
     /// A file's bytes on disk (its snapshot and log), with the log records not written yet.
     fn bytes(&self, id: &str) -> u64 {
-        self.files.get(id).map_or(0, |e| e.bytes + e.log.as_ref().map_or(0, |l| l.pending.len() as u64))
+        self.files.get(id).map_or(0, Entry::accounted_bytes)
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.files.values().map(Entry::accounted_bytes).fold(0u64, u64::saturating_add)
     }
 
     /// When a file published without the key is deleted unless someone opens it.

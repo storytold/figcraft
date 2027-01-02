@@ -249,6 +249,57 @@ fn damaged_files_are_skipped_and_reported() {
 }
 
 #[test]
+fn capacity_warns_once_per_crossing_and_again_after_space_is_freed() {
+    let dir = TempDir::new("capacity");
+    let mut settings = cfg(dir.path());
+    settings.max_files = 13;
+    let mut store = Store::open(dir.path(), settings).unwrap();
+    let (_, lines) = crate::test_log::capture(|| {
+        for _ in 0..11 {
+            publish(&mut store, "Small");
+        }
+        let (id, _, _) = publish(&mut store, "Near");
+        store.flush();
+        store.remove(&id).unwrap();
+        publish(&mut store, "Near again");
+        publish(&mut store, "Full");
+        store.flush();
+    });
+    let alerts: Vec<_> = lines.iter().filter(|l| l.contains("max_files") && l.contains("limit=13 ")).collect();
+    assert_eq!(alerts.len(), 3, "{alerts:?}");
+    assert!(alerts[0].contains("used=12 ") && alerts[1].contains("used=12 ") && alerts[2].contains("used=13 "), "{alerts:?}");
+}
+
+#[test]
+fn public_storage_warning_includes_log_growth_and_operator_files() {
+    let dir = TempDir::new("log-capacity");
+    let mut settings = cfg(dir.path());
+    let (id, used) = {
+        let mut store = Store::open(dir.path(), settings.clone()).unwrap();
+        let file = store.publish("Board", &snapshot(doc("Board"))).unwrap().0;
+        (file.id, file.bytes)
+    };
+    // Just below 90%. The next issued client id in the log will take it above.
+    let limit = used + used / 9 + 1;
+    settings.hosting.max_total_bytes = limit;
+    settings.hosting.open = true;
+    let (mut store, before) = crate::test_log::capture(|| Store::open(dir.path(), settings.clone()).unwrap());
+    let warning = |lines: &[String]| lines.iter().any(|l| l.contains("max_total_mb") && l.contains(&format!("limit={limit} ")));
+    assert!(!warning(&before));
+    let mut server = store.open(&id).unwrap();
+    let (_, after) = crate::test_log::capture(|| {
+        join(&mut server, Access::View);
+        store.changed(&id, &mut server);
+        assert!(store.flush().is_empty());
+    });
+    assert!(warning(&after), "{after:?}");
+    drop(store);
+    settings.hosting.open = false;
+    let (_, private) = crate::test_log::capture(|| Store::open(dir.path(), settings).unwrap());
+    assert!(!warning(&private));
+}
+
+#[test]
 fn caps_hold() {
     let dir = TempDir::new("caps");
     let c = StoreConfig { max_files: 1, max_links: 3, ..cfg(dir.path()) };
@@ -594,4 +645,68 @@ fn every_leftover_temporary_file_is_removed_at_startup() {
     for path in &leftovers {
         assert!(!path.exists(), "leftover not cleaned at startup: {}", path.display());
     }
+}
+
+#[test]
+fn usage_keeps_idle_writes_and_partial_writes_after_a_failed_flush() {
+    use std::io::Write;
+    let dir = TempDir::new("usage-after-write");
+    let settings = cfg(dir.path());
+    let mut store = Store::open(dir.path(), settings.clone()).unwrap();
+    let (id, _, _) = publish(&mut store, "Board");
+    let folder = dir.path().join(FILES).join(&id);
+    let disk_bytes = || fs::metadata(folder.join(SNAPSHOT)).unwrap().len() + fs::metadata(folder.join(LOG)).unwrap().len();
+    let mut server = store.open(&id).unwrap();
+    join(&mut server, Access::View);
+    store.changed(&id, &mut server);
+    let pending = store.list(&|_| None)[0].bytes;
+    assert!(pending > disk_bytes());
+    store.idle(&id, &mut server);
+    assert_eq!(store.list(&|_| None)[0].bytes, disk_bytes(), "a viewer left without compaction");
+    assert_eq!(pending, disk_bytes());
+    let mut server = store.open(&id).unwrap();
+    join(&mut server, Access::View);
+    store.changed(&id, &mut server);
+    // A prefix reached the disk before the device stopped accepting writes.
+    fs::OpenOptions::new().append(true).open(folder.join(LOG)).unwrap().write_all(&[1]).unwrap();
+    store.break_log(&id);
+    assert_eq!(store.flush(), [id]);
+    assert_eq!(store.list(&|_| None)[0].bytes, disk_bytes(), "count the prefix without the remaining pending bytes");
+    drop(store);
+    assert_eq!(Store::open(dir.path(), settings).unwrap().list(&|_| None)[0].bytes, disk_bytes());
+}
+
+#[test]
+fn compaction_rearms_capacity_before_another_flush() {
+    let dir = TempDir::new("capacity-compact");
+    let mut settings = StoreConfig { compact_after: 1000, ..cfg(dir.path()) };
+    let mut store = Store::open(dir.path(), settings.clone()).unwrap();
+    let (id, _, _) = publish(&mut store, "Compact");
+    let mut server = store.open(&id).unwrap();
+    let mut user = join(&mut server, Access::Edit);
+    store.changed(&id, &mut server);
+    for i in 0..20 {
+        rename(&mut server, &mut user, &format!("Page {i}"));
+        store.changed(&id, &mut server);
+    }
+    store.flush();
+    let limit = store.list(&|_| None)[0].bytes;
+    drop(store);
+    settings.hosting.max_total_bytes = limit;
+    settings.hosting.open = true;
+    let mut store = Store::open(dir.path(), settings).unwrap();
+    let mut server = store.open(&id).unwrap();
+    store.idle(&id, &mut server);
+    assert!(store.list(&|_| None)[0].bytes < limit - limit / 10);
+    let mut server = store.open(&id).unwrap();
+    let mut user = join(&mut server, Access::Edit);
+    store.changed(&id, &mut server);
+    let (_, lines) = crate::test_log::capture(|| {
+        for i in 0..25 {
+            rename(&mut server, &mut user, &format!("Next {i}"));
+            store.changed(&id, &mut server);
+        }
+        store.flush();
+    });
+    assert!(lines.iter().any(|l| l.contains("max_total_mb") && l.contains(&format!("limit={limit} "))), "{lines:?}");
 }

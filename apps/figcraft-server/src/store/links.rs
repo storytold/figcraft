@@ -163,6 +163,13 @@ impl Store {
     /// Remove a file and its links for good. `Err` when its folder couldn't be deleted (it is no
     /// longer served either way).
     pub fn remove(&mut self, file: &str) -> Result<(), String> {
+        let result = self.remove_file(file);
+        self.check_capacity();
+        result
+    }
+
+    /// The expiry sweep checks capacity once after the whole batch.
+    pub(super) fn remove_file(&mut self, file: &str) -> Result<(), String> {
         // Closed first: an open log would keep the folder from being deleted on Windows.
         let entry = self.files.remove(file).ok_or("this file isn't on the server (it may have been removed)")?;
         self.forget_codes(file, entry.links.iter().filter_map(|l| l.code.clone()));

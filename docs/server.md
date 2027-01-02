@@ -490,6 +490,7 @@ port as everything else; no other service is involved.
 | `figcraft-server check` | Check the settings (after editing the `--config` file) |
 | `figcraft-server healthcheck` | Exit 0 if the server on the `listen` address answers `/healthz`, 1 if not |
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
+| `figcraft-server files usage` | Total number of files and bytes in their snapshots and logs |
 | `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
 | `figcraft-server links list FILE` | A file's links: id, access, created, expiry (`never` when it has none), label |
@@ -507,6 +508,21 @@ it over the same port with the server key (so a revoked link's users are disconn
 otherwise it changes the directory itself. A new link is shown only when it is made: the server
 keeps only a hash of its token, so a lost link can't be recovered (revoke it and make another).
 Publishing makes an edit link and a view link labelled `Published (edit)` and `Published (view)`.
+
+### Monitoring file storage
+
+Run `figcraft-server files usage` with the same settings as the server. It totals the files
+the server lists, including operator files. On a running server the count includes pending
+log bytes. The command prints only the totals. To see the largest files, run
+`figcraft-server files list --sort size`. Other disk use such as plugin bundles, backups,
+metadata and published library versions is outside these totals.
+
+The server logs `event=storage_nearly_full` at 90% of `max_files` and
+`event=storage_full` at the limit. With `open_publish` on, it also checks the total
+against `max_total_mb`, which limits publishing and edits by public users. Each warning
+names the setting, the amount used, the limit and the unit (files or bytes). Check the
+server log at startup and as files change. Warnings repeat only after usage falls below
+a threshold and crosses it again, or the server restarts.
 
 ## Configuration
 

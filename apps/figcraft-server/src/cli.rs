@@ -31,6 +31,7 @@ Usage:
   figcraft-server check                          check the settings (after editing the --config file)
   figcraft-server healthcheck                    exit 0 if the server on the listen address answers /healthz
   figcraft-server files [list] [--sort size|age|idle]  the files kept (biggest, oldest or longest unopened first)
+  figcraft-server files usage                    total files and storage used by snapshots and logs
   figcraft-server files add PATH [--name TEXT]   publish a .figcraft file (prints its id and an edit and a view link)
   figcraft-server files remove FILE              remove a file and its links for good
   figcraft-server links list FILE                a file's share links
@@ -86,6 +87,7 @@ pub enum Command {
     Serve,
     Key { rotate: bool },
     Files { sort: Sort },
+    FileUsage,
     AddFile { path: PathBuf, name: Option<String> },
     RemoveFile { file: String },
     Links { file: String },
@@ -170,6 +172,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         [] | ["serve"] => Command::Serve,
         ["key"] => Command::Key { rotate },
         ["files"] | ["files", "list"] => Command::Files { sort },
+        ["files", "usage"] => Command::FileUsage,
         ["files", "add", path] => Command::AddFile { path: PathBuf::from(path), name },
         ["files", "remove", file] => Command::RemoveFile { file: file.to_string() },
         ["links", "list", file] => Command::Links { file: file.to_string() },
@@ -246,6 +249,14 @@ pub fn run(cli: &Cli) -> Result<String, String> {
         Command::Key { rotate } => key(cfg, *rotate),
         Command::Files { sort } => match admin(cfg, Admin::Listing)? {
             AdminReply::Listing(files) => Ok(files_table(files, *sort, store::now())),
+            other => unexpected(other),
+        },
+        Command::FileUsage => match admin(cfg, Admin::Files)? {
+            AdminReply::Files(files) => {
+                let bytes: u128 = files.iter().map(|f| u128::from(f.bytes)).sum();
+                let noun = if files.len() == 1 { "file" } else { "files" };
+                Ok(format!("{} {noun}, {bytes} bytes in snapshots and logs.\n", files.len()))
+            }
             other => unexpected(other),
         },
         // `parse` checked them.

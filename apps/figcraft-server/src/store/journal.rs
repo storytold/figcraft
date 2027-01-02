@@ -36,7 +36,7 @@ impl Store {
                 return Err(format!("the files published from this file's address have reached their {} MiB: that change wasn't kept", cap >> 20));
             }
         }
-        let used_all: u64 = self.files.keys().map(|id| self.bytes(id)).sum();
+        let used_all = self.total_bytes();
         if used_all.saturating_add(n) > max_all {
             return Err("this server is full: that change wasn't kept".into());
         }
@@ -222,6 +222,8 @@ impl Store {
                 if let Ok(e) = self.entry(file) {
                     e.log = Some(log);
                 }
+                // A later edit can cross the same threshold before the next flush.
+                self.check_capacity();
                 log::debug!("compacted file {file}");
             }
             // The new snapshot holds everything, but a restart would drop whatever is appended to
@@ -245,26 +247,29 @@ impl Store {
     /// again from what is on disk.
     pub(super) fn flush_all(&mut self) -> Vec<String> {
         let mut failed = std::mem::take(&mut self.cut_short);
+        let mut bytes = 0u64;
         for (id, e) in &mut self.files {
-            if let Some(log) = e.log.as_mut() {
-                match flush_log(id, log) {
-                    Ok(n) => e.bytes += n,
-                    Err(()) => {
-                        e.log = None;
-                        failed.push(id.clone());
-                    }
-                }
+            if let Some(log) = e.log.as_mut()
+                && !flush_log(id, log, &mut e.bytes)
+            {
+                e.log = None;
+                failed.push(id.clone());
             }
+            bytes = bytes.saturating_add(e.bytes);
+        }
+        // This walk already visits every file. Count the bytes actually kept after each sync.
+        if self.cfg.hosting.open {
+            self.capacity.check_bytes(bytes, self.cfg.hosting.max_total_bytes);
         }
         failed
     }
 }
 
-/// Write and sync a log's pending records: the bytes written, or `Err` when that failed (the log
-/// can't be trusted to hold them).
-pub(super) fn flush_log(id: &str, log: &mut Log) -> Result<u64, ()> {
+/// Write and sync pending records, accounting for the space used even if a partial
+/// write fails. Only a successful sync means the records can be acknowledged.
+pub(super) fn flush_log(id: &str, log: &mut Log, stored: &mut u64) -> bool {
     if log.pending.is_empty() {
-        return Ok(0);
+        return true;
     }
     disk::counted(true);
     match log.file.write_all(&log.pending).and_then(|()| log.file.sync_data()) {
@@ -272,11 +277,16 @@ pub(super) fn flush_log(id: &str, log: &mut Log) -> Result<u64, ()> {
             let n = log.pending.len() as u64;
             log.bytes += n;
             log.pending.clear();
-            Ok(n)
+            *stored = stored.saturating_add(n);
+            true
         }
         Err(e) => {
             log::error!("file {id}: couldn't write its log: {e}");
-            Err(())
+            match log.file.metadata() {
+                Ok(meta) => *stored = stored.saturating_sub(log.bytes).saturating_add(meta.len()),
+                Err(err) => log::warn!("file {id}: couldn't check its log size after the failed write: {err}"),
+            }
+            false
         }
     }
 }
