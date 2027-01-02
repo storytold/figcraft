@@ -49,7 +49,7 @@ impl Pixels {
 }
 
 /// The first page of `pdf` rendered back at `scale` pixels per point, over nothing.
-fn rendered_back(pdf: &[u8], scale: f32) -> Pixels {
+pub(crate) fn rendered_back(pdf: &[u8], scale: f32) -> Pixels {
     use craft_pdf::raster::{Options, RenderCache, render};
     let file = craft_pdf::open_slice(pdf, None).unwrap();
     let options = Options { scale: [scale, scale], background: [0; 4], ..Default::default() };

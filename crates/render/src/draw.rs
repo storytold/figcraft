@@ -1810,7 +1810,7 @@ fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf:
 
 /// Mask `m` drawn as if it weren't a mask into a `w` × `h` pixmap at `xf` (a vector mask: its
 /// outline, fully opaque). `ctx` has what lies under that pixmap, for the mask's background blur and glass.
-fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize) -> Option<Pixmap> {
+pub(crate) fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize) -> Option<Pixmap> {
     // A mask's content is drawn here, not through `draw_layer`, so a chain of masks inside
     // masks needs the nesting limit checked here too, or it runs down the stack.
     if depth > crate::MAX_EXPORT_DEPTH {

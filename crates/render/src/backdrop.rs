@@ -236,7 +236,9 @@ pub fn hide_above(doc: &mut Document, id: NodeId, roots: &[NodeId]) {
         }
         let Some(parent) = doc.node(cur).and_then(|n| n.parent) else { break };
         if let Some(p) = doc.node(parent) {
-            hide.extend(p.paint_order().skip_while(|c| *c != cur).skip(1));
+            // By mask runs: a mask lies under what it masks in a reversed auto layout too.
+            let drawn = doc.paint_runs(p).into_iter().flatten().filter_map(|i| p.children.get(i).copied());
+            hide.extend(drawn.skip_while(|c| *c != cur).skip(1));
         }
         if let Some(pn) = doc.node_mut(parent) {
             pn.strokes.clear();
@@ -318,6 +320,36 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
 /// mode: an export places it over its own drawing of what lies under it. Nothing lies outside
 /// `keep` (page coordinates), when given. `in_mask`: as for [`crate::render_alone`].
 pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>, in_mask: bool) -> Option<Pixmap> {
+    let mut tmp = doc.clone();
+    let n = tmp.node_mut(id)?;
+    (n.is_mask, n.blend) = (false, figcraft_color::BlendMode::Normal);
+    over_backdrop(doc, roots, id, view, keep, |under| {
+        let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+        crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(under), in_mask);
+        Some(pix)
+    })
+}
+
+/// The pixels mask `id` masks with in `view`, as on the canvas, reading what lies under it as [`render_with_backdrop`] does.
+pub fn mask_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>) -> Option<Pixmap> {
+    let size = (view.width.clamp(1, 16_384), view.height.clamp(1, 16_384));
+    let xf = view.transform() * crate::parent_transform(doc, id);
+    over_backdrop(doc, roots, id, view, keep, |under| {
+        crate::with_ctx(doc, view, crate::Live::default(), Some(under), true, |ctx| {
+            crate::draw::mask_pixels(ctx, doc.node(id)?, size, xf, crate::layer_depth())
+        })
+    })
+}
+
+/// `draw` node `id` into `view` over what lies under it when `roots` are drawn (see [`render_with_backdrop`]).
+fn over_backdrop(
+    doc: &Document,
+    roots: &[NodeId],
+    id: NodeId,
+    view: &View,
+    keep: Option<Rect>,
+    draw: impl FnOnce(&Under) -> Option<Pixmap>,
+) -> Option<Pixmap> {
     // The layers in it read what lies under it too.
     let reading = |i: &NodeId| doc.node(*i).filter(|n| n.visible && has_effects(n)).map(|n| pad(n, view.scale));
     let pad = doc.subtree(id).iter().filter_map(reading).max().unwrap_or(0);
@@ -340,13 +372,7 @@ pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: 
         back = back.clone_rect(tiny_skia::IntRect::from_ltrb(x0, y0, x1, y1)?)?;
         at = (pad - x0, pad - y0);
     }
-    let mut tmp = doc.clone();
-    let n = tmp.node_mut(id)?;
-    (n.is_mask, n.blend) = (false, figcraft_color::BlendMode::Normal);
-    let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    let under = Under::new(&back, at, None);
-    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), in_mask);
-    Some(pix)
+    draw(&Under::new(&back, at, None))
 }
 
 /// Clear the pixels of `p` outside `r` (pixel coordinates).

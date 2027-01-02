@@ -549,7 +549,7 @@ impl<'a> Exporter<'a> {
             // The mask is drawn by itself: a blend in it reaches only the mask.
             self.scopes.push(Scope::Run { mask: None, layers: vec![mask_id] });
             // One with background blur or glass in it is an image: they read what lies under the mask.
-            match figcraft_render::at_layer_depth(depth + 1, || self.mask_pixels(mask_id)) {
+            match self.mask_pixels(mask_id, depth, shown) {
                 Some((pix, view)) => {
                     let image = Raster::new(&pix, Self::view_rect(&view), self.ink());
                     self.place_raster(&mut ms, &image, 1.0, BlendMode::Normal);

@@ -141,15 +141,24 @@ impl Exporter<'_> {
 
     /// What mask `id` masks with and the page area that covers, when it has background blur or glass in it: the renderer
     /// draws it whole, over what lies under it on this page, as on the canvas (not in pattern tiles, drawn without them).
-    pub(crate) fn mask_pixels(&self, id: NodeId) -> Option<(Pixmap, View)> {
-        let doc = self.doc;
-        let reads = |i: &NodeId| doc.node(*i).is_some_and(|n| n.visible && backdrop::has_effects(n));
-        if self.tiling > 0 || !doc.subtree(id).iter().any(reads) {
+    /// `shown`: its drawing shows too, and masks as it shows.
+    pub(crate) fn mask_pixels(&self, id: NodeId, depth: usize, shown: bool) -> Option<(Pixmap, View)> {
+        let reads = |i: &NodeId| self.doc.node(*i).is_some_and(|n| n.visible && backdrop::has_effects(n));
+        if self.tiling > 0 || !self.doc.subtree(id).iter().any(reads) {
             return None;
         }
+        // The page's frame fills the bleed too: a blur reads that past the trim.
+        let bled = self.bled();
+        let doc = bled.as_ref().unwrap_or(self.doc);
         let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
         // Nothing is exported past the page's edge (the renderer's export ends there too).
-        Some((backdrop::render_with_backdrop(doc, &self.page_ids, id, &view, Some(self.page_rect), true)?, view))
+        let keep = Some(self.page_rect);
+        let pix = if shown {
+            figcraft_render::at_layer_depth(depth + 1, || backdrop::render_with_backdrop(doc, &self.page_ids, id, &view, keep, true))
+        } else {
+            figcraft_render::at_layer_depth(depth, || backdrop::mask_with_backdrop(doc, &self.page_ids, id, &view, keep))
+        };
+        Some((pix?, view))
     }
 
     /// Node `id`'s background blurs and glass as an image over its shape, drawn by the renderer

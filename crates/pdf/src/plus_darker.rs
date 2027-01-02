@@ -144,10 +144,15 @@ impl Exporter<'_> {
         Some((unblend(&under, &with)?, view))
     }
 
+    /// The document with the page's frame reaching into the bleed, when it does (see [`with_bleed`]).
+    pub(crate) fn bled(&self) -> Option<Document> {
+        self.bleed_root.and_then(|(r, b)| with_bleed(self.doc, r, b))
+    }
+
     /// What lies under node `id` in its scope, and that with the layer drawn, over the area it
     /// paints into with its effects, and that area.
     pub(crate) fn plus_darker_renders(&self, id: NodeId) -> Option<(Pixmap, Pixmap, View)> {
-        let bled = self.bleed_root.and_then(|(r, b)| with_bleed(self.doc, r, b));
+        let bled = self.bled();
         let doc = bled.as_ref().unwrap_or(self.doc);
         let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
         let roots = self.scopes.last().map_or_else(|| self.page_ids.clone(), Scope::layers);

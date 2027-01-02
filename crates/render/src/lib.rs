@@ -382,6 +382,17 @@ pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut 
 /// [`render_nodes_into`] `live.time` seconds into animated GIFs, with code shaders reading `live`.
 /// `masking`: they are part of a mask being drawn ([`draw::Ctx::masking`]).
 fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, live: Live, under: Option<&backdrop::Under>, masking: bool) {
+    // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
+    let depth = draw::layer_depth();
+    with_ctx(doc, view, live, under, masking, |ctx| {
+        for id in ids {
+            draw::draw_node(ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
+        }
+    });
+}
+
+/// Run `f` with what the renderer draws `doc` into `view` with.
+fn with_ctx<T>(doc: &Document, view: &View, live: Live, under: Option<&backdrop::Under>, masking: bool, f: impl FnOnce(&draw::Ctx) -> T) -> T {
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         doc,
@@ -401,11 +412,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         dark_sections: false,
         bounds: &bounds,
     };
-    // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
-    let depth = draw::layer_depth();
-    for id in ids {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
-    }
+    f(&ctx)
 }
 
 /// The page transform of layer `id`'s parent.
