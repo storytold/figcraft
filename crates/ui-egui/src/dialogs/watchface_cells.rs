@@ -158,6 +158,14 @@ impl WatchfaceSetup {
         Box::new(move || assert!(send.send(result).is_ok()))
     }
 
+    /// Keeps a started request waiting: the returned sender is the only one that can answer it.
+    #[cfg(test)]
+    pub(in crate::dialogs) fn hold_suggestion_for_test(&mut self) -> mpsc::Sender<Result<Pending, WatchfaceKitError>> {
+        let (send, receiver) = mpsc::channel();
+        self.suggestion.as_mut().expect("suggestion started").result = receiver;
+        send
+    }
+
     #[cfg(test)]
     pub(in crate::dialogs) fn first_manual_x_for_test(&self) -> &str {
         &self.cells[0][0][0]

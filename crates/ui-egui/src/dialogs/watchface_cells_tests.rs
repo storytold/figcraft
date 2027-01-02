@@ -386,3 +386,30 @@ fn resting_on_the_export_progress_indicator_repeats_no_message() {
     }
     assert_eq!(shown(&mut u), before, "resting on the indicator must not show its message a second time");
 }
+
+/// While cells are being suggested the row says so beside a named, busy indicator, and its Cancel
+/// button retires the request.
+#[test]
+fn waiting_suggestion_names_its_progress_indicator_and_cancel_retires_it() {
+    let (s, a, _) = session();
+    let mut u = Ui::new(s);
+    u.screen.y = 1200.;
+    u.ctx.enable_accesskit();
+    assert!(begin(&mut u.app));
+    start(&mut u, a);
+    let _waiting = setup(&mut u.app).hold_suggestion_for_test();
+    let message = tr("Checking all 1,440 minutes in both modes…");
+    let _ = labelled(&mut u);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.role() == egui::accesskit::Role::ProgressIndicator && node.is_busy() && node.label() == Some(message) }),
+        "the waiting row must expose a busy progress indicator named by its message"
+    );
+    assert!(setup(&mut u.app).suggesting(), "drawing the row must not end the request");
+    button(&mut u, "Cancel suggestion");
+    no_suggestion(&mut u);
+    assert!(!labelled(&mut u).iter().any(|(label, _)| label == message), "the waiting row must go with the request");
+}
