@@ -561,23 +561,38 @@ fn bundle_from_disk(cmd: &str, path: &str) -> Result<Bundle> {
         return Err(bad(cmd, format!("the {ASSETS} folder is a link: only files inside the plugin's folder are published")));
     }
     if let Some(entries) = dir.as_ref().and_then(|d| crate::file_access::read_dir(d).ok()) {
-        let mut names: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let mut names: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
         for p in entries {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if linked(&p) {
                 return Err(bad(cmd, format!("{ASSETS}/{name} is a link: only files inside the plugin's folder are published")));
             }
-            if crate::file_access::link_metadata(&p).is_ok_and(|m| m.is_file()) {
-                names.push((name, p));
+            if let Ok(m) = crate::file_access::link_metadata(&p)
+                && m.is_file()
+            {
+                names.push((name, p, m.len()));
             }
         }
         names.sort();
         if names.len() > MAX_ASSETS {
             return Err(bad(cmd, format!("a plugin's assets folder holds at most {MAX_ASSETS} files")));
         }
-        for (name, path) in names {
-            check_asset_name(&name).map_err(|e| bad(cmd, e))?;
-            assets.push(Asset { name, data: read_file(&path, MAX_BUNDLE)? });
+        // One allowance for the whole bundle: what the manifest, module, names and headers hold
+        // comes off it before the first file is read, and each file's size after it, so many
+        // names for one large file can't each be read at the full allowance and kept together.
+        let mut left = MAX_BUNDLE.saturating_sub(text.len() + wasm.len() + bundle::MAGIC.len() + 12);
+        for (name, _, _) in &names {
+            check_asset_name(name).map_err(|e| bad(cmd, e))?;
+            left = left.checked_sub(8 + name.len()).ok_or_else(|| bad(cmd, "asset headers exceed the bundle size limit"))?;
+        }
+        for (name, path, len) in names {
+            // The bundle limit explains a refusal only when the file is what passes it.
+            let data = read_file(&path, left).map_err(|e| {
+                let hint = if len > left as u64 { format!(" (a plugin is at most {} MiB in all)", MAX_BUNDLE >> 20) } else { String::new() };
+                bad(cmd, format!("{ASSETS}/{name}: {e}{hint}"))
+            })?;
+            left = left.saturating_sub(data.len());
+            assets.push(Asset { name, data });
         }
     }
     Ok(Bundle { manifest: text, wasm, assets })

@@ -222,7 +222,10 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   `ui.render` / `ui.screenshot` with a `path`.
 - **How paths are resolved:** a relative path is made absolute against the working directory of
   the process that runs the command (the attached app's, not the server's, when attached; a
-  refusal says what the path was taken as), then its links are followed: the real path is what is compared and what is opened. For
+  refusal says what the path was taken as), then its links are followed: the real path is what is compared and what is opened. One
+  exception: `file.exportLayers` refuses a link or junction standing where a layer's folder goes below `dir` (`icons` for a layer
+  named `icons/close`), wherever it leads, even inside a write root; every file of the batch is checked before any is written, so a
+  link there fails the export with nothing written. For
   a file that doesn't exist yet, its nearest existing folder is resolved and the rest must be plain
   names, so `..` below a folder that doesn't exist is refused, and so is a link that leads nowhere
   (writing through it would create its target, wherever that is). A path outside the roots gets

@@ -437,14 +437,33 @@ fn export_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     if named { req_targets(cmd, s, p) } else { Ok(targets(s, p)) }
 }
 
+/// Refuse an export of `name` (a relative path) into `dir` when a folder it goes through, below
+/// `dir`, is a symbolic link or junction: the file would land wherever the link points, which a
+/// file the exporter was given (a layer name in a shared document) could have set up.
+fn refuse_linked_folders(dir: &std::path::Path, name: &str) -> Result<()> {
+    let mut at = dir.to_path_buf();
+    let mut parts = name.split('/').collect::<Vec<_>>();
+    parts.pop();
+    for part in parts {
+        at.push(part);
+        if !crate::file_access::export_folder(&at)? {
+            // No further component can exist below a missing directory.
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Write `bytes` as `name` into `dir`, keep it for the zip, or put it in `f` as base64 `data`.
 fn deliver<'a>(dir: Option<&str>, zip: bool, members: &mut Vec<(&'a str, Vec<u8>)>, name: &'a str, bytes: Vec<u8>, f: &mut Value) -> Result<()> {
     match dir {
         Some(d) => {
             let path = std::path::Path::new(d).join(name);
-            // A layer name with slashes (or a layout) exports into folders.
+            // A layer name with slashes (or a layout) exports into folders, which must be folders
+            // of the one chosen: a link standing where one would go leads somewhere else.
+            refuse_linked_folders(std::path::Path::new(d), name)?;
             if let Some(parent) = path.parent() {
-                let _ = crate::file_access::create_dir_all(parent);
+                crate::file_access::create_dir_all(parent)?;
             }
             let path = path.to_string_lossy().to_string();
             write(&path, &bytes)?;
@@ -476,7 +495,14 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if jobs.is_empty() {
         return Err(EngineError::Disabled(cmd.into(), "no export settings (add one with export.add)".into()));
     }
-    let dir = string(p, "dir");
+    let dir = string(p, "dir").map(|d| if d.is_empty() { ".".into() } else { d });
+    // Reject a linked destination anywhere in the batch before replacing the first file.
+    // Delivery checks again in case the directory changed while rendering.
+    if let Some(d) = dir.as_deref() {
+        for name in jobs.iter().map(|job| job.file.as_str()).chain(extra.iter().map(|(name, _)| name.as_str())) {
+            refuse_linked_folders(std::path::Path::new(d), name)?;
+        }
+    }
     // The browser saves one download at a time: several files go as one zip (#969).
     let zip = dir.is_none() && boolean(p, "zip").unwrap_or(false);
     let mut members = Vec::new();

@@ -770,6 +770,59 @@ fn an_empty_listing_still_says_whether_the_server_keeps_ratings() {
     }
 }
 
+#[test]
+fn a_folder_of_assets_that_together_pass_the_bundle_limit_is_refused_before_the_second_is_read() {
+    let (mut s, _d) = session();
+    let dir = temp("publish-limit");
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("build").join("tiny.wasm"), wasm()).unwrap();
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.0", "main": "build/tiny.wasm"}).to_string();
+    std::fs::write(dir.join("figcraft-plugin.json"), text).unwrap();
+    // Each file is within the limit on its own (sparse: nothing is stored for the zeros).
+    let each = (crate::plugin_directory::MAX_BUNDLE / 2 + (1 << 20)) as u64;
+    for name in ["a.bin", "b.bin"] {
+        std::fs::File::create(dir.join("assets").join(name)).unwrap().set_len(each).unwrap();
+    }
+    let e = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://h:1/"})).unwrap_err().to_string();
+    assert!(e.contains("b.bin") && e.contains("in all"), "{e}");
+}
+
+/// The allowance is the encoded bundle's size, reserved up front: a folder whose bundle is exactly
+/// the limit publishes, its empty last asset included; one byte more is refused where that byte's
+/// file is read, before anything is sent.
+#[test]
+fn a_bundle_of_exactly_the_limit_publishes_and_one_byte_more_is_refused_before_it_is_sent() {
+    let (mut s, d) = session();
+    let dir = temp("publish-exact");
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("build").join("tiny.wasm"), wasm()).unwrap();
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.0", "main": "build/tiny.wasm"}).to_string();
+    std::fs::write(dir.join("figcraft-plugin.json"), &text).unwrap();
+    // What `Bundle::encode` writes around the manifest, the module and the two assets' bytes.
+    let overhead = figcraft_plugin::bundle::MAGIC.len() + 12 + text.len() + wasm().len() + 2 * (8 + "a.bin".len());
+    let exact = crate::plugin_directory::MAX_BUNDLE - overhead;
+    std::fs::File::create(dir.join("assets").join("a.bin")).unwrap().set_len(exact as u64).unwrap();
+    std::fs::write(dir.join("assets").join("b.bin"), b"").unwrap();
+    let r = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"})).unwrap();
+    assert_eq!(r["published"]["version"].as_str(), Some("1.0.0"));
+    let sent = d.lock().unwrap().plugins.last().unwrap().1.clone();
+    assert_eq!(sent.len(), crate::plugin_directory::MAX_BUNDLE, "the bundle fills the limit exactly");
+    let b = Bundle::decode(&sent, usize::MAX).unwrap();
+    assert_eq!(b.assets.iter().map(|a| (a.name.as_str(), a.data.len())).collect::<Vec<_>>(), [("a.bin", exact), ("b.bin", 0)]);
+    // One byte more: refused at `a.bin`, and the directory hears nothing of it.
+    let before = d.lock().unwrap().requests.len();
+    std::fs::File::create(dir.join("assets").join("a.bin")).unwrap().set_len(exact as u64 + 1).unwrap();
+    let e = s
+        .execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"}))
+        .unwrap_err()
+        .to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(e.contains("a.bin") && e.contains("in all"), "{e}");
+    assert_eq!(d.lock().unwrap().requests.len(), before, "nothing was sent");
+}
+
 /// A directory that counts installs shows its counts in the listing and the install's result; an
 /// older one, which doesn't, still lists and installs, its counts null.
 #[test]
