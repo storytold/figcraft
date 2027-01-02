@@ -50,9 +50,9 @@ fn chosen_frame_draws_its_children_without_siblings_or_document_changes() {
 fn no_thumbnail_choice_keeps_the_first_page_content_bounds() {
     let (s, _, _) = scene();
     let png = picture(s.doc().unwrap());
-    assert_eq!(png.dimensions(), (400, 31));
+    assert_eq!(png.dimensions(), (1024, 79));
     assert_eq!(png.get_pixel(10, 15).0, [255, 0, 0, 255]);
-    assert_eq!(png.get_pixel(310, 15).0, [0, 0, 255, 255]);
+    assert_eq!(png.get_pixel(800, 15).0, [0, 0, 255, 255]);
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn deleting_the_chosen_frame_falls_back_to_the_remaining_page_content() {
     choose(&mut s, cover);
     s.doc_mut().unwrap().remove(cover).unwrap();
     let png = picture(s.doc().unwrap());
-    assert_eq!(png.dimensions(), (400, 67));
+    assert_eq!(png.dimensions(), (1024, 171));
     assert_eq!(png.get_pixel(200, 30).0, [0, 0, 255, 255]);
 }
 
@@ -231,7 +231,7 @@ fn a_nested_frame_on_another_page_uses_its_page_background() {
 fn custom_thumbnails_keep_the_size_limit_and_aspect_ratio() {
     let (mut s, cover, _) = scene();
     choose(&mut s, cover);
-    for (width, height, want) in [(100.0, 100.0, (200, 200)), (800.0, 200.0, (400, 100)), (200.0, 800.0, (100, 400))] {
+    for (width, height, want) in [(100.0, 100.0, (200, 200)), (800.0, 200.0, (1024, 256)), (200.0, 800.0, (256, 1024))] {
         let n = s.doc_mut().unwrap().get_mut(cover).unwrap();
         n.width = width;
         n.height = height;

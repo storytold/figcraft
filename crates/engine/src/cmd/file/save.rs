@@ -17,9 +17,10 @@ pub fn is_chosen_cover(doc: &Document, id: NodeId) -> bool {
 }
 
 /// Thumbnail PNG of the chosen cover ([`can_be_cover`]), or the first page's content (file browsers / home screen).
+/// At most 1024 px on its longer side, so a tall page can still be read.
 pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     let render = |page, b: figcraft_geom::Rect, solo| {
-        let scale = (400.0 / b.width().max(b.height()).max(1.0)).min(2.0);
+        let scale = (1024.0 / b.width().max(b.height()).max(1.0)).min(2.0);
         let view = figcraft_render::View {
             origin: (b.x0, b.y0),
             scale,
