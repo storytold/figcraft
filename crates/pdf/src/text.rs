@@ -36,9 +36,24 @@ struct Run {
 }
 
 struct GlyphSelection<'a> {
-    layout: &'a TextLayout,
-    style: usize,
+    glyphs: &'a [Glyph],
+    /// The line and glyph indices for this style, in layout order.
+    indices: &'a [(usize, usize)],
     chars: &'a [char],
+}
+
+fn glyphs_by_style(lines: impl Iterator<Item = Range<usize>>, mut styles: impl Iterator<Item = usize>) -> BTreeMap<usize, Vec<(usize, usize)>> {
+    let mut by_style: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (line, range) in lines.enumerate() {
+        for (i, style) in range.zip(&mut styles) {
+            by_style.entry(style).or_default().push((line, i));
+        }
+    }
+    by_style
+}
+
+fn selected_lines(indices: &[(usize, usize)]) -> impl Iterator<Item = &[(usize, usize)]> {
+    indices.chunk_by(|a, b| a.0 == b.0)
 }
 
 /// Draw a text node; `xf` maps its local space to the page.
@@ -64,10 +79,8 @@ pub(crate) fn draw_text(ex: &mut Exporter, s: &mut Surface, n: &Node, xf: Affine
     for (i, d) in layout.decorations.iter().enumerate() {
         decoration_of.entry(d.style).or_default().push(i);
     }
-    let mut glyph_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, g) in layout.glyphs.iter().enumerate() {
-        glyph_of.entry(g.style).or_default().push(i);
-    }
+    let lines = layout.lines.iter().map(|line| line.glyph_start..line.glyph_end);
+    let mut glyph_of = glyphs_by_style(lines, layout.glyphs.iter().map(|g| g.style));
     for k in styles {
         let fills = layout.styles.get(k).and_then(|st| st.fills.as_ref()).unwrap_or(&n.fills);
         let mut decorations = BezPath::new();
@@ -75,7 +88,8 @@ pub(crate) fn draw_text(ex: &mut Exporter, s: &mut Surface, n: &Node, xf: Affine
             decorations.extend(d.path());
         }
         let mut outlines = BezPath::new();
-        for g in glyph_of.remove(&k).unwrap_or_default().into_iter().filter_map(|i| layout.glyphs.get(i)) {
+        let indices = glyph_of.remove(&k).unwrap_or_default();
+        for g in indices.iter().filter_map(|&(_, i)| layout.glyphs.get(i)) {
             outlines.extend(g.path());
         }
         outlines.extend(decorations.iter());
@@ -91,7 +105,7 @@ pub(crate) fn draw_text(ex: &mut Exporter, s: &mut Surface, n: &Node, xf: Affine
             if embeddable && !real_text_written && !ex.opts.outline_text && layout.on_path.is_none() {
                 // The first fill writes the text itself; the rest paint its outlines on top.
                 real_text_written = true;
-                let mut rest = glyph_runs(ex, s, GlyphSelection { layout: &layout, style: k, chars: &chars }, p, frame);
+                let mut rest = glyph_runs(ex, s, GlyphSelection { glyphs: &layout.glyphs, indices: &indices, chars: &chars }, p, frame);
                 rest.extend(decorations.iter());
                 ex.fill(s, &rest, FillRule::NonZero, p, frame);
             } else {
@@ -176,14 +190,14 @@ impl Exporter<'_> {
     }
 }
 
-/// Write the glyphs of style `style` as real text filled with `p` (layout space, mapped to the
-/// page by `gxf`). Returns the outlines of glyphs that can't be written as text.
+/// Write the selected glyphs as text with fill `p`. The frame maps them to the page.
+/// Return the outlines of glyphs that cannot be written as text.
 fn glyph_runs(ex: &mut Exporter, s: &mut Surface, selection: GlyphSelection<'_>, p: &Paint, frame: PaintFrame) -> BezPath {
-    let GlyphSelection { layout, style, chars } = selection;
+    let GlyphSelection { glyphs, indices, chars } = selection;
     let mut rest = BezPath::new();
-    for line in &layout.lines {
+    for line in selected_lines(indices) {
         let mut run: Option<Run> = None;
-        for g in layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]).iter().filter(|g| g.style == style) {
+        for g in line.iter().filter_map(|&(_, i)| glyphs.get(i)) {
             // Glyphs at a variable font instance other than the default are outlined (an
             // embedded font draws its default instance).
             let has_source = g.char_end > g.char_start && g.char_end <= chars.len() && g.coords.is_empty();
@@ -278,4 +292,18 @@ fn write_run(s: &mut Surface, r: Run, p: &Paint, frame: PaintFrame, ink: crate::
     if pb.is_some() {
         s.pop();
     }
+}
+
+#[test]
+fn styles_visit_only_their_own_lines() {
+    for n in [4, 8] {
+        let by_style = glyphs_by_style((0..n).map(|i| i..i + 1), 0..n);
+        assert_eq!(by_style.values().map(|ids| selected_lines(ids).count()).sum::<usize>(), n);
+    }
+    let by_style = glyphs_by_style([0..3, 3..3, 3..4].into_iter(), [0, 1, 0, 0].into_iter());
+    let mut lines = selected_lines(&by_style[&0]);
+    assert_eq!(lines.next(), Some([(0, 0), (0, 2)].as_slice()));
+    assert_eq!(lines.next(), Some([(2, 3)].as_slice()));
+    assert_eq!(lines.next(), None);
+    assert_eq!(selected_lines(&[]).count(), 0);
 }
