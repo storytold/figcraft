@@ -126,6 +126,7 @@ fn a_scaled_instance_scales_the_lengths_of_a_layer_it_gives_no_row_for() {
     // The instance itself is at the size the file gives it.
     let inst = find(&doc, "Half");
     assert_eq!([inst.width, inst.height], [128.0, 128.0]);
+    assert_eq!(inst.scale_factor, 0.5, "the file's own factor is kept");
     // The main is untouched.
     assert_eq!(first_child(&doc, "Icon").corners.radii, [64.0; 4]);
 }
@@ -227,6 +228,8 @@ fn nested_scaled_instances_compose_their_factors() {
     let kid = first_child(&doc, "Half");
     // The nested instance itself is the outer factor times its stored size and place.
     assert_eq!(([kid.width, kid.height], [kid.transform.translation().x, kid.transform.translation().y]), ([50.0, 50.0], [10.0, 10.0]));
+    // Its own factor is the one it has in its main.
+    assert_eq!((find(&doc, "Half").scale_factor, kid.scale_factor), (0.5, 0.5));
     // Its layers take both factors: 0.5 x 0.5 of the main's.
     let dot = doc.node(kid.children[0]).unwrap();
     assert_eq!(([dot.width, dot.height], dot.corners.radii), ([50.0, 50.0], [10.0; 4]));
@@ -256,6 +259,7 @@ fn a_junk_factor_is_ignored() {
         let doc = import_nodes(nodes);
         let (size, place, radii) = mark(&doc, "Junk");
         assert_eq!((size, place, radii), ([200.0, 200.0], [20.0, 40.0], [64.0; 4]), "factor {factor}");
+        assert_eq!(find(&doc, "Junk").scale_factor, 1.0, "factor {factor}");
     }
 }
 

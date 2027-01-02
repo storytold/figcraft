@@ -639,7 +639,9 @@ fn keep_placed_size(doc: &Document, root: &Node, fresh: &mut Node, new_component
         return;
     }
     let laid_out_from = previous.or_else(|| before.and_then(|b| b.node(new_component))).unwrap_or(comp);
-    let placed = |size: f64, main: f64, sizing: Sizing| (root.child_layout.absolute || sizing == Sizing::Fixed) && (size - main).abs() > 1e-6;
+    let placed = |size: f64, main: f64, sizing: Sizing| {
+        (root.child_layout.absolute || sizing == Sizing::Fixed) && (size - main).abs() > 1e-6 * size.abs().max(1.0)
+    };
     let width = placed(root.width, laid_out_from.width, root.child_layout.sizing_h);
     let height = placed(root.height, laid_out_from.height, root.child_layout.sizing_v);
     // Fixed on a placed axis, so a main that hugs does not replace the kept size.

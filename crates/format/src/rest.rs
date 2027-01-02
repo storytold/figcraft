@@ -78,6 +78,8 @@ pub(crate) use craft_fig::rest::{FIG_CAPPED_MAINS_FIELD, FIG_LIBRARY_CONTEXTS_FI
 /// The `.fig` mapping's handoff naming the shared paint style a vector region's fills come from
 /// (an id of `styleDefinitions`), next to the region's `_figRegionFills`.
 pub(crate) const FIG_REGION_FILL_STYLE: &str = "_figRegionFillStyle";
+/// The `.fig` mapping's handoff of the scale an instance was given with the Scale tool.
+pub(crate) const FIG_SCALE: &str = "_figScale";
 /// Longest SVG path string read from one geometry entry.
 const MAX_PATH_BYTES: usize = 4 << 20;
 /// Most path elements in one vector.
@@ -1625,6 +1627,7 @@ impl<'a> Ctx<'a> {
                     n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), k);
                 }
                 n.kind = NodeKind::Instance { component: c, props };
+                n.scale_factor = num(j, FIG_SCALE).filter(|k| (1e-3..=1e3).contains(k)).unwrap_or(1.0);
                 linked.push((inst, j));
             }
         }

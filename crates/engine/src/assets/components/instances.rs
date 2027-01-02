@@ -544,7 +544,7 @@ fn capped_frost(doc: &Document, inst: NodeId, k: f64) -> Vec<(NodeId, usize, f64
 }
 
 /// The scale instance `inst` shows main `main` at: its scale factor, or, for a scaled instance
-/// whose factor stayed 1 (scaled in a file from Figma, or before instances kept one), the one
+/// whose factor stayed 1 (from the REST API, or a file made before instances kept one), the one
 /// factor its box and every layer of it share against the main's layers.
 pub(super) fn drawn_scale(doc: &Document, inst: NodeId, main: NodeId) -> f64 {
     let Some(n) = doc.node(inst) else { return 1.0 };

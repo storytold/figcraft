@@ -253,6 +253,7 @@ scales and empty-style clears; they have not been checked in other software.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2027-01-02 | patch | #4416: `.fig` import: an instance resized in Figma is marked as having its own size, so an edit that rebuilds it from its main no longer gives it the main's size. The scale the file saves for an instance (`uniformScaleFactor`) is kept, which tells a scaled instance from one resized in proportion. Scaled instances, sides that hug or fill, and sides set by the main's variable still follow. Test: `opened_fig_keeps_the_own_size_of_a_resized_instance`. Numbers unchanged |
 | 2026-12-28 | patch | #4280: `.xd` import keeps wrapped auto-height text, line breaks within a paragraph, superscript and subscript, the zoom, offset and horizontal flip of images that cover their layer, gradients whose stops are in the layer, and the fill of open paths. |
 | 2026-12-27 | patch | #4265: The pages of an opened or imported `.sketch` or `.xd` file take the canvas colour of the interface's theme, as a new file's pages do, also when the app starts with the file. They were light in the dark theme. |
 | 2026-12-26 | minor | Native desktop digital watchface reference ZIP: explicit ACTIVE/AOD pair, native 24-hour cell reconstruction checked across every minute, static backing and manifest, new-file save with no replacement. No HWT or headless export support. Tests: `watchface_` (engine and UI), including installed-font exhaustive samples and the native worker/picker callback. Parity estimates unchanged |

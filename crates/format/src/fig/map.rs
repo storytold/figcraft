@@ -109,6 +109,7 @@ pub(super) fn to_rest_with(
     let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
+    instance_scales(msg, &mut mapped.json);
     region_fill_styles(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
     let mut networks: Vec<Option<VectorNetwork>> =
@@ -140,6 +141,28 @@ pub(super) fn to_rest_with(
     }
     guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The scale each instance was given (`uniformScaleFactor`), on the mapped layer as
+/// [`crate::rest::FIG_SCALE`]: the shared mapper scales the instance's layers by it but doesn't
+/// keep it, and a resized instance can have the same sizes as a scaled one.
+fn instance_scales(msg: &Kv, json: &mut Value) {
+    let scales: std::collections::HashMap<String, f64> = msg
+        .get("nodeChanges")
+        .map(Kv::list)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|n| Some((node_id(n)?, n.get("symbolData")?.get("uniformScaleFactor").and_then(Kv::f64).filter(|k| *k != 1.0)?)))
+        .collect();
+    if scales.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        let scale = layer.get("id").and_then(Value::as_str).and_then(|id| scales.get(own_guid(id)).copied());
+        if let (Some(k), Some(fields)) = (scale, layer.as_object_mut()) {
+            fields.insert(crate::rest::FIG_SCALE.into(), Value::from(k));
+        }
+    });
 }
 
 /// The shared paint style each vector region's fills come from, on the mapped region as

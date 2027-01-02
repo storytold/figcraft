@@ -72,7 +72,7 @@ pub(crate) use patch::{FULL_REBUILD, PATCHED};
 pub use patch::{follow_main, sync_after_edit};
 #[cfg(test)]
 use rebase::RebaseSources;
-pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
+pub use rebase::{MainPaths, keep_resized, rebase_instance, rebase_instance_with};
 pub use sync::keep_text_overrides;
 pub use variants::{
     default_variant, exposed_copies, find_variant, find_variant_bound, find_variant_keeping, malformed_variants, mirror_issues, variant_conflicts,
