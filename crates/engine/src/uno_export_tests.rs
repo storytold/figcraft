@@ -176,3 +176,18 @@ fn a_bad_folder_or_layer_is_refused() {
     assert!(s.execute("inspect.exportUno", &json!({"id": f, "dir": 3})).is_err());
     assert!(s.execute("inspect.exportUno", &json!({"id": 999_999})).is_err());
 }
+
+#[test]
+fn annotation_comments_follow_uno_exports_without_renaming_the_file() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "Hero");
+    ex(&mut s, "annotation.add", json!({"id": f, "label": "partial class Unrelated"}));
+    let plain = ex(&mut s, "inspect.exportUno", json!({"id": f}));
+    let annotated = ex(&mut s, "inspect.exportUno", json!({"id": f, "includeAnnotations": true}));
+    assert_eq!(paths(&plain), paths(&annotated));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(annotated["files"][0]["data"].as_str().unwrap()).unwrap();
+    let snippet = ex(&mut s, "inspect.code", json!({"id": f, "language": "uno", "includeAnnotations": true}));
+    let code = String::from_utf8(bytes).unwrap();
+    assert!(code.contains("partial class Unrelated"));
+    assert_eq!(code, snippet["code"]);
+}

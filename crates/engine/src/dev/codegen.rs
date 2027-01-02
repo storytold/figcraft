@@ -21,6 +21,7 @@ use crate::{bad, spec};
 
 mod android;
 mod arkui;
+mod comments;
 mod compose;
 mod css;
 mod flutter;
@@ -32,6 +33,7 @@ mod uno;
 
 use android::android;
 pub(crate) use arkui::arkui;
+pub use comments::CodeComments;
 pub(crate) use compose::{compose, kotlin_color};
 pub(crate) use css::Tokens;
 #[cfg(test)]
@@ -85,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.code",
         "Code for layer",
-        "{listLanguages? (return available language ids and labels), id?, language?: plugin:<plugin-id>|css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|android|arkui|flutter|uno|raw (default css; android is layout XML: LinearLayout for auto layout, ConstraintLayout otherwise; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
+        "{listLanguages? (return available language ids and labels), id?, includeAnnotations? (layer notes as comments, off by default, except raw templates and plugins), language?: plugin:<plugin-id>|css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|android|arkui|flutter|uno|raw (default css; android is layout XML: LinearLayout for auto layout, ConstraintLayout otherwise; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
         false,
         |s, p| {
             let cmd = "inspect.code";
@@ -111,7 +113,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(bad(cmd, "no such layer"));
             }
             let language = string(p, "language").unwrap_or_else(|| "css".into());
-            let Some(lang) = CodeLang::from_id(&language) else {
+            let include_notes = crate::params::boolean(p, "includeAnnotations").unwrap_or(false);
+            let lang = CodeLang::from_id(&language);
+            if include_notes && matches!(lang, None | Some(CodeLang::Raw)) {
+                return Err(bad(cmd, "includeAnnotations needs a built-in language with known comment syntax"));
+            }
+            let Some(lang) = lang else {
                 let plugin_id = match language.strip_prefix("plugin:") {
                     Some(id) => id,
                     None => {
@@ -139,6 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some(root) if lang.is_web() => px_to_rem(&code, root),
                 _ => code,
             };
+            let code = if include_notes { CodeComments::new(doc, id, lang).insert(code) } else { code };
             Ok(json!({"code": code, "language": lang.id(), "connected": connected}))
         }
     )]

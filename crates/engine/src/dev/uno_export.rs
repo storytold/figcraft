@@ -46,9 +46,14 @@ pub struct Skipped {
 /// The Uno code for layer `id` and the files of its folder: the `.cs` file first, then each PNG
 /// it refers to (in the order the code names them), and the assets that couldn't be made.
 pub fn uno_files(doc: &Document, id: NodeId) -> (Vec<ExportedFile>, Vec<Skipped>) {
+    files_for(doc, id, false)
+}
+
+fn files_for(doc: &Document, id: NodeId, include_notes: bool) -> (Vec<ExportedFile>, Vec<Skipped>) {
     let (code, assets) = with_assets(|| code_for(doc, id, CodeLang::Uno));
-    let mut files =
-        vec![ExportedFile { path: format!("{}.cs", file_class(doc, id, &code)), bytes: code.into_bytes(), source: "code", layer: Some(id) }];
+    let path = format!("{}.cs", file_class(doc, id, &code));
+    let code = if include_notes { crate::codegen::CodeComments::new(doc, id, CodeLang::Uno).insert(code) } else { code };
+    let mut files = vec![ExportedFile { path, bytes: code.into_bytes(), source: "code", layer: Some(id) }];
     let mut skipped = Vec::new();
     // Layers drawn as images are rendered from one copy without their opacity and rotation.
     let plain = assets.iter().any(|a| a.source == UnoAssetSource::Layer).then(|| without_own_transform(doc, &assets));
@@ -136,7 +141,7 @@ fn export_uno(s: &mut Session, p: &Value) -> Result<Value> {
     if !doc.contains(id) {
         return Err(bad(cmd, "no such layer"));
     }
-    let (files, skipped) = uno_files(doc, id);
+    let (files, skipped) = files_for(doc, id, boolean(p, "includeAnnotations").unwrap_or(false));
     if zip && files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_ZIP_BYTES {
         return Err(bad(cmd, format!("the files would pass {} MB as one zip: export to a folder", MAX_ZIP_BYTES >> 20)));
     }
@@ -174,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.exportUno",
         "Export Uno code to folder",
-        "{id? (default the selection), dir? (folder to write into), zip? (no dir: the files come back as one base64 zip `data`; neither: each file comes back as base64 `data`)}  the layer's Uno C# Markup as `<Class>.cs` and every PNG the code refers to at the path it uses, `Assets/<name>.png` (lowercase, unique, safe on every file system): image fills as the file's PNG (other formats re-encoded), layers a path can't draw rendered at 2x without their own opacity and rotation. Files already there are replaced  → {files: [{path, bytes, source: code|original|converted|rendered, id, file? | data?}], skipped: [{path, id, why}], dir?, data? (zip)}",
+        "{id? (default the selection), dir? (folder to write into), includeAnnotations? (layer notes as comments, default false), zip? (no dir: the files come back as one base64 zip `data`; neither: each file comes back as base64 `data`)}  the layer's Uno C# Markup as `<Class>.cs` and every PNG the code refers to at the path it uses, `Assets/<name>.png` (lowercase, unique, safe on every file system): image fills as the file's PNG (other formats re-encoded), layers a path can't draw rendered at 2x without their own opacity and rotation. Files already there are replaced  → {files: [{path, bytes, source: code|original|converted|rendered, id, file? | data?}], skipped: [{path, id, why}], dir?, data? (zip)}",
         false,
         export_uno
     )]

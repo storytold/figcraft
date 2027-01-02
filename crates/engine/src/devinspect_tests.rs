@@ -121,3 +121,48 @@ fn assets_list_layers_with_export_settings_under_the_selection() {
     assert_eq!(out["assets"][0]["name"], "Ellipse");
     assert!(crate::devinspect::assets(s.doc().unwrap(), &[]).is_empty());
 }
+
+#[test]
+fn annotation_comments_are_optional_and_keep_the_generated_code_intact() {
+    use crate::codegen::CodeLang;
+    let mut s = Session::new();
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap());
+    let child = id(s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 30, "height": 30, "name": "Target"})).unwrap());
+    s.execute("annotation.add", &json!({"id": f, "category": "Accessibility", "label": "Keep 16px */ --> ---\nnext\u{2028}line"})).unwrap();
+    s.execute("annotation.add", &json!({"id": f, "properties": ["width"]})).unwrap();
+    s.execute("annotation.add", &json!({"id": child, "label": "Child note"})).unwrap();
+    for lang in CodeLang::ALL {
+        let mut args = json!({"id": f, "language": lang.id(), "unit": "rem"});
+        let plain = s.execute("inspect.code", &args).unwrap();
+        assert!(!plain["code"].as_str().unwrap().contains("Accessibility"));
+        args["includeAnnotations"] = json!(true);
+        if lang == CodeLang::Raw {
+            assert!(s.execute("inspect.code", &args).is_err());
+            continue;
+        }
+        let result = s.execute("inspect.code", &args).unwrap();
+        let code = result["code"].as_str().unwrap();
+        let (prefix, rest) = if lang == CodeLang::AndroidXml {
+            let (decl, rest) = code.split_once('\n').unwrap();
+            assert!(decl.starts_with("<?xml"));
+            (format!("{decl}\n"), rest)
+        } else {
+            (String::new(), code)
+        };
+        let comments = rest.strip_suffix(plain["code"].as_str().unwrap().strip_prefix(&prefix).unwrap()).unwrap();
+        assert!(comments.contains("Accessibility: Keep 16px"), "{lang:?}: {comments}");
+        assert!(comments.contains("Width") && comments.contains("200"));
+        assert_eq!(comments.matches("Child note").count(), usize::from(lang != CodeLang::Css));
+        assert!(!comments.contains('\u{2028}'));
+        for line in comments.lines() {
+            match lang {
+                CodeLang::Css => assert!(line.starts_with("/* ") && line.ends_with(" */") && line.matches("*/").count() == 1),
+                CodeLang::Html | CodeLang::Vue | CodeLang::AndroidXml => {
+                    let body = line.strip_prefix("<!-- ").unwrap().strip_suffix(" -->").unwrap();
+                    assert!(!body.contains("--"));
+                }
+                _ => assert!(line.starts_with("// ")),
+            }
+        }
+    }
+}
