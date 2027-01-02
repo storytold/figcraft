@@ -483,3 +483,15 @@ fn fill_children_whose_tiny_clampings_add_up_past_the_tolerance_still_settle() {
         assert!((pos(&d, *k).2 - 100.0).abs() < 1e-6, "{:?}", pos(&d, *k));
     }
 }
+
+#[test]
+fn conflicting_stretch_limits_keep_rows_centered_and_never_invert_them() {
+    let mut g = LayoutGrid { count: 3, min_span: 180.0, max_span: 120.0, gutter: 15.0, ..LayoutGrid::rows() };
+    let rows = grid_lines(&g, 400.0, 300.0);
+    assert_eq!(rows[2].y1 - rows[0].y0, g.min_span);
+    assert_eq!(rows[1].y0 - rows[0].y1, g.gutter);
+    g.gutter = 100.0;
+    let rows = grid_lines(&g, 400.0, 300.0);
+    assert!(rows.iter().all(|r| r.height() >= 0.0));
+    assert_eq!(rows[0].y0, 300.0 - rows[2].y1);
+}

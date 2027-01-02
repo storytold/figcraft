@@ -679,6 +679,8 @@ fn scale_node_among(doc: &mut Document, id: NodeId, scaling: &Scaling) -> Result
         for g in &mut n.grids {
             g.size *= k;
             g.gutter *= k;
+            g.min_span *= k;
+            g.max_span *= k;
             g.offset *= k;
         }
         for g in &mut n.guides {

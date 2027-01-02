@@ -721,6 +721,7 @@ pub(super) fn layout_grids(v: &Value) -> Vec<LayoutGrid> {
                 },
                 color: g.get("color").and_then(color).unwrap_or(base.color),
                 visible: flag(g, "visible").unwrap_or(true),
+                ..base
             })
         })
         .collect()

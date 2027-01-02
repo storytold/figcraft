@@ -1368,8 +1368,19 @@ pub fn grid_lines(g: &LayoutGrid, w: f64, h: f64) -> Vec<Rect> {
             };
             let (start, size) = match g.align {
                 GridAlign::Stretch => {
-                    let size = ((total - 2.0 * offset - gutter * (count - 1) as f64) / count as f64).max(0.0);
-                    (offset, size)
+                    let gaps = gutter * (count - 1) as f64;
+                    let room = total - 2.0 * offset;
+                    // Limits include the gutters. A minimum wins over a smaller maximum,
+                    // and a band can shrink to zero but cannot reverse across its neighbour.
+                    let (start, span) = if g.has_span_limits() {
+                        let max = if g.max_span.is_finite() && g.max_span > 0.0 { g.max_span } else { f64::INFINITY };
+                        let min = if g.min_span.is_finite() { g.min_span.max(0.0) } else { 0.0 };
+                        let span = room.min(max).max(min).max(gaps);
+                        ((total - span) / 2.0, span)
+                    } else {
+                        (offset, room)
+                    };
+                    (start, ((span - gaps) / count as f64).max(0.0))
                 }
                 _ => {
                     let size = if g.size.is_finite() && g.size > 0.0 { g.size } else { 60.0 };

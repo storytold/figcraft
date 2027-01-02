@@ -31,7 +31,9 @@ pub fn field_type(kind: &StyleKind, key: &str) -> Option<VariableType> {
             ok.then_some(Color)
         }
         (StyleKind::Effect { effects }, Some((BoundList::Effects, i, field))) => effect_field_type(&effects.get(i)?.kind, field),
-        (StyleKind::Grid { grids }, Some((BoundList::Grids, i, "size" | "count" | "gutter" | "offset"))) => grids.get(i).map(|_| Number),
+        (StyleKind::Grid { grids }, Some((BoundList::Grids, i, "size" | "count" | "gutter" | "offset" | "minSpan" | "maxSpan"))) => {
+            grids.get(i).map(|_| Number)
+        }
         (StyleKind::Text { .. }, None) => match key {
             "fontSize" | "lineHeight" | "letterSpacing" | "fontWeight" => Some(Number),
             "fontFamily" | "fontStyle" => Some(String),
