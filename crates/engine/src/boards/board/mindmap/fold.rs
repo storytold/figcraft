@@ -20,7 +20,7 @@ pub(super) fn is_folded(doc: &Document, node: NodeId) -> bool {
 
 /// The nodes under `top` (not `top` itself) and the branches joining them to it, depth first; a
 /// node met twice (a loop of branches) is taken once.
-fn below(kids: &Children, top: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
+pub(super) fn below(kids: &Children, top: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
     let (mut nodes, mut lines, mut seen, mut todo) = (Vec::new(), Vec::new(), BTreeSet::from([top]), vec![top]);
     while let Some(n) = todo.pop() {
         for k in kids.get(&n).into_iter().flatten() {

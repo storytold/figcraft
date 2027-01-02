@@ -1278,3 +1278,33 @@ fn board_sort_menu_groups_the_selected_stickies() {
     let group = |id| doc.get(doc.get(id).unwrap().parent.unwrap()).unwrap().name.clone();
     assert_eq!((group(a), group(b)), ("1 stamp".to_string(), "0 stamps".to_string()));
 }
+
+#[test]
+fn mind_map_branch_colour_menu_changes_the_selected_branch() {
+    let mut u = board();
+    u.ctx.enable_accesskit();
+    let (_, [topic, ..], [line, other, ..]) = mind_map(&mut u);
+    select(&mut u, &[topic]);
+    let original = u.app.session.doc().unwrap().node(line).unwrap().strokes.clone();
+    use egui::accesskit::Role;
+    let at = |u: &mut Ui, label: &str, role: Role| {
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+        let rect = nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == role && n.label() == Some(label))
+            .and_then(|n| n.bounds())
+            .unwrap_or_else(|| panic!("missing {label}"));
+        pos2((rect.x0 + rect.x1) as f32 / 2.0, (rect.y0 + rect.y1) as f32 / 2.0)
+    };
+    let layout = at(&mut u, "Layout Right", Role::Button);
+    click(&mut u, layout);
+    let branch = at(&mut u, "Branch colour", Role::MenuItem);
+    u.frame(vec![Event::PointerMoved(branch)]);
+    u.frame(vec![]);
+    let blue = at(&mut u, "Blue", Role::MenuItem);
+    click(&mut u, blue);
+    let doc = u.app.session.doc().unwrap();
+    assert_ne!(doc.node(line).unwrap().strokes, original);
+    assert_eq!(doc.node(other).unwrap().strokes, original);
+}

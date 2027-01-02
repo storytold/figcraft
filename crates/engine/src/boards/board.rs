@@ -352,6 +352,13 @@ pub fn specs() -> Vec<CommandSpec> {
             mindmap::mind_map_add
         ),
         spec!(
+            "board.mindMapBranchColor",
+            "Set mind map branch colour",
+            "{id? (a mind map node; default the selected or edited one), color (a board colour name or hex)} → {ids}  colour the line into the node and every line below it, including folded branches; a new child follows its parent's incoming solid colour",
+            true,
+            mindmap::mind_map_branch_color
+        ),
+        spec!(
             "board.mindMapLayout",
             "Mind map layout",
             "{id? (a mind map node; default the selected or edited one), layout: right|left|both|down} → {id (the map's first node), layout}  the sides of the first node its map grows on, or down from it as an org chart with right-angled lines: on both, the first half of its children (right ones then left ones, top to bottom) go on the right and the rest on the left; every node keeps its parent and its place among its siblings, and the map lays itself out again",

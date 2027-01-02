@@ -614,3 +614,29 @@ fn a_mind_map_in_a_turned_frame_without_a_place_is_centred_on_the_view_and_a_giv
     let got = origin(&s, given);
     assert!(same(got.x, want.x) && same(got.y, want.y), "{got:?} against {want:?}");
 }
+
+#[test]
+fn branch_colour_reaches_folded_lines_and_new_children_but_leaves_text_and_other_branches_alone() {
+    let mut s = board();
+    let (_, [topic, ..], [incoming, other, ..]) = map(&mut s);
+    let add = json!({"id": topic});
+    let child = s.execute("board.mindMapAdd", &add).unwrap();
+    let below = id(&child, "connector");
+    let text = text_of(s.doc().unwrap(), topic).unwrap();
+    let ink = node(&s, text).fills.clone();
+    let old = node(&s, incoming).strokes.clone();
+    s.execute("board.mindMapFold", &json!({"id": topic, "folded": true})).unwrap();
+    s.execute("board.mindMapBranchColor", &json!({"id": topic, "color": "blue"})).unwrap();
+    let blue = node(&s, incoming).strokes.clone();
+    assert_ne!(blue, old);
+    assert_eq!(node(&s, below).strokes, blue);
+    assert!(!node(&s, below).visible);
+    assert_eq!(node(&s, other).strokes, old);
+    assert_eq!(node(&s, text).fills, ink);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, incoming).strokes, old);
+    assert_eq!(node(&s, below).strokes, old);
+    s.execute("edit.redo", &json!({})).unwrap();
+    let new = s.execute("board.mindMapAdd", &add).unwrap();
+    assert_eq!(node(&s, id(&new, "connector")).strokes, blue);
+}
