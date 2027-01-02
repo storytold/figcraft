@@ -749,10 +749,11 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(d) = string(p, "description") {
         style.description = d;
     }
-    if let Some(k) = new_kind {
-        style.kind = k;
-        crate::style_vars::prune(style);
-    }
+    // A new name or description changes no layer: one linked with values of its own (an import's,
+    // resolved at the layer's size) keeps them.
+    let Some(k) = new_kind else { return ok() };
+    style.kind = k;
+    crate::style_vars::prune(style);
     let sid = style.id.clone();
     propagate_style(doc, &sid, Some(&old));
     ok()

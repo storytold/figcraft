@@ -517,6 +517,25 @@ fn styles_are_organised_by_slash_names_order_and_duplicates() {
 }
 
 #[test]
+fn a_new_name_or_description_leaves_the_layers_values() {
+    // Docs silent: a name isn't a value. A layer an import linked to a style may have values
+    // resolved at its own size: only an edit of the style's values replaces them.
+    let mut s = Session::new();
+    let (layer, st, _) = styled(&mut s).into_iter().find(|r| r.2 == "effect").unwrap();
+    let doc = s.doc_mut().unwrap();
+    let shared = doc.node(layer).unwrap().effects.clone();
+    let mut own = shared.clone();
+    let figcraft_doc::EffectKind::DropShadow(shadow) = &mut own[0].kind else { panic!("a drop shadow") };
+    shadow.radius += 7.0;
+    doc.get_mut(layer).unwrap().effects = own.clone();
+    run(&mut s, "style.update", json!({"style": st, "name": "Renamed", "description": "Cards"}));
+    assert_eq!(node(&s, layer).effects, own);
+    assert_eq!(link(&s, layer, "effect").as_deref(), Some(st.as_str()));
+    run(&mut s, "style.update", json!({"style": st, "value": shared}));
+    assert_eq!(node(&s, layer).effects, shared);
+}
+
+#[test]
 fn descriptions_and_library_styles() {
     // Documented: styles have descriptions (shown in the picker). Library styles are read-only in
     // files using them (edits happen in the library file; covered by `library_tests`).
