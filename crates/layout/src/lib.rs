@@ -1224,6 +1224,8 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
     set_size(doc, frame, w, h);
     let Some(g) = grid_geometry(doc, frame) else { return };
     if !charge(placement_work(&g.cells)) {
+        // The frame has its clamped size already: its absolute children still follow it.
+        apply_constraints(doc, frame, fw, fh);
         return;
     }
     // Fill-width children take their column width before the rows are sized, so text that wraps

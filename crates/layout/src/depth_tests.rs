@@ -163,3 +163,22 @@ fn a_grid_pays_for_the_cells_its_children_span() {
     assert!(run(50), "a span of fifty rows costs more than the frame and its child");
     assert!(!run(1_000));
 }
+
+#[test]
+fn a_grid_refused_for_its_placement_work_still_moves_its_absolute_children_with_its_new_size() {
+    let (mut d, root, _) = stretching_frames(0);
+    d.get_mut(root).unwrap().layout = Some(AutoLayout { mode: LayoutMode::Grid, grid_columns: 128, ..Default::default() });
+    d.get_mut(root).unwrap().child_layout.min_w = Some(150.0);
+    let c = d.create(root, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(c).unwrap().child_layout.grid_column_span = 128;
+    d.get_mut(c).unwrap().child_layout.grid_row_span = 50;
+    let pinned = d.create(root, NodeKind::Rectangle, "A", 90.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(pinned).unwrap().child_layout.absolute = true;
+    d.get_mut(pinned).unwrap().constraints = Constraints { horizontal: HConstraint::Right, vertical: VConstraint::Top };
+    with_layout_budget(|| {
+        WORK_LEFT.set(Some(50));
+        layout_frame(&mut d, root, &NoMeasure);
+    });
+    assert_eq!(width(&d, root), 150.0);
+    assert_eq!(d.node(pinned).unwrap().transform.translation().x, 140.0, "it keeps its distance from the right edge");
+}
