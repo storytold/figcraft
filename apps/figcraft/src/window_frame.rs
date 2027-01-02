@@ -83,6 +83,41 @@ pub fn maximized_rect(monitor: [i32; 4], work: [i32; 4], border: [i32; 4]) -> [i
     if work == monitor { [l - bl, t - bt, r + br, b - 1] } else { [l - bl, t - bt, r + br, b + bb] }
 }
 
+/// Which maximized windows have had their DWM frame refreshed after entering the maximized
+/// state, so each entry is refreshed once and a later restore + remaximize is refreshed again.
+/// A window is eligible only while it is visible and in the foreground: a session can restore a
+/// window maximized while it is still hidden for its first paint (refreshing it would show the
+/// unpainted surface), and the refresh's minimize/restore activates its window, so refreshing an
+/// inactive window would take focus from the window the user switched to. An ineligible window
+/// stays eligible and is refreshed on a later frame once it is visible and foreground.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MaximizeRefreshTracker {
+    refreshed: Vec<usize>,
+}
+
+#[cfg(any(windows, test))]
+impl MaximizeRefreshTracker {
+    /// Whether `window` (by handle) should have its maximized frame refreshed now.
+    fn poll(&mut self, window: usize, zoomed: bool, visible: bool, foreground: bool) -> bool {
+        if !zoomed {
+            self.refreshed.retain(|&done| done != window);
+            return false;
+        }
+        if self.refreshed.contains(&window) || !visible || !foreground {
+            return false;
+        }
+        self.refreshed.push(window);
+        true
+    }
+
+    /// Forgets windows the enumeration no longer sees, so a closed window's handle
+    /// cannot suppress the refresh of a later window that reuses it.
+    fn forget_missing(&mut self, seen: &[usize]) {
+        self.refreshed.retain(|done| seen.contains(done));
+    }
+}
+
 /// The per-frame step that keeps the windows borderless; a no-op where the OS draws the frame
 /// (macOS, Linux, the BSDs), where the app uses the system title bar, and in the browser.
 pub struct WindowFrame {
@@ -143,10 +178,11 @@ mod platform {
         if !custom_titlebar {
             return None;
         }
-        let mut zoomed_windows: Vec<usize> = Vec::new();
+        let mut tracker = super::MaximizeRefreshTracker::default();
         let mut seen: Vec<usize> = Vec::new();
         Some(Box::new(move || {
             seen.clear();
+            let foreground = HWND::GetForegroundWindow().map(|fg| fg.ptr() as usize);
             // Only this thread's windows: enumerating the whole desktop each frame cost several
             // percent of the UI thread (#2778). The windows are handed over as real `HWND`s.
             let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
@@ -154,24 +190,20 @@ mod platform {
                     strip(&hwnd);
                     let id = hwnd.ptr() as usize;
                     seen.push(id);
-                    if hwnd.IsZoomed() {
-                        if !zoomed_windows.contains(&id) {
-                            zoomed_windows.push(id);
-                            // winit's maximize path (SW_MAXIMIZE + SWP_FRAMECHANGED) leaves DWM's
-                            // 1px non-client frame on the top/left edges; a transition-disabled
-                            // minimize/restore forces DWM to rebuild the maximized frame cleanly.
-                            let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(true));
-                            hwnd.ShowWindow(co::SW::MINIMIZE);
-                            hwnd.ShowWindow(co::SW::RESTORE);
-                            let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(false));
-                        }
-                    } else {
-                        zoomed_windows.retain(|&x| x != id);
+                    // winit's maximize path (SW_MAXIMIZE + SWP_FRAMECHANGED) leaves DWM's
+                    // 1px non-client frame on the top/left edges; a transition-disabled
+                    // minimize/restore forces DWM to rebuild the maximized frame cleanly.
+                    // The tracker defers this while the window is hidden or not foreground.
+                    if tracker.poll(id, hwnd.IsZoomed(), hwnd.IsWindowVisible(), foreground == Some(id)) {
+                        let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(true));
+                        hwnd.ShowWindow(co::SW::MINIMIZE);
+                        hwnd.ShowWindow(co::SW::RESTORE);
+                        let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(false));
                     }
                 }
                 true
             });
-            zoomed_windows.retain(|id| seen.contains(id));
+            tracker.forget_missing(&seen);
         }))
     }
 
@@ -240,7 +272,7 @@ mod window_frame_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{WS_BORDER, WS_CAPTION, WS_MAXIMIZE, WS_SYSMENU, WindowFrame, borderless_style, maximized_rect};
+    use super::{MaximizeRefreshTracker, WS_BORDER, WS_CAPTION, WS_MAXIMIZE, WS_SYSMENU, WindowFrame, borderless_style, maximized_rect};
 
     #[cfg(windows)]
     #[test]
@@ -359,6 +391,45 @@ mod window_frame_tests {
         assert!(!refreshes_shadow(Some(true)), "staying full screen needs no frame change");
         assert!(refreshes_shadow(Some(false)), "leaving full screen restores the shadow");
         assert!(!refreshes_shadow(Some(false)));
+    }
+
+    #[test]
+    fn a_hidden_maximized_window_stays_eligible_until_it_is_shown() {
+        // A restored session can hold a window maximized while hidden for its first paint;
+        // refreshing it then would show the unpainted surface, so it waits, then refreshes once.
+        let mut tracker = MaximizeRefreshTracker::default();
+        assert!(!tracker.poll(1, true, false, true), "hidden: not refreshed");
+        assert!(!tracker.poll(1, true, false, true), "still hidden: still waiting");
+        assert!(tracker.poll(1, true, true, true), "shown: refreshed");
+        assert!(!tracker.poll(1, true, true, true), "refreshing again would need a new entry");
+    }
+
+    #[test]
+    fn an_inactive_maximized_window_stays_eligible_until_it_is_foreground() {
+        // The refresh's minimize/restore activates its window, so a window the user has
+        // already switched away from must not be refreshed from under them.
+        let mut tracker = MaximizeRefreshTracker::default();
+        assert!(!tracker.poll(1, true, true, false), "inactive: not refreshed");
+        assert!(tracker.poll(1, true, true, true), "foreground again: refreshed");
+        assert!(!tracker.poll(1, true, true, true), "and only once per entry");
+    }
+
+    #[test]
+    fn restoring_and_remaximizing_refreshes_again() {
+        let mut tracker = MaximizeRefreshTracker::default();
+        assert!(tracker.poll(1, true, true, true));
+        assert!(!tracker.poll(1, false, true, true), "restored: nothing to refresh");
+        assert!(tracker.poll(1, true, true, true), "remaximized: refreshed again");
+    }
+
+    #[test]
+    fn a_window_that_disappears_is_forgotten() {
+        let mut tracker = MaximizeRefreshTracker::default();
+        assert!(tracker.poll(1, true, true, true));
+        tracker.forget_missing(&[2]);
+        assert!(tracker.poll(1, true, true, true), "a reused handle is not suppressed");
+        tracker.forget_missing(&[1]);
+        assert!(!tracker.poll(1, true, true, true), "a window still seen stays refreshed");
     }
 
     #[test]
