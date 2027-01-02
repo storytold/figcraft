@@ -5,7 +5,7 @@ use crate::Session;
 use crate::components::tests::{button, copy_of, ex, fill, healthy, idv, kids, node};
 use crate::components::*;
 use figcraft_doc::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// A 24×24 icon component at (`x`, 300) with one 20×20 rectangle named `layer`.
 fn icon(s: &mut Session, x: f64, name: &str, layer: &str) -> NodeId {
@@ -344,6 +344,190 @@ fn a_swapped_out_icons_own_overrides_stay_with_it() {
     let shape = kids(&s, kids(&s, copy_of(&s, i, nested))[0])[0];
     assert_eq!(fill(&s, shape), "111111");
     assert!(node(&s, shape).overrides.is_empty());
+}
+
+fn box_props() -> Value {
+    json!({"padding": [2, 0, 2, 0], "fill": "#ff0000"})
+}
+
+/// A Form main with a text property `Title` and a nested Box showing the first of two variants, and
+/// a Form instance whose Box switched to the second: (variants, the main's Box, the instance, its Box).
+/// The variants differ in width, and the second has a min width. The main's Box has the overrides `box_props`.
+fn form_with_switched_box(s: &mut Session) -> ([NodeId; 2], NodeId, NodeId, NodeId) {
+    let variants = [("false", 100), ("true", 140)].map(|(checked, width)| {
+        let f = idv(&ex(
+            s,
+            "frame.create",
+            json!({"x": width * 10, "y": 0, "width": width, "height": 40, "name": format!("Checked={checked}"), "props": {"fill": "#ffffff"}}),
+        ));
+        ex(s, "text.create", json!({"text": "Box", "parent": f}));
+        ex(s, "node.set", json!({"id": f, "props": {"layoutMode": "horizontal", "padding": [6, 10, 6, 10]}}));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    });
+    ex(s, "node.set", json!({"id": variants[1], "props": {"minWidth": 20}}));
+    ex(s, "component.combineVariants", json!({"ids": variants}));
+    let f = idv(&ex(s, "frame.create", json!({"x": 0, "y": 200, "width": 200, "height": 100, "name": "Form"})));
+    let title = idv(&ex(s, "text.create", json!({"text": "Title", "parent": f})));
+    let nested = idv(&ex(s, "instance.create", json!({"component": variants[0], "x": 0, "y": 40, "parent": f})));
+    let form = idv(&ex(s, "component.create", json!({"ids": [f]})));
+    ex(s, "component.addProperty", json!({"id": form, "name": "Title", "type": "text", "default": "Title", "layer": title}));
+    ex(s, "node.set", json!({"id": nested, "props": box_props()}));
+    let i = idv(&ex(s, "instance.create", json!({"component": form, "x": 300, "y": 200})));
+    let inested = copy_of(s, i, nested);
+    ex(s, "instance.setProperties", json!({"ids": [inested], "properties": {"Checked": "true"}}));
+    assert_eq!(main_of(s, inested), variants[1]);
+    (variants, nested, i, inested)
+}
+
+/// Rebuild Form instance `i` by setting its `Title`.
+fn retitle(s: &mut Session, i: NodeId, title: &str) {
+    ex(s, "instance.setProperties", json!({"ids": [i], "properties": {"Title": title}}));
+    healthy(s);
+}
+
+#[test]
+fn an_override_equal_to_the_outer_mains_stays_after_a_nested_variant_switch() {
+    // The switched Box shows its variant's own values: setting those of the Form main's Box again is
+    // an override, and setting the variant's own values back clears it.
+    let mut s = Session::new();
+    let (variants, nested, i, inested) = form_with_switched_box(&mut s);
+    let look = |s: &Session, id: NodeId| (node(s, id).layout.as_ref().unwrap().padding, fill(s, id));
+    ex(&mut s, "node.set", json!({"id": inested, "props": box_props()}));
+    retitle(&mut s, i, "Changed");
+    assert_eq!(look(&s, inested), look(&s, nested));
+    ex(&mut s, "node.set", json!({"id": inested, "props": {"padding": [6, 10, 6, 10], "fill": "#ffffff"}}));
+    retitle(&mut s, i, "Again");
+    assert_eq!(look(&s, inested), look(&s, variants[1]));
+    let overrides = node(&s, inested).overrides.clone();
+    assert!(!overrides.contains("padding") && !overrides.contains("fills"), "the shown variant's own values are no override: {overrides:?}");
+}
+
+#[test]
+fn a_switched_nested_instance_keeps_the_outer_mains_size_and_resizing_set_on_it() {
+    let mut s = Session::new();
+    let (variants, nested, i, inested) = form_with_switched_box(&mut s);
+    let sizing = |s: &Session, id: NodeId| node(s, id).child_layout.sizing_v;
+    ex(&mut s, "node.set", json!({"id": variants[1], "props": {"sizingV": "hug"}}));
+    assert_eq!((sizing(&s, nested), sizing(&s, inested)), (Sizing::Fixed, Sizing::Hug));
+    ex(&mut s, "node.set", json!({"id": inested, "props": {"sizingV": "fixed"}}));
+    retitle(&mut s, i, "Fixed");
+    assert_eq!(sizing(&s, inested), Sizing::Fixed);
+    // Hug is no override once the main's Box hugs too, though the shown variant has a min width.
+    ex(&mut s, "node.set", json!({"id": variants[0], "props": {"sizingV": "hug"}}));
+    ex(&mut s, "node.set", json!({"id": inested, "props": {"sizingV": "hug"}}));
+    assert!(!node(&s, inested).overrides.contains("resizing"));
+
+    let width = node(&s, nested).width;
+    assert_ne!(node(&s, inested).width, width);
+    ex(&mut s, "transform.resize", json!({"ids": [inested], "width": width}));
+    retitle(&mut s, i, "Resized");
+    assert_eq!(node(&s, inested).width, width);
+}
+
+#[test]
+fn a_switched_nested_instance_with_a_size_of_its_own_keeps_the_shown_variants_sizing_set_on_it() {
+    // A size override makes a rebuild take the sizing of the main's Box, so the variant's is an override.
+    let mut s = Session::new();
+    let (variants, _, i, inested) = form_with_switched_box(&mut s);
+    let sizing = |s: &Session| node(s, inested).child_layout.sizing_v;
+    ex(&mut s, "node.set", json!({"id": variants[1], "props": {"sizingV": "hug"}}));
+    ex(&mut s, "transform.resize", json!({"ids": [inested], "width": 170}));
+    retitle(&mut s, i, "Resized");
+    assert_eq!(sizing(&s), Sizing::Fixed);
+    ex(&mut s, "node.set", json!({"id": inested, "props": {"sizingV": "hug"}}));
+    retitle(&mut s, i, "Hugging");
+    assert_eq!(sizing(&s), Sizing::Hug);
+}
+
+#[test]
+fn a_stretched_nested_instance_keeps_the_shown_variants_size_set_on_it() {
+    // Constraints stretch the switched Box past its variant, so the variant's own width is an override.
+    let mut s = Session::new();
+    let (variants, nested, i, inested) = form_with_switched_box(&mut s);
+    ex(&mut s, "node.set", json!({"id": nested, "props": {"constraints": {"horizontal": "leftRight", "vertical": "top"}}}));
+    ex(&mut s, "transform.resize", json!({"ids": [i], "width": 300}));
+    retitle(&mut s, i, "Stretched");
+    let width = node(&s, variants[1]).width;
+    assert!(node(&s, inested).width > width);
+    ex(&mut s, "transform.resize", json!({"ids": [inested], "width": width}));
+    retitle(&mut s, i, "Resized");
+    assert_eq!(node(&s, inested).width, width);
+}
+
+#[test]
+fn a_resizing_override_leaves_a_later_resize_of_a_switched_instance_an_override() {
+    // The Box's own fixed sizing makes a rebuild start from the width of the main's hugging Box.
+    let mut s = Session::new();
+    let (variants, _, i, inested) = form_with_switched_box(&mut s);
+    ex(&mut s, "node.set", json!({"id": variants[0], "props": {"sizingH": "hug"}}));
+    ex(&mut s, "node.set", json!({"id": inested, "props": {"sizingH": "fixed", "minWidth": 10}}));
+    retitle(&mut s, i, "Fixed");
+    let width = node(&s, variants[1]).width;
+    assert_ne!(node(&s, inested).width, width);
+    ex(&mut s, "transform.resize", json!({"ids": [inested], "width": width}));
+    retitle(&mut s, i, "Resized");
+    assert_eq!(node(&s, inested).width, width);
+}
+
+#[test]
+fn a_switched_nested_instance_keeps_the_outer_mains_variables_bound_on_it() {
+    // The Opacity variable has the variant's own value: only the binding differs from the variant.
+    // Binding it is an override, also where the Box has an opacity override already.
+    for opacity_first in [false, true] {
+        let mut s = Session::new();
+        let (_, nested, i, inested) = form_with_switched_box(&mut s);
+        ex(&mut s, "variable.createCollection", json!({"name": "Sizes", "modes": ["Default"]}));
+        for name in ["Width", "Opacity"] {
+            ex(&mut s, "variable.create", json!({"collection": "Sizes", "name": name, "type": "number", "value": 100}));
+        }
+        let bind = |s: &mut Session, id: NodeId| {
+            ex(s, "variable.bind", json!({"ids": [id], "field": "width", "variable": "Width"}));
+            ex(s, "variable.bind", json!({"ids": [id], "field": "opacity", "variable": "Opacity"}));
+        };
+        bind(&mut s, nested);
+        if opacity_first {
+            ex(&mut s, "node.set", json!({"id": inested, "props": {"opacity": 0.5}}));
+        }
+        bind(&mut s, inested);
+        let bound = node(&s, inested).bound.clone();
+        assert!(bound.contains_key("width") && bound.contains_key("opacity"));
+        retitle(&mut s, i, "Bound");
+        assert_eq!(node(&s, inested).bound, bound, "opacity set first: {opacity_first}");
+    }
+}
+
+#[test]
+fn a_mode_set_on_a_switched_nested_instance_leaves_the_shown_variants_fill_to_the_variant() {
+    // The shown variant binds its fill and the main's Box doesn't: the fill another mode resolves to
+    // is no override, so a later edit of the variant's fill still reaches the Box.
+    let mut s = Session::new();
+    let (variants, _, i, inested) = form_with_switched_box(&mut s);
+    ex(&mut s, "variable.createCollection", json!({"name": "Tone", "modes": ["A", "B"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Tone", "name": "Base", "type": "color", "values": {"A": "#00ff00", "B": "#0000ff"}}));
+    ex(&mut s, "variable.bind", json!({"ids": [variants[1]], "field": "fill", "variable": "Base"}));
+    ex(&mut s, "variable.setMode", json!({"ids": [inested], "collection": "Tone", "mode": "B"}));
+    assert_eq!(fill(&s, inested), "0000FF");
+    ex(&mut s, "node.set", json!({"id": variants[1], "props": {"fill": "#123456"}}));
+    retitle(&mut s, i, "Edited");
+    assert_eq!(fill(&s, inested), "123456");
+}
+
+#[test]
+fn a_swapped_nested_instance_keeps_the_name_of_the_outer_mains_layer_given_to_it() {
+    let mut s = Session::new();
+    let (_icon, _shape, button, nested) = button(&mut s);
+    let other = icon(&mut s, 200.0, "Other", "Shape");
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": button, "x": 300, "y": 400})));
+    let inested = copy_of(&s, i, nested);
+    ex(&mut s, "instance.swap", json!({"ids": [inested], "component": other}));
+    let shown = node(&s, inested).name.clone();
+    let name = node(&s, nested).name.clone();
+    assert_ne!(shown, name);
+    ex(&mut s, "node.set", json!({"id": inested, "props": {"name": name}}));
+    crate::components::sync_instance(s.doc_mut().unwrap(), i);
+    assert_eq!(node(&s, inested).name, name);
+    ex(&mut s, "node.set", json!({"id": inested, "props": {"name": shown}}));
+    assert!(!node(&s, inested).overrides.contains("name"));
 }
 
 #[test]

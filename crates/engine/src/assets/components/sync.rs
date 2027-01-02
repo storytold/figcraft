@@ -450,7 +450,7 @@ fn instance_child_layout(doc: &Document, root: &Node, comp: &Node) -> figcraft_d
 }
 
 /// The rebuilt root of instance `inst` of `comp`.
-fn fresh_root(
+pub(super) fn fresh_root(
     doc: &Document,
     root: &mut Node,
     comp: &Node,

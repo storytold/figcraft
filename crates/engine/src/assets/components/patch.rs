@@ -3,7 +3,7 @@ use super::diff::{
 };
 use super::guard::{own_slot_content, put_in, relink_copy};
 use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
-use super::sync::insert_linked;
+use super::sync::{fresh_root, insert_linked};
 use super::{
     BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
     owning_component, owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
@@ -193,6 +193,18 @@ fn record_overrides(doc: &mut Document, before: &Document, changed: &[NodeId], r
     }
 }
 
+/// What a rebuild makes of instance `n` without overrides of its own, when it shows another component
+/// than its layer `src` in the outer main (a nested instance swapped or switched to another variant).
+/// Its size and resizing are those before constraints stretch it.
+fn without_overrides(doc: &Document, before: &Document, n: &Node, src: &Node) -> Option<Node> {
+    let (NodeKind::Instance { component, .. }, NodeKind::Instance { component: placed, .. }) = (&n.kind, &src.kind) else { return None };
+    let shown = doc.node(*component).filter(|_| component != placed)?;
+    let mut root = src.clone();
+    (root.id, root.parent, root.source) = (n.id, n.parent, n.source);
+    root.overrides.clear();
+    Some(fresh_root(doc, &mut root, shown, n.id, *component, &BTreeMap::new(), Some(before)))
+}
+
 /// `(raw, groups, cleared)` of layer `id` edited from `b` to `n`: the raw changed groups, the ones
 /// that are now overrides and the overrides that were set back to the main's value.
 fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &Node, inst: NodeId, top_root: bool) -> OverrideGroups {
@@ -209,26 +221,34 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
     // A value equal to the main's isn't an override (setting it back clears the override).
     let mut cleared = Vec::new();
     if let Some(src) = n.source.and_then(|s| doc.node(s)) {
-        let mut differs = diff_groups(src, n);
+        let rebuilt = without_overrides(doc, before, n, src);
+        let base = rebuilt.as_ref().unwrap_or(src);
+        let mut differs = diff_groups(base, n);
+        if rebuilt.is_some() {
+            // Constraints and its own overrides also decide the size and resizing a rebuild gives it:
+            // a value that differs from its layer's in the outer main stays an override too.
+            differs.extend(diff_groups(src, n).into_iter().filter(|g| matches!(*g, "size" | "resizing")));
+        }
         if inst == id {
             differs.retain(|g| *g != "name");
-            if n.name != default_instance_name(doc, src.id) {
+            let default_name = rebuilt.as_ref().map_or_else(|| default_instance_name(doc, src.id), |r| r.name.clone());
+            if n.name != default_name {
                 differs.push("name");
             }
         }
         // A value from the same variable as the main's (resolved in this layer's modes) isn't an
         // override either.
-        let from_variables = variable_groups(n, src);
+        let from_variables = variable_groups(n, base);
         groups.retain(|g| differs.contains(g) && !from_variables.contains(g));
         // Binding another variable (or none) where the main binds one is an override.
         for (k, _) in b.bound.iter().chain(n.bound.iter()) {
             let Some(g) = binding_group(k) else { continue };
-            let rebound = b.bound.get(k) != n.bound.get(k) && bound_differently(n, src, g);
+            let rebound = b.bound.get(k) != n.bound.get(k) && bound_differently(n, base, g);
             if rebound && !groups.contains(&g) {
                 groups.push(g);
             }
         }
-        let rebound = rebound_groups(n, src);
+        let rebound = rebound_groups(n, base);
         cleared = raw
             .iter()
             .filter(|g| !matches!(**g, "size" | "position") && !differs.contains(g) && !rebound.contains(g) && n.overrides.contains(**g))
