@@ -85,11 +85,14 @@ pub fn maximized_rect(monitor: [i32; 4], work: [i32; 4], border: [i32; 4]) -> [i
 
 /// Which maximized windows have had their DWM frame refreshed after entering the maximized
 /// state, so each entry is refreshed once and a later restore + remaximize is refreshed again.
-/// A window is eligible only while it is visible and in the foreground: a session can restore a
-/// window maximized while it is still hidden for its first paint (refreshing it would show the
-/// unpainted surface), and the refresh's minimize/restore activates its window, so refreshing an
-/// inactive window would take focus from the window the user switched to. An ineligible window
-/// stays eligible and is refreshed on a later frame once it is visible and foreground.
+/// A window is eligible only while it is visible, in the foreground, and the input is idle: a
+/// session can restore a window maximized while it is still hidden for its first paint
+/// (refreshing it would show the unpainted surface), and the refresh's minimize/restore
+/// activates the next window for the moment it runs, so refreshing an inactive window would
+/// take focus from the window the user switched to, and refreshing while keys or the pointer
+/// are held would let the transient focus loss clear held shortcut state or cancel a pending
+/// area selection. An ineligible window stays eligible and is refreshed on a later frame once
+/// it is visible, foreground, and idle.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MaximizeRefreshTracker {
@@ -99,12 +102,12 @@ struct MaximizeRefreshTracker {
 #[cfg(any(windows, test))]
 impl MaximizeRefreshTracker {
     /// Whether `window` (by handle) should have its maximized frame refreshed now.
-    fn poll(&mut self, window: usize, zoomed: bool, visible: bool, foreground: bool) -> bool {
+    fn poll(&mut self, window: usize, zoomed: bool, visible: bool, foreground: bool, idle: bool) -> bool {
         if !zoomed {
             self.refreshed.retain(|&done| done != window);
             return false;
         }
-        if self.refreshed.contains(&window) || !visible || !foreground {
+        if self.refreshed.contains(&window) || !visible || !foreground || !idle {
             return false;
         }
         self.refreshed.push(window);
@@ -118,24 +121,110 @@ impl MaximizeRefreshTracker {
     }
 }
 
+/// Whether egui's input is idle: no key down, no primary pointer button down, and no modifier
+/// held. Starts from the previous frame's input state (`ctx.input` inside the raw-input hook
+/// still holds it) and replays this frame's raw events over it, so a click's release in the
+/// same batch that brought the maximize counts as up. Read from egui's own state, never from
+/// OS key polling: the frame refresh may only run while this holds, so the transient focus
+/// loss it causes clears nothing (`WindowFocused(false)` clears held modifiers and cancels a
+/// pending area selection, neither of which can exist while idle) and cancels no drag.
+pub fn input_idle(ctx: &egui::Context, raw_input: &egui::RawInput) -> bool {
+    ctx.input(|input| {
+        let mut keys_down = input.keys_down.clone();
+        let mut primary_down = input.pointer.primary_down();
+        let mut modifiers = input.modifiers;
+        for event in &raw_input.events {
+            match event {
+                egui::Event::Key { key, pressed, .. } => {
+                    if *pressed {
+                        keys_down.insert(*key);
+                    } else {
+                        keys_down.remove(key);
+                    }
+                }
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => primary_down = *pressed,
+                egui::Event::ModifiersChanged(m) => modifiers = *m,
+                _ => {}
+            }
+        }
+        keys_down.is_empty() && !primary_down && modifiers == egui::Modifiers::default()
+    })
+}
+
+/// Removes the self-inflicted focus pair a frame refresh just caused from `events`: the
+/// `WindowFocused(false)` of the minimize and the empty `ModifiersChanged` winit sends with
+/// it, up to the matching `WindowFocused(true)` of the restore, when the window is focused
+/// again by the time the batch is read (`focused_now`). The refresh runs synchronously
+/// (minimize, then restore, in one call), so the pair always arrives together in the next
+/// batch with focus already back; a `WindowFocused(false)` with no regain in the batch, or a
+/// window that is no longer focused, is a real focus loss and is left untouched. Returns
+/// whether a pair was removed. Runs in the raw-input hook, before any frame code reads the
+/// events, so no focus-loss event reaches egui or the app for a refresh.
+fn swallow_self_focus_pair(events: &mut Vec<egui::Event>, focused_now: bool) -> bool {
+    if !focused_now {
+        return false;
+    }
+    let Some(lost) = events.iter().position(|e| matches!(e, egui::Event::WindowFocused(false))) else {
+        return false;
+    };
+    let Some(gained) = events[lost..].iter().position(|e| matches!(e, egui::Event::WindowFocused(true))).map(|i| i + lost) else {
+        return false;
+    };
+    // winit sends the empty modifiers just before the loss, so the removal reaches back over
+    // the empty modifier changes contiguous with it.
+    let mut start = lost;
+    while start > 0 && matches!(&events[start - 1], egui::Event::ModifiersChanged(m) if *m == egui::Modifiers::default()) {
+        start -= 1;
+    }
+    let mut index = 0;
+    events.retain(|e| {
+        let keep = !(index == lost
+            || (start..=gained).contains(&index)
+                && (matches!(e, egui::Event::ModifiersChanged(m) if *m == egui::Modifiers::default())
+                    || (lost < index && matches!(e, egui::Event::PointerGone))));
+        index += 1;
+        keep
+    });
+    true
+}
+
 /// The per-frame step that keeps the windows borderless; a no-op where the OS draws the frame
 /// (macOS, Linux, the BSDs), where the app uses the system title bar, and in the browser.
 pub struct WindowFrame {
-    step: Option<Box<dyn FnMut()>>,
+    step: Option<Box<dyn FnMut(bool) -> bool>>,
     /// The windows that were full screen when [`Self::sync_shadows`] last looked.
     full_screen: ViewportIdSet,
+    /// The last step refreshed a window, so the next batch's self-inflicted focus pair is
+    /// swallowed before the frame reads it (see [`swallow_self_focus_pair`]).
+    swallow_focus: bool,
 }
 
 impl WindowFrame {
     /// The step for an app whose windows draw their own title bar when `custom_titlebar`.
     pub fn new(custom_titlebar: bool) -> Self {
-        Self { step: platform::step(custom_titlebar), full_screen: ViewportIdSet::default() }
+        Self { step: platform::step(custom_titlebar), full_screen: ViewportIdSet::default(), swallow_focus: false }
     }
 
-    /// Run the step; call it once per frame, before the frame is laid out.
-    pub fn run(&mut self) {
-        if let Some(step) = self.step.as_mut() {
-            step();
+    /// Run the step; call it once per frame, before the frame is laid out. `input_idle` is
+    /// whether egui's input is idle this frame (see [`input_idle`]): a refresh only runs
+    /// while it holds. Any focus pair the previous frame's refresh caused is removed from
+    /// `raw_input` first, so it never reaches the frame.
+    pub fn run(&mut self, raw_input: &mut egui::RawInput, input_idle: bool) {
+        if self.swallow_focus {
+            let focused_now = raw_input.viewports.get(&raw_input.viewport_id).and_then(|info| info.focused) == Some(true);
+            if swallow_self_focus_pair(&mut raw_input.events, focused_now) {
+                self.swallow_focus = false;
+            } else if !focused_now || raw_input.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
+                // A real, unregained focus loss: its later regain is its own, not the
+                // refresh's, so stop waiting for the refresh's pair.
+                self.swallow_focus = false;
+            }
+            // Otherwise the pair has not arrived yet; keep waiting for the next batch.
+        }
+        if let Some(step) = self.step.as_mut()
+            && step(input_idle)
+        {
+            self.swallow_focus = true;
         }
     }
 
@@ -160,8 +249,8 @@ impl WindowFrame {
     }
 
     #[cfg(test)]
-    fn with_step(step: Box<dyn FnMut()>) -> Self {
-        Self { step: Some(step), full_screen: ViewportIdSet::default() }
+    fn with_step(step: Box<dyn FnMut(bool) -> bool>) -> Self {
+        Self { step: Some(step), full_screen: ViewportIdSet::default(), swallow_focus: false }
     }
 }
 
@@ -174,13 +263,14 @@ mod platform {
 
     /// A step that strips the frame styles from the calling thread's winit windows each call, or
     /// `None` when the app uses the system title bar (the windows are decorated).
-    pub fn step(custom_titlebar: bool) -> Option<Box<dyn FnMut()>> {
+    pub fn step(custom_titlebar: bool) -> Option<Box<dyn FnMut(bool) -> bool>> {
         if !custom_titlebar {
             return None;
         }
         let mut tracker = super::MaximizeRefreshTracker::default();
         let mut seen: Vec<usize> = Vec::new();
-        Some(Box::new(move || {
+        Some(Box::new(move |input_idle| {
+            let mut cycled = false;
             seen.clear();
             let foreground = HWND::GetForegroundWindow().map(|fg| fg.ptr() as usize);
             // Only this thread's windows: enumerating the whole desktop each frame cost several
@@ -193,8 +283,10 @@ mod platform {
                     // winit's maximize path (SW_MAXIMIZE + SWP_FRAMECHANGED) leaves DWM's
                     // 1px non-client frame on the top/left edges; a transition-disabled
                     // minimize/restore forces DWM to rebuild the maximized frame cleanly.
-                    // The tracker defers this while the window is hidden or not foreground.
-                    if tracker.poll(id, hwnd.IsZoomed(), hwnd.IsWindowVisible(), foreground == Some(id)) {
+                    // The tracker defers this while the window is hidden, not foreground, or
+                    // the input is not idle.
+                    if tracker.poll(id, hwnd.IsZoomed(), hwnd.IsWindowVisible(), foreground == Some(id), input_idle) {
+                        cycled = true;
                         let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(true));
                         hwnd.ShowWindow(co::SW::MINIMIZE);
                         hwnd.ShowWindow(co::SW::RESTORE);
@@ -209,6 +301,7 @@ mod platform {
                 true
             });
             tracker.forget_missing(&seen);
+            cycled
         }))
     }
 
@@ -267,7 +360,7 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    pub fn step(_custom_titlebar: bool) -> Option<Box<dyn FnMut()>> {
+    pub fn step(_custom_titlebar: bool) -> Option<Box<dyn FnMut(bool) -> bool>> {
         None
     }
 }
@@ -368,11 +461,13 @@ mod window_frame_tests {
     fn the_step_runs_each_time_the_frame_runs_it() {
         let calls = Arc::new(AtomicUsize::new(0));
         let n = calls.clone();
-        let mut frame = WindowFrame::with_step(Box::new(move || {
+        let mut frame = WindowFrame::with_step(Box::new(move |_| {
             n.fetch_add(1, Ordering::SeqCst);
+            false
         }));
+        let mut raw = egui::RawInput::default();
         for _ in 0..3 {
-            frame.run();
+            frame.run(&mut raw, true);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
@@ -380,7 +475,7 @@ mod window_frame_tests {
     #[test]
     fn only_going_in_or_out_of_full_screen_resets_the_shadow() {
         let ctx = egui::Context::default();
-        let mut frame = WindowFrame::with_step(Box::new(|| {}));
+        let mut frame = WindowFrame::with_step(Box::new(|_| false));
         let mut input = egui::RawInput::default();
         let mut refreshes_shadow = |fullscreen| {
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().fullscreen = fullscreen;
@@ -403,10 +498,10 @@ mod window_frame_tests {
         // A restored session can hold a window maximized while hidden for its first paint;
         // refreshing it then would show the unpainted surface, so it waits, then refreshes once.
         let mut tracker = MaximizeRefreshTracker::default();
-        assert!(!tracker.poll(1, true, false, true), "hidden: not refreshed");
-        assert!(!tracker.poll(1, true, false, true), "still hidden: still waiting");
-        assert!(tracker.poll(1, true, true, true), "shown: refreshed");
-        assert!(!tracker.poll(1, true, true, true), "refreshing again would need a new entry");
+        assert!(!tracker.poll(1, true, false, true, true), "hidden: not refreshed");
+        assert!(!tracker.poll(1, true, false, true, true), "still hidden: still waiting");
+        assert!(tracker.poll(1, true, true, true, true), "shown: refreshed");
+        assert!(!tracker.poll(1, true, true, true, true), "refreshing again would need a new entry");
     }
 
     #[test]
@@ -414,33 +509,96 @@ mod window_frame_tests {
         // The refresh's minimize/restore activates its window, so a window the user has
         // already switched away from must not be refreshed from under them.
         let mut tracker = MaximizeRefreshTracker::default();
-        assert!(!tracker.poll(1, true, true, false), "inactive: not refreshed");
-        assert!(tracker.poll(1, true, true, true), "foreground again: refreshed");
-        assert!(!tracker.poll(1, true, true, true), "and only once per entry");
+        assert!(!tracker.poll(1, true, true, false, true), "inactive: not refreshed");
+        assert!(tracker.poll(1, true, true, true, true), "foreground again: refreshed");
+        assert!(!tracker.poll(1, true, true, true, true), "and only once per entry");
     }
 
     #[test]
     fn restoring_and_remaximizing_refreshes_again() {
         let mut tracker = MaximizeRefreshTracker::default();
-        assert!(tracker.poll(1, true, true, true));
-        assert!(!tracker.poll(1, false, true, true), "restored: nothing to refresh");
-        assert!(tracker.poll(1, true, true, true), "remaximized: refreshed again");
+        assert!(tracker.poll(1, true, true, true, true));
+        assert!(!tracker.poll(1, false, true, true, true), "restored: nothing to refresh");
+        assert!(tracker.poll(1, true, true, true, true), "remaximized: refreshed again");
     }
 
     #[test]
     fn a_window_that_disappears_is_forgotten() {
         let mut tracker = MaximizeRefreshTracker::default();
-        assert!(tracker.poll(1, true, true, true));
+        assert!(tracker.poll(1, true, true, true, true));
         tracker.forget_missing(&[2]);
-        assert!(tracker.poll(1, true, true, true), "a reused handle is not suppressed");
+        assert!(tracker.poll(1, true, true, true, true), "a reused handle is not suppressed");
         tracker.forget_missing(&[1]);
-        assert!(!tracker.poll(1, true, true, true), "a window still seen stays refreshed");
+        assert!(!tracker.poll(1, true, true, true, true), "a window still seen stays refreshed");
     }
 
     #[test]
     fn no_step_is_fine() {
         // Decorated windows and other platforms have no step; running must do nothing.
         let mut frame = WindowFrame::new(false);
-        frame.run();
+        frame.run(&mut egui::RawInput::default(), true);
+    }
+
+    #[test]
+    fn a_busy_input_maximized_window_stays_eligible_until_idle() {
+        // The refresh's transient focus loss must not clear held keys or cancel a pending
+        // area selection, so it waits while input is busy and refreshes once idle.
+        let mut tracker = MaximizeRefreshTracker::default();
+        assert!(!tracker.poll(1, true, true, true, false), "busy: not refreshed");
+        assert!(tracker.poll(1, true, true, true, true), "idle: refreshed");
+        assert!(!tracker.poll(1, true, true, true, true), "and only once per entry");
+    }
+
+    #[test]
+    fn idle_replays_this_batch_over_last_frame() {
+        // The click that maximized releases the pointer in this batch: that counts as up.
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        let mut held_key = egui::RawInput::default();
+        held_key.events.push(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: Some(egui::Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        let _ = ctx.run_ui(raw.clone(), |_| {});
+        assert!(super::input_idle(&ctx, &raw), "the release in this batch counts as up");
+        assert!(!super::input_idle(&ctx, &held_key), "a key pressed in this batch is held");
+    }
+
+    #[test]
+    fn the_self_inflicted_focus_pair_is_swallowed_but_a_real_loss_is_not() {
+        use egui::Event;
+        let empty = egui::Modifiers::default();
+        let mut pair = vec![
+            Event::PointerMoved(egui::Pos2::ZERO),
+            Event::ModifiersChanged(empty),
+            Event::WindowFocused(false),
+            Event::PointerGone,
+            Event::ModifiersChanged(empty),
+            Event::ModifiersChanged(egui::Modifiers::SHIFT),
+            Event::WindowFocused(true),
+        ];
+        assert!(super::swallow_self_focus_pair(&mut pair, true), "regained in the same batch: swallowed");
+        assert_eq!(
+            pair,
+            vec![Event::PointerMoved(egui::Pos2::ZERO), Event::ModifiersChanged(egui::Modifiers::SHIFT), Event::WindowFocused(true),],
+            "only the loss, its empty modifiers and the pointer-gone go"
+        );
+
+        let mut real_loss = vec![Event::WindowFocused(false)];
+        assert!(!super::swallow_self_focus_pair(&mut real_loss, true), "no regain in the batch: kept");
+        assert_eq!(real_loss, vec![Event::WindowFocused(false)]);
+
+        let mut unfocused = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
+        assert!(!super::swallow_self_focus_pair(&mut unfocused, false), "window no longer focused: kept");
+        assert_eq!(unfocused.len(), 2);
     }
 }

@@ -208,7 +208,13 @@ impl eframe::App for App {
         self.tablet.raw_input_hook(ctx, raw_input);
         // winit gives an undecorated window its caption back when it changes the window's flags
         // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
-        self.window_frame.run();
+        // The maximize frame refresh may only run while the input is idle and nothing is
+        // pending: its transient focus loss would otherwise clear held shortcut state and
+        // cancel a pending area selection. The pair it causes is swallowed inside the step,
+        // before this frame reads its events.
+        let pending = with_app(|fig| fig.ui.pending_select_area || fig.ui.held != egui::Modifiers::default()).unwrap_or(false);
+        let input_idle = !pending && window_frame::input_idle(ctx, raw_input);
+        self.window_frame.run(raw_input, input_idle);
         // A window that went in or out of full screen drops or regains the drop shadow that
         // left a line along the top of the screen (#3769).
         self.window_frame.sync_shadows(ctx, raw_input);
