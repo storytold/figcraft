@@ -478,4 +478,22 @@ fn decorations_past_the_layout_budget_draw_solid() {
         .map(|d| d.path().elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count())
         .sum();
     assert!(dots > 0 && dots <= 400_000, "{dots} dots drawn for one layout");
+    // Short lines far out, where a dot's step is lost to rounding: each draws no more dots than
+    // it is charged for.
+    let out = Decoration { rect: Rect::new(1.0e17, 10.0, 1.0e17 + 100.0, 12.0), style: 0, kind: DecorationStyle::Dotted, thickness: 2.0 };
+    assert_eq!(out.rect.x0 + 2.0 + 4.0, out.rect.x0 + 2.0, "the step is lost to rounding here");
+    let mut charged = 0;
+    let out = out.within_budget(&mut charged);
+    let drawn = out.path().elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
+    assert!(drawn <= charged, "{drawn} dots drawn, {charged} charged");
+}
+
+#[test]
+fn a_very_wide_dotted_underline_lays_out() {
+    let Some(mut t) = text("ab") else { return };
+    t.style.decoration = TextDecoration::Underline;
+    t.style.set_look(|l| l.style = DecorationStyle::Dotted);
+    t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(1.0e300);
+    let l = layout(&t, None, None);
+    assert!(l.decorations.iter().all(|d| d.path().elements().len() < 2_500 * 40), "bounded geometry");
 }
