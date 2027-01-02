@@ -35,7 +35,7 @@ pub fn has_design_css_prefix(text: &str) -> bool {
         return true;
     }
     if let Some((selector, body)) = s.split_once('{') {
-        return !selector.is_empty() && !selector.contains([';', '<', '>']) && body.contains(':');
+        return !selector.is_empty() && !selector.contains([';', '<']) && body.contains(':');
     }
     false
 }
@@ -99,7 +99,11 @@ fn supported_property(key: &str) -> bool {
 
 /// Recognise a CSS design snippet before a canvas paste would turn it into a text layer.
 pub fn looks_like_design_css(text: &str) -> bool {
-    blocks::read(text).is_some()
+    blocks::read(&blocks::without_inline_comments(text)).is_some()
+}
+
+fn length(value: &str) -> Option<f64> {
+    px(value).or_else(|| number(value))
 }
 
 fn number(value: &str) -> Option<f64> {
@@ -242,7 +246,7 @@ fn transform_list(value: &str) -> Option<Affine> {
                 Affine::scale_non_uniform(1.0, v)
             } else {
                 let v = paint::function(op, "matrix")?;
-                let coeffs = parts(v, b',').map(number).collect::<Option<Vec<_>>>()?;
+                let coeffs = v.split(',').map(|field| number(field.trim())).collect::<Option<Vec<_>>>()?;
                 Affine::new(coeffs.try_into().ok()?)
             };
             xf *= t;
@@ -356,19 +360,25 @@ fn apply_shadows(effects: &mut Vec<Effect>, notes: &mut Vec<String>, key: &str, 
     }
 }
 
+fn blend_mode(value: &str) -> Option<BlendMode> {
+    BlendMode::from_name(value).filter(|m| m.css().eq_ignore_ascii_case(value))
+}
+
 fn apply_compositing(node: &mut Node, key: &str, value: &str, properties: &BTreeMap<&str, &str>) -> bool {
     if key == "isolation" {
-        if properties.get("mix-blend-mode").is_none_or(|mode| *mode == "normal") {
+        if properties.get("mix-blend-mode").is_none_or(|mode| mode.eq_ignore_ascii_case("normal")) {
             node.blend = if value == "isolate" { BlendMode::Normal } else { BlendMode::PassThrough };
         }
         return matches!(value, "isolate" | "auto");
     }
-    let Some(mode) = BlendMode::from_name(value).filter(|m| m.css().eq_ignore_ascii_case(value)) else { return false };
+    let Some(mode) = blend_mode(value) else { return false };
     if mode != BlendMode::Normal || !properties.contains_key("isolation") {
         node.blend = mode;
     }
     true
 }
+
+const MISSING_CONTAINING_BOX: &str = "CSS omits the containing box needed to resolve percentage-based positions";
 
 // Invalid declarations are ignored by the cascade. Keep a diagnostic, then let the
 // remaining declarations determine the final layout, visibility and effect order.
@@ -378,9 +388,23 @@ fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) 
             ("display", v) => matches!(v, "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex"),
             ("visibility", v) => matches!(v, "visible" | "hidden"),
             ("flex-direction", v) => matches!(v, "row" | "column"),
-            ("background-color", v) => css_color(v).is_some(),
+            ("color" | "background-color", v) => css_color(v).is_some(),
+            ("width" | "height", v) => v == "auto" || length(v).is_some_and(|n| n >= 0.0),
+            ("left" | "top", v) => {
+                if paint::function(v, "calc").is_some_and(|expr| expr.contains('%')) {
+                    notes.push(MISSING_CONTAINING_BOX.into());
+                    return false;
+                }
+                v == "auto" || length(v).is_some() || v.strip_suffix('%').and_then(number).is_some()
+            }
+            ("position", v) => matches!(v, "absolute" | "relative" | "static"),
+            ("box-sizing", v) => matches!(v, "border-box" | "content-box"),
+            ("overflow", v) => matches!(v, "visible" | "hidden" | "clip"),
+            ("mix-blend-mode", v) => blend_mode(v).is_some(),
+            ("isolation", v) => matches!(v, "isolate" | "auto"),
+            ("background" | "background-image", v) => paint::valid_background(v, key == "background"),
             ("filter" | "backdrop-filter", v) => v == "none" || paint::function(v, "blur").and_then(px).is_some_and(|n| n >= 0.0),
-            ("text-shadow" | "box-shadow", v) => v == "none" || parts(v, b',').all(|shadow| paint::shadow(shadow, Color::BLACK).is_some()),
+            ("text-shadow" | "box-shadow", v) => v == "none" || blocks::fields(v, b',').all(|shadow| paint::shadow(shadow, Color::BLACK).is_some()),
             _ => true,
         };
         if !valid {
@@ -390,12 +414,23 @@ fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) 
     });
 }
 
-// Shadows and blurs append effects to the node. Only the winning declaration of
-// each property contributes, in its original position relative to other effects.
+// Only the winning declarations contribute effects and compositing, in source order.
 fn effective_declarations<'a>(block: &'a Block<'_>) -> impl Iterator<Item = &'a (String, &'a str)> {
     let mut last = BTreeMap::new();
     for (index, (key, _)) in block.props.iter().enumerate() {
-        if matches!(key.as_str(), "filter" | "backdrop-filter" | "text-shadow" | "box-shadow" | "background" | "background-image") {
+        if matches!(
+            key.as_str(),
+            "filter"
+                | "backdrop-filter"
+                | "text-shadow"
+                | "box-shadow"
+                | "background"
+                | "background-image"
+                | "isolation"
+                | "mix-blend-mode"
+                | "left"
+                | "top"
+        ) {
             last.insert(key, index);
         }
     }
@@ -430,7 +465,6 @@ fn apply_declarations(
     let props = block.values();
     let get = |k: &str| props.get(k).copied();
     let size = (node.width, node.height);
-    let length = |v: &str| px(v).or_else(|| number(v));
     let mut transform = Affine::IDENTITY;
     let mut text_shadows = Vec::new();
     let last_image = block.props.iter().rfind(|(k, _)| k == "background" || k == "background-image").map(|(k, _)| k.as_str());
@@ -446,29 +480,21 @@ fn apply_declarations(
             continue;
         }
         let handled = match k {
-            "width" | "height" => get(k).and_then(length).is_some_and(|value| value >= 0.0) || v == "auto",
+            "width" | "height" | "color" | "display" | "visibility" | "box-sizing" => true,
             // These flat layer blocks have no DOM ancestry or viewport size. In particular,
             // a larger preceding rectangle is not necessarily this layer's containing block.
             "left" | "top" if v.contains('%') => {
-                notes.push("CSS omits the containing box needed to resolve percentage-based positions".into());
+                notes.push(MISSING_CONTAINING_BOX.into());
                 true
             }
-            "left" | "top" => length(v).is_some() || v == "auto",
-            "box-sizing" => matches!(v, "border-box" | "content-box"),
+            "left" | "top" => true,
             "position" => {
                 node.child_layout.absolute = v == "absolute";
-                matches!(v, "relative" | "absolute" | "static")
-            }
-            "color" => css_color(v).is_some(),
-            "display" => {
-                matches!(v, "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex")
+                true
             }
             "overflow" => {
                 node.clip = matches!(v, "hidden" | "clip");
-                node.clip || v == "visible"
-            }
-            "visibility" => {
-                matches!(v, "visible" | "hidden")
+                true
             }
             "isolation" | "mix-blend-mode" => apply_compositing(node, k, v, &props),
             "flex-direction" => node.layout.is_some(),
@@ -559,7 +585,6 @@ fn make(
     let current_color = get("color").and_then(css_color).unwrap_or(Color::BLACK);
     let mut text = make_text(&block, name, has_text, &mut notes);
     // Some design property panels copy dimensions as unitless canvas coordinates.
-    let length = |v: &str| px(v).or_else(|| number(v));
     let dimension = |key: &str| get(key).and_then(length).filter(|n| *n >= 0.0);
     let width = dimension("width");
     let height = dimension("height");
@@ -649,7 +674,8 @@ fn make(
 
 pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let text = p.get("css").and_then(Value::as_str).ok_or_else(|| bad(CMD, "pass CSS in `css`"))?;
-    let blocks = blocks::read(text).ok_or_else(|| bad(CMD, "expected design declarations or selector blocks (up to 16 MiB and 2048 layers)"))?;
+    let text = blocks::without_inline_comments(text);
+    let blocks = blocks::read(&text).ok_or_else(|| bad(CMD, "expected design declarations or selector blocks (up to 16 MiB and 2048 layers)"))?;
     let at = if p.get("x").is_some() || p.get("y").is_some() { Some((req_num(CMD, p, "x")?, req_num(CMD, p, "y")?)) } else { None };
     let center = boolean(p, "center").unwrap_or(false);
     let page = s.page()?;

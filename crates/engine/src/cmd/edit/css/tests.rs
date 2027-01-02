@@ -98,6 +98,114 @@ fn embedded_image_keeps_its_pixels_and_background_colour() {
 }
 
 #[test]
+fn invalid_declarations_preserve_valid_dimensions_paint_clipping_and_blending() {
+    for (css, width, color) in [
+        ("width:20px; width:bogus; content:'A'; color:red; color:bogus;", 20., "red"),
+        ("width:21px; background:#123; background:bogus;", 21., "#123"),
+        ("width:22px; background:#abc; background:linear-gradient(red);", 22., "#abc"),
+    ] {
+        let mut s = Session::new();
+        let r = s.execute(CMD, &json!({"css":css})).unwrap();
+        let node = s.doc().unwrap().get(s.selection()[0]).unwrap();
+        assert_eq!(node.width, width);
+        assert_eq!(node.fills, [Paint::solid(css_color(color).unwrap())]);
+        assert!(!r["warnings"].as_array().unwrap().is_empty());
+    }
+
+    let css = "display:flex; isolation:isolate; mix-blend-mode:bogus; overflow:hidden; overflow:bogus; height:30px; height:-1px;";
+    let mut s = Session::new();
+    let r = s.execute(CMD, &json!({"css":css})).unwrap();
+    let node = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(node.blend, BlendMode::Normal);
+    assert!(node.clip);
+    assert_eq!(node.height, 30.);
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn malformed_percentages_do_not_displace_supported_positions() {
+    let mut s = Session::new();
+    let css = "width:20px;left:42px;left:garbage%;top:-5px;top:10%%;";
+    let r = s.execute(CMD, &json!({"css":css})).unwrap();
+    let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(n.transform, Affine::translate((42., -5.)));
+    assert!(!r["warnings"].to_string().contains("containing box"));
+    let r = s.execute(CMD, &json!({"css":"width:20px; left:12.5%;"})).unwrap();
+    assert!(r["warnings"].to_string().contains("containing box"));
+}
+
+#[test]
+fn comments_inside_functions_preserve_quoted_text_and_url_bytes() {
+    let css = "width:20px; transform:matrix(1, /* note */ 0,0,1,10,20);";
+    let mut s = Session::new();
+    let r = s.execute(CMD, &json!({"css":css})).unwrap();
+    let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(n.transform, Affine::translate((10., 20.)));
+    assert!(r["warnings"].as_array().unwrap().is_empty());
+    let text = "color:rgb(12,/* ; ) */34,56); background:URL(data:,/*keep*/); content:'/*keep*/';";
+    assert_eq!(blocks::without_inline_comments(text), text.replace("/* ; ) */", " "));
+}
+
+#[test]
+fn empty_paint_fields_cannot_clear_an_earlier_fill() {
+    for invalid in ["none,", ",none", "none,,red", "linear-gradient(red,,blue)"] {
+        let mut s = Session::new();
+        let css = format!("width:20px;background:red;background:{invalid};");
+        let r = s.execute(CMD, &json!({"css":css})).unwrap();
+        let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+        assert_eq!(n.fills, [Paint::solid(css_color("red").unwrap())], "{invalid}");
+        assert!(r["warnings"].to_string().contains("unsupported background"));
+    }
+    assert!(paint::valid_background("url('a,b'),linear-gradient(rgb(1,2,3),red)", true));
+}
+
+#[test]
+fn compositing_uses_only_final_valid_declarations() {
+    for (decl, expected) in [
+        ("isolation:auto;mix-blend-mode:multiply;mix-blend-mode:normal;", BlendMode::PassThrough),
+        ("mix-blend-mode:multiply;isolation:isolate;mix-blend-mode:normal;", BlendMode::Normal),
+        ("mix-blend-mode:multiply;isolation:auto;mix-blend-mode:bad;", BlendMode::Multiply),
+    ] {
+        let mut s = Session::new();
+        s.execute(CMD, &json!({"css":format!("font-style:italic;{decl}")})).unwrap();
+        assert_eq!(s.doc().unwrap().get(s.selection()[0]).unwrap().blend, expected);
+    }
+}
+
+#[test]
+fn empty_matrix_coefficients_cannot_move_a_layer() {
+    let mut s = Session::new();
+    let r = s.execute(CMD, &json!({"css":"width:20px; transform:matrix(1,,0,0,1,10,20);"})).unwrap();
+    let node = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(node.transform, Affine::IDENTITY);
+    assert!(r["warnings"].to_string().contains("transform"));
+    assert_eq!(transform_list("matrix(1, 0, 0, 1, 10, 20)"), Some(Affine::translate((10., 20.))));
+}
+
+#[test]
+fn inline_comments_and_standalone_type_styles_keep_editable_layers() {
+    let mut s = Session::new();
+    for css in [".box { width: /* exported width */ 20px; height:30px; }", "/* Box */\nwidth:20px /* w */;height: /* h */ 30px;"] {
+        assert!(looks_like_design_css(css));
+        s.execute(CMD, &json!({"css":css})).unwrap();
+        let node = s.doc().unwrap().get(s.selection()[0]).unwrap();
+        assert_eq!((node.width, node.height), (20., 30.));
+    }
+    for css in [".title { font-style:italic; text-transform:uppercase; }", "font-style: italic; text-transform: uppercase; content:'/* literal */';"]
+    {
+        assert!(looks_like_design_css(css));
+        s.execute(CMD, &json!({"css":css})).unwrap();
+        let node = s.doc().unwrap().get(s.selection()[0]).unwrap();
+        let NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+        assert_eq!(text.style.font_style, "Italic");
+        assert_eq!(text.style.case, figcraft_doc::TextCase::Upper);
+        if css.contains("literal") {
+            assert_eq!(text.characters, "/* literal */");
+        }
+    }
+}
+
+#[test]
 fn property_panel_dimensions_are_editable_and_rotate_about_the_center() {
     let mut s = Session::new();
     let css = "width: 70;\nheight: 30;\nangle: 90 deg;\nopacity: 0.5;";
