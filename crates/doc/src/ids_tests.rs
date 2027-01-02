@@ -10,6 +10,7 @@ const C3: u64 = 3 << 32;
 
 fn style(id: &str) -> Style {
     Style {
+        stroke_settings: Default::default(),
         id: id.into(),
         name: format!("Style {id}"),
         description: String::new(),

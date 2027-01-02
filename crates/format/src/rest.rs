@@ -1245,7 +1245,7 @@ impl<'a> Ctx<'a> {
             let bound = sample.bound.iter().filter_map(|(k, v)| Some((style_binding(slot, k)?, v.clone()))).collect();
             self.style_ids.insert(id.to_string());
             self.defined_styles.insert(id.to_string(), self.doc.styles.len());
-            self.doc.styles.push(Style { id: id.to_string(), name, description, kind, bound });
+            self.doc.styles.push(Style { stroke_settings: Default::default(), id: id.to_string(), name, description, kind, bound });
         }
     }
 
@@ -1275,7 +1275,7 @@ impl<'a> Ctx<'a> {
                 meta.and_then(|m| text(m, "name")).filter(|s| !s.is_empty()).map_or_else(|| format!("Style {sid}"), |s| clip_str(s).to_string());
             let description = meta.and_then(|m| text(m, "description")).map(|s| clip_str(s).to_string()).unwrap_or_default();
             self.style_ids.insert(sid.to_string());
-            self.doc.styles.push(Style { id: sid.to_string(), name, description, kind, bound: BTreeMap::new() });
+            self.doc.styles.push(Style { stroke_settings: Default::default(), id: sid.to_string(), name, description, kind, bound: BTreeMap::new() });
         }
         if self.fig_sources.is_some()
             && let Some(t) = n.kind.text()

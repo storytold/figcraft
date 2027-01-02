@@ -17,6 +17,7 @@ fn names_split_into_folders() {
     assert_eq!(next_name(&d, "Color"), "Color 1");
     for n in ["Color 1", "Color 2"] {
         d.styles.push(Style {
+            stroke_settings: Default::default(),
             id: n.into(),
             name: n.into(),
             description: String::new(),
@@ -296,6 +297,7 @@ fn the_style_list_opened_after_a_short_one_shows_every_style_it_fits() {
 #[test]
 fn local_style_drops_move_into_the_folder_above() {
     let st = |id: &str, name: &str| Style {
+        stroke_settings: Default::default(),
         id: id.into(),
         name: name.into(),
         description: String::new(),
@@ -524,6 +526,7 @@ fn renaming_a_folder_in_one_style_type_leaves_the_same_folder_of_another_type() 
 #[test]
 fn a_new_folder_refuses_a_folder_the_list_shows_or_a_path_the_move_would_cut() {
     let style = |id: &str, name: &str| Style {
+        stroke_settings: Default::default(),
         id: id.into(),
         name: name.into(),
         description: String::new(),
@@ -561,6 +564,7 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
     let mut f = Frame { act: None, hover: None, budget: 0 };
     let doc = Document::new("d");
     let style = Style {
+        stroke_settings: Default::default(),
         id: "S".into(),
         name: "S".into(),
         description: String::new(),
@@ -1635,4 +1639,25 @@ fn the_applied_colour_style_is_checked_in_the_list_and_the_grid() {
     assert_eq!(grid_badges_off, 0, "nothing is checked without a style");
     assert!(list_on > list_off, "the list checks the applied row: {list_on} marks, {list_off} after detaching");
     assert!(grid_on > grid_off + 1, "the badge carries a check: {grid_on} marks, {grid_off} after detaching");
+}
+
+#[test]
+fn the_stroke_editor_can_share_and_release_weight_from_the_selection() {
+    use crate::layers_drag_tests::Ui;
+    use egui::accesskit::Role;
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":20,"height":20})).unwrap()["id"].clone();
+    s.execute("node.set", &json!({"ids":[r],"props":{"strokes":["#ff0000"],"strokeWeight":7}})).unwrap();
+    s.execute("style.create", &json!({"type":"stroke","name":"Rules","from":r})).unwrap();
+    s.execute("select.set", &json!({"ids":[r]})).unwrap();
+    let mut u = Ui::new(s);
+    open_for_selection(&mut u.app, StyleSlot::Stroke, Some("Rules"));
+    for enabled in [true, false] {
+        let p = crate::panel_width_tests::control(&mut u, Role::CheckBox, "Stroke weight").expect("weight checkbox");
+        click(&mut u, p);
+        let doc = u.app.session.doc().unwrap();
+        let style = doc.style("Rules").unwrap();
+        assert_eq!(style.stroke_settings.weight.is_some(), enabled);
+        assert!(style.stroke_settings.align.is_none());
+    }
 }

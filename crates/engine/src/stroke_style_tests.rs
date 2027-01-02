@@ -75,3 +75,57 @@ fn stroke_weights_and_each_side_bind_to_number_variables() {
         assert_eq!(crate::cmd::props::override_group(field), "strokes", "{field}");
     }
 }
+
+#[test]
+fn shared_stroke_fields_follow_the_style_without_changing_fills_or_other_settings() {
+    let mut s = Session::new();
+    let mut rect = |x| id_of(&ex(&mut s, "shape.rectangle", json!({"x":x,"y":0,"width":50,"height":50}))["id"]).unwrap();
+    let (a, b, c) = (rect(0), rect(70), rect(140));
+    ex(&mut s, "node.set", json!({"ids":[a],"props":{"strokes":["#ff0000"],"strokeWeight":10,"strokeAlign":"inside","dashes":[8,4]}}));
+    ex(&mut s, "node.set", json!({"ids":[b,c],"props":{"strokeWeight":1,"strokeAlign":"outside","dashes":[2,1]}}));
+    let before = node(&s, b).stroke;
+    let st = ex(&mut s, "style.create", json!({"from":a,"type":"stroke","name":"Rules","strokeFields":["weight","align"]}));
+    let sid = &st["id"];
+    ex(&mut s, "style.apply", json!({"ids":[b],"style":sid,"target":"stroke"}));
+    ex(&mut s, "style.apply", json!({"ids":[c],"style":sid,"target":"fill"}));
+    assert_eq!(node(&s, b).stroke.weight, node(&s, a).stroke.weight);
+    assert_eq!(node(&s, b).stroke.align, node(&s, a).stroke.align);
+    assert_eq!(node(&s, b).stroke.dashes, before.dashes);
+    assert_eq!(node(&s, c).stroke, before);
+    ex(&mut s, "node.set", json!({"ids":[b],"props":{"dashes":[6,2]}}));
+    assert!(node(&s, b).styles.stroke.is_some());
+    ex(&mut s, "style.update", json!({"style":sid,"strokeFields":["dashes"],"strokeFrom":a}));
+    assert_eq!(node(&s, b).stroke.dashes, node(&s, a).stroke.dashes);
+    ex(&mut s, "node.set", json!({"ids":[b],"props":{"strokeWeight":5}}));
+    assert!(node(&s, b).styles.stroke.is_some());
+    ex(&mut s, "node.set", json!({"ids":[b],"props":{"dashes":[]}}));
+    assert!(node(&s, b).styles.stroke.is_none());
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(node(&s, b).styles.stroke.is_some());
+    assert_eq!(node(&s, c).stroke, before);
+}
+
+#[test]
+fn updating_from_a_stroke_refreshes_only_shared_geometry_and_round_trips() {
+    let mut s = Session::new();
+    let mut rect = |x| id_of(&ex(&mut s, "shape.rectangle", json!({"x":x,"y":0,"width":50,"height":50}))["id"]).unwrap();
+    let (a, b) = (rect(0), rect(70));
+    ex(&mut s, "node.set", json!({"ids":[a],"props":{"strokes":["#ff0000"],"dashes":[8,4]}}));
+    ex(&mut s, "node.set", json!({"ids":[b],"props":{"fills":["#eeeeee"],"strokes":["#0000ff"],"strokeWeight":5,"strokeSides":[1,2,3,4]}}));
+    let before = node(&s, a);
+    let st = ex(&mut s, "style.create", json!({"from":a,"type":"stroke","name":"Rules","strokeFields":["weight"]}));
+    let sid = &st["id"];
+    ex(&mut s, "style.update", json!({"style":sid,"from":b,"target":"stroke"}));
+    let updated = node(&s, a);
+    assert_eq!(updated.strokes, node(&s, b).strokes);
+    assert_eq!(updated.stroke.weight, node(&s, b).stroke.weight);
+    assert_eq!(updated.stroke.sides, node(&s, b).stroke.sides);
+    assert_eq!(updated.stroke.dashes, before.stroke.dashes);
+    let style = s.doc().unwrap().style("Rules").unwrap();
+    let saved = serde_json::to_value(style).unwrap();
+    assert_eq!(&serde_json::from_value::<figcraft_doc::Style>(saved).unwrap(), style);
+    assert!(s.execute("style.update", &json!({"style":sid,"from":a,"strokeFields":["typo"]})).is_err());
+    ex(&mut s, "style.update", json!({"style":sid,"strokeFields":[]}));
+    ex(&mut s, "node.set", json!({"ids":[a],"props":{"strokeWeight":3}}));
+    assert!(node(&s, a).styles.stroke.is_some());
+}

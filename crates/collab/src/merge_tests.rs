@@ -29,6 +29,7 @@ fn files() -> Files {
 
 fn style(id: &str, c: Color) -> Style {
     Style {
+        stroke_settings: Default::default(),
         id: id.into(),
         name: format!("Style {id}"),
         description: String::new(),

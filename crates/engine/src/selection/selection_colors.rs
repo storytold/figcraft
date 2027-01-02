@@ -313,7 +313,8 @@ fn create_style(s: &mut Session, p: &Value) -> Result<Value> {
     let bound = targets.first().map(|t| target_bindings(doc, t, &kind)).unwrap_or_default();
     let doc = s.doc_mut()?;
     let id = doc.new_style_id();
-    let style = Style { id: id.clone(), name, description: string(p, "description").unwrap_or_default(), kind, bound };
+    let style =
+        Style { stroke_settings: Default::default(), id: id.clone(), name, description: string(p, "description").unwrap_or_default(), kind, bound };
     doc.styles.push(style.clone());
     link_style(s, &targets, &style)?;
     Ok(json!({"id": id}))

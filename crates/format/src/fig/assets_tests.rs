@@ -437,6 +437,7 @@ fn styled() -> Document {
         ..TextStyle::default()
     };
     let style = |id: &str, name: &str, kind: StyleKind| Style {
+        stroke_settings: Default::default(),
         id: id.into(),
         name: name.into(),
         description: String::new(),
@@ -649,6 +650,7 @@ fn heading_and_mobile() -> (Document, TextStyle, TextStyle) {
     };
     let mobile = TextStyle { font_size: 18.0, line_height: LineHeight::Pixels(20.0), ..heading.clone() };
     doc.styles.push(Style {
+        stroke_settings: Default::default(),
         id: "s-mobile".into(),
         name: "Mobile".into(),
         description: String::new(),
@@ -805,6 +807,7 @@ fn a_styled_layers_fill_variable_survives_a_round_trip() {
     doc.variables.variables =
         vec![var("v-accent", "Accent color", "c-theme", VariableType::Color, &[("m-light", VariableValue::Color(light)), ("m-dark", dark)])];
     doc.styles = vec![Style {
+        stroke_settings: Default::default(),
         id: "s-accent".into(),
         name: "Accent".into(),
         description: String::new(),
@@ -1480,6 +1483,7 @@ fn a_scaled_instance_keeps_a_main_equal_text_length_above_its_shared_style() {
     let source = doc.node(child).unwrap().source.unwrap();
     let base = TextStyle { font_size: 12.0, line_height: LineHeight::Pixels(24.0), ..TextStyle::default() };
     doc.styles.push(Style {
+        stroke_settings: Default::default(),
         id: "label-style".into(),
         name: "Label style".into(),
         description: String::new(),
@@ -1519,7 +1523,14 @@ fn a_scaled_instance_keeps_reset_lists_above_a_changed_style_link() {
             ("grid-a", StyleKind::Grid { grids: grids(10.0) }),
             ("grid-b", StyleKind::Grid { grids: grids(20.0) }),
         ] {
-            doc.styles.push(Style { id: id.into(), name: id.into(), description: String::new(), kind, bound: Default::default() });
+            doc.styles.push(Style {
+                stroke_settings: Default::default(),
+                id: id.into(),
+                name: id.into(),
+                description: String::new(),
+                kind,
+                bound: Default::default(),
+            });
         }
         for id in [source, child] {
             let n = doc.node_mut(id).unwrap();

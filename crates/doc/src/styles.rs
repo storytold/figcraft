@@ -49,8 +49,24 @@ impl StyleKind {
     }
 }
 
+/// Geometry a paint style optionally shares when applied to strokes. Missing fields stay local.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedStroke {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides: Option<[f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align: Option<crate::StrokeAlign>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashes: Option<Vec<f64>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Style {
+    #[serde(default, rename = "strokeSettings", skip_serializing_if = "crate::node::is_default")]
+    pub stroke_settings: SharedStroke,
     pub id: StyleId,
     /// Slash-separated name: "Brand/Primary".
     pub name: String,

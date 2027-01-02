@@ -110,6 +110,7 @@ pub(crate) fn random_edit(doc: &mut Document, rng: &mut Rng, derive: &dyn Recomp
                 }
                 Some(i) => doc.styles[i].name = format!("Renamed {}", rng.below(100)),
                 None => doc.styles.push(Style {
+                    stroke_settings: Default::default(),
                     id,
                     name: "S".into(),
                     description: String::new(),

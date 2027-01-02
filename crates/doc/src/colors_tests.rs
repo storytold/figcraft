@@ -45,6 +45,7 @@ fn colourful() -> (Document, NodeId) {
         *background = RED;
     }
     d.styles.push(Style {
+        stroke_settings: Default::default(),
         id: "s1".into(),
         name: "Red".into(),
         description: String::new(),
