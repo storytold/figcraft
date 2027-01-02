@@ -1,5 +1,8 @@
 //! Native-only review transaction. The worker owns no UI, picker or document write access.
-use super::{DocState, PreparedWatchface, RawCells, SampleMode, SetupError, SuggestionScope, WatchfaceKitFace, WatchfaceSetup, hint, note, recheck};
+use super::{
+    DocState, PreparedWatchface, RawCells, SampleMode, SetupError, SuggestionScope, WatchfaceKitFace, WatchfaceSetup, busy, hint, note, recheck,
+};
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use figcraft_engine::cmd::file::watchface_kit::{
     WatchfaceKitError,
@@ -155,6 +158,28 @@ impl WatchfaceSetup {
         Box::new(move || assert!(send.send(result).is_ok()))
     }
 
+    /// Enter the waiting state without a worker or exact font faces. The test owns the only sender.
+    #[cfg(test)]
+    pub(in crate::dialogs) fn wait_for_suggestion_for_test(
+        &mut self,
+        ds: &DocState,
+        scope: SuggestionScope,
+    ) -> mpsc::Sender<Result<Pending, WatchfaceKitError>> {
+        self.cancel_suggestion();
+        self.assignments(ds).expect("valid suggestion input");
+        let (send, result) = mpsc::channel();
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.suggestion = Some(Box::new(Suggestion {
+            scope,
+            input_revision: ds.source_and_selection_revision(),
+            generation: figcraft_text::layout_generation(),
+            requests: Requests::default(),
+            result,
+            draft: None,
+        }));
+        send
+    }
+
     #[cfg(test)]
     pub(in crate::dialogs) fn first_manual_x_for_test(&self) -> &str {
         &self.cells[0][0][0]
@@ -198,8 +223,8 @@ impl WatchfaceSetup {
                         .horizontal(|ui| {
                             let valid = draft.validate().is_ok();
                             (
-                                ui.add_enabled(enabled && valid, egui::Button::new(tr("Apply suggested cells"))).clicked(),
-                                ui.button(tr("Discard suggestion")).clicked(),
+                                ui.add_enabled(enabled && valid, crate::controls::Action::new(tr("Apply suggested cells"))).clicked(),
+                                ui.action(tr("Discard suggestion")).clicked(),
                             )
                         })
                         .inner;
@@ -220,14 +245,14 @@ impl WatchfaceSetup {
         if self.suggesting() {
             ui.horizontal(|ui| {
                 let message = tr("Checking all 1,440 minutes in both modes…");
-                crate::a11y::progress(&ui.spinner(), message);
+                busy(ui, message);
                 crate::a11y::announce(&note(ui, message), message);
-                if ui.button(tr("Cancel suggestion")).clicked() {
+                if ui.action(tr("Cancel suggestion")).clicked() {
                     self.cancel_suggestion();
                 }
             });
         } else {
-            if ui.add_enabled(enabled && self.empty(), egui::Button::new(tr("Suggest cells"))).clicked()
+            if ui.add_enabled(enabled && self.empty(), crate::controls::Action::new(tr("Suggest cells"))).clicked()
                 && let Some(scope) = scope
             {
                 self.notice = self.start_suggestion(ui.ctx(), ds, scope).err();

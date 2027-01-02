@@ -1,4 +1,4 @@
-use super::watchface_setup::{PreparedWatchface, SuggestionScope, WatchfaceSetup, hint, note};
+use super::watchface_setup::{PreparedWatchface, SuggestionScope, WatchfaceSetup, busy, hint, note};
 use crate::{FigApp, i18n::tr};
 use figcraft_engine::cmd::file::watchface_kit::{WatchfaceKitArchive, build_watchface_kit_bytes};
 use figcraft_engine::file_access::{self, Roots};
@@ -268,7 +268,10 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
                                 None
                             }
                         };
-                        if ui.add_enabled(prepared.is_some() && !file_access::automated(), egui::Button::new(tr("Build resource ZIP"))).clicked() {
+                        if ui
+                            .add_enabled(prepared.is_some() && !file_access::automated(), crate::controls::Action::new(tr("Build resource ZIP")))
+                            .clicked()
+                        {
                             start = prepared;
                         }
                     }
@@ -276,7 +279,7 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
                 Phase::Running { .. } => {
                     let message = tr("Rendering both modes for all 1440 clock minutes. This may take several minutes.");
                     note(ui, message);
-                    crate::a11y::progress(&ui.spinner(), message);
+                    busy(ui, message);
                     note(ui, tr("Closing this dialog abandons the result; rendering may continue until it completes."));
                 }
                 Phase::Ready { archive, .. } => {
@@ -286,7 +289,7 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
                         hint(ui, tr("Finish the other native dialog before saving."));
                     }
                     save = ui
-                        .add_enabled(!file_access::automated() && app.pending_dialog.is_none(), egui::Button::new(tr("Save resource ZIP")))
+                        .add_enabled(!file_access::automated() && app.pending_dialog.is_none(), crate::controls::Action::new(tr("Save resource ZIP")))
                         .clicked();
                 }
                 Phase::Picking { .. } => {

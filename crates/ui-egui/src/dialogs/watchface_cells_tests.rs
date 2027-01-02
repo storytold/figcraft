@@ -357,3 +357,62 @@ fn running_export_announces_what_the_progress_indicator_is_doing() {
             .any(|(_, node)| { node.role() == egui::accesskit::Role::ProgressIndicator && node.is_busy() && node.label() == Some(message) })
     );
 }
+
+/// The status message is beside the indicator, so resting the pointer on the indicator opens no
+/// tooltip that repeats it.
+#[test]
+fn resting_on_the_export_progress_indicator_repeats_no_message() {
+    let (s, a, _) = session();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    assert!(begin(&mut u.app));
+    let prepared = Arc::new(prepared_pair(&mut u.app, a));
+    let (_sender, result) = mpsc::channel();
+    u.app.watchface_export.as_mut().unwrap().phase = Phase::Running { prepared, roots: None, result };
+    let message = tr("Rendering both modes for all 1440 clock minutes. This may take several minutes.");
+    let _ = labelled(&mut u);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let bounds = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::ProgressIndicator)
+        .and_then(|(_, node)| node.bounds())
+        .expect("a progress indicator with bounds");
+    let shown = |u: &mut Ui| labelled(u).iter().filter(|(text, _)| text == message).count();
+    let before = shown(&mut u);
+    u.frame(vec![egui::Event::PointerMoved(egui::pos2(((bounds.x0 + bounds.x1) / 2.) as f32, ((bounds.y0 + bounds.y1) / 2.) as f32))]);
+    for _ in 0..150 {
+        u.frame(vec![]);
+    }
+    assert_eq!(shown(&mut u), before, "resting on the indicator must not show its message a second time");
+}
+
+/// While cells are being suggested the row says so beside a named, busy indicator, and its Cancel
+/// button retires the request.
+#[test]
+fn waiting_suggestion_names_its_progress_indicator_and_cancel_retires_it() {
+    let (s, a, _) = session();
+    let mut u = Ui::new(s);
+    u.screen.y = 1200.;
+    u.ctx.enable_accesskit();
+    assert!(begin(&mut u.app));
+    setup(&mut u.app).assign_active(a).unwrap();
+    let state = u.app.watchface_export.as_mut().unwrap();
+    let scope = state.stamp.scope(&u.app.windows).unwrap();
+    let Phase::Setup(form) = &mut state.phase else { panic!() };
+    let _waiting = form.wait_for_suggestion_for_test(u.app.session.ds().unwrap(), scope);
+    let message = tr("Checking all 1,440 minutes in both modes…");
+    let _ = labelled(&mut u);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.role() == egui::accesskit::Role::ProgressIndicator && node.is_busy() && node.label() == Some(message) }),
+        "the waiting row must expose a busy progress indicator named by its message"
+    );
+    assert!(setup(&mut u.app).suggesting(), "drawing the row must not end the request");
+    button(&mut u, "Cancel suggestion");
+    no_suggestion(&mut u);
+    assert!(!labelled(&mut u).iter().any(|(label, _)| label == message), "the waiting row must go with the request");
+}
