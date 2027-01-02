@@ -487,7 +487,13 @@ fn fresh_root(
     fresh.dev_resources = root.dev_resources.clone();
     fresh.measurements = root.measurements.clone();
     fresh.locked = root.locked;
-    fresh.visible = root.visible;
+    // A placed instance keeps its visibility across ordinary rebuilds. When the user
+    // clears its visibility override, take the main's value for this rebuild.
+    let reset_visibility =
+        !nested_copy && !root.overrides.contains("visible") && before.and_then(|d| d.node(inst)).is_some_and(|n| n.overrides.contains("visible"));
+    if !reset_visibility {
+        fresh.visible = root.visible;
+    }
     fresh.var_modes = root.var_modes.clone();
     // The scale an instance was given (a nested copy's own factor comes from its main layer).
     fresh.scale_factor = root.scale_factor;
