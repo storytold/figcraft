@@ -16,7 +16,7 @@ fn effects(filter: &str, transform: &str) -> (Vec<EffectKind>, Vec<String>) {
     let p = d.first_page().unwrap();
     let i = import_svg_with_notes(&mut d, svg.as_bytes(), p, 0.0, 0.0, "x").unwrap();
     let rect = d.subtree(i.frame).into_iter().filter_map(|id| d.node(id)).find(|n| n.kind == NodeKind::Rectangle).unwrap().clone();
-    (rect.effects.into_iter().map(|e| e.kind).collect(), i.notes)
+    (rect.effects.clone().into_iter().map(|e| e.kind).collect(), i.notes)
 }
 
 fn shadow(k: &EffectKind) -> &Shadow {

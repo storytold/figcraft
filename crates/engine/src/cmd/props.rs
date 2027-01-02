@@ -1442,13 +1442,13 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
                     match var.as_str() {
                         Some(vid) => {
                             if n.bound.get(field).map(String::as_str) != Some(vid) {
-                                crate::cmd::styles::rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, true);
+                                crate::cmd::styles::rebind_layer_paint_alpha(n, field, true);
                             }
                             n.bound.insert(field.clone(), vid.to_string());
                         }
                         None => {
                             if n.bound.remove(field).is_some() {
-                                crate::cmd::styles::rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false);
+                                crate::cmd::styles::rebind_layer_paint_alpha(n, field, false);
                             }
                         }
                     }
@@ -1862,8 +1862,9 @@ fn set_sizing(cmd: &str, doc: &mut Document, id: NodeId, s: Sizing, horizontal: 
     } else {
         n.child_layout.sizing_v = s;
     }
+    let sizing = (n.child_layout.sizing_h, n.child_layout.sizing_v);
     if let NodeKind::Text(t) = &mut n.kind {
-        t.auto_resize = match (n.child_layout.sizing_h, n.child_layout.sizing_v) {
+        t.auto_resize = match sizing {
             (Sizing::Hug, _) => TextAutoResize::WidthAndHeight,
             (_, Sizing::Hug) => TextAutoResize::Height,
             _ if t.truncates() => TextAutoResize::Truncate,

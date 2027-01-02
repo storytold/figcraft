@@ -44,7 +44,7 @@ fn text(s: &Session, id: NodeId) -> TextData {
 }
 
 fn markdown(s: &Session, d: NodeId) -> String {
-    node(s, d).markdown.unwrap().to_string()
+    node(s, d).markdown.clone().unwrap().to_string()
 }
 
 #[test]

@@ -20,6 +20,7 @@ pub mod colors;
 pub mod comments;
 pub mod design_review;
 pub mod facilitation;
+mod fingerprint;
 pub mod font_record;
 pub mod geometry;
 pub mod handoff;
@@ -28,12 +29,14 @@ mod image_data;
 pub mod library;
 mod markdown;
 pub mod node;
+mod node_json;
 pub mod plugin_store;
 pub mod props;
 pub mod proto;
 pub mod repeat;
 mod section_tone;
 pub mod shader_code;
+mod share;
 pub mod shared;
 pub mod styles;
 #[cfg(feature = "test-support")]
@@ -66,11 +69,13 @@ pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
 pub use markdown::*;
 pub use node::*;
+pub use node_json::NodeFields;
 pub use plugin_store::PluginStore;
 pub use props::*;
 pub use repeat::{MAX_APPLIED_LAYERS, MAX_PATTERN_DEPTH, MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
 pub use shader_code::*;
+pub use share::{LayerPool, same_look};
 pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
@@ -1179,8 +1184,11 @@ impl Document {
             c.guid = keep.and_then(|k| k.get(&n.id).copied()).unwrap_or_else(NodeGuid::fresh);
             c.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
             c.parent = if n.id == root { Some(parent) } else { n.parent.and_then(|p| map.get(&p).copied()) };
-            for it in &mut c.interactions {
-                proto::walk_mut(&mut it.actions, &mut |a| remap_action(a, map));
+            // The copy shares its look with the layer copied: only written to where something changes.
+            if !c.interactions.is_empty() {
+                for it in &mut c.interactions {
+                    proto::walk_mut(&mut it.actions, &mut |a| remap_action(a, map));
+                }
             }
             if let NodeKind::Instance { component, .. } = &mut c.kind
                 && let Some(m) = map.get(component)
@@ -1189,12 +1197,16 @@ impl Document {
             }
             // A measurement copied with the layer it measures to measures to the copy; one to a
             // layer left behind isn't copied.
-            c.measurements.retain_mut(|m| match m.to {
-                Some(t) => map.get(&t).map(|n| m.to = Some(*n)).is_some(),
-                None => true,
-            });
+            if !c.measurements.is_empty() {
+                c.measurements.retain_mut(|m| match m.to {
+                    Some(t) => map.get(&t).map(|n| m.to = Some(*n)).is_some(),
+                    None => true,
+                });
+            }
             // A connector (or label) copied with what it joins joins the copies.
-            if let Some(b) = c.board.as_mut() {
+            if c.board.is_some()
+                && let Some(b) = c.board.as_mut()
+            {
                 b.remap(map);
             }
             // A pattern tiling a layer of the copy tiles the copy's layer.
@@ -1205,10 +1217,15 @@ impl Document {
                     pt.source = m.0;
                 }
             };
-            c.fills.iter_mut().chain(c.strokes.iter_mut()).for_each(remap);
-            // A vector's regions and a text's styles are shared with the layer copied: only
-            // written (and so unshared) when one of their paints tiles a copied layer.
-            if c.own_paints().any(|p| matches!(&p.kind, figcraft_color::PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source)))) {
+            // The layer's paints, a vector's regions and a text's styles are shared with the layer
+            // copied: only written (and so unshared) when one of their paints tiles a copied layer.
+            let tiles_copied =
+                |p: &figcraft_color::Paint| matches!(&p.kind, figcraft_color::PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source)));
+            if c.fills.iter().chain(&c.strokes).any(tiles_copied) {
+                let (fills, strokes) = c.paint_lists_mut();
+                fills.iter_mut().chain(strokes).for_each(remap);
+            }
+            if c.own_paints().any(tiles_copied) {
                 match &mut c.kind {
                     NodeKind::Vector { network } => network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).flatten().for_each(remap),
                     NodeKind::Text(t) => t.each_style(|s| s.fills.iter_mut().flatten().for_each(remap)),
@@ -1501,11 +1518,7 @@ impl Document {
     pub fn link_layer_text_styles(&mut self) {
         let texts: std::collections::BTreeSet<String> =
             self.styles.iter().filter(|s| matches!(s.kind, StyleKind::Text { .. })).map(|s| s.id.clone()).collect();
-        let legacy = |n: &Node| match &n.kind {
-            NodeKind::Text(t) => n.styles.text.is_some() && t.spans().iter().all(|(_, _, s)| s.style_id.is_none()),
-            _ => false,
-        };
-        let ids: Vec<NodeId> = self.nodes.iter().filter(|(_, n)| legacy(n)).map(|(k, _)| *k).collect();
+        let ids: Vec<NodeId> = self.nodes.iter().filter(|(_, n)| n.links_text_style_by_layer()).map(|(k, _)| *k).collect();
         for id in ids {
             let Some(n) = self.nodes.get_mut(&id) else { continue };
             let n = n.make_mut();
@@ -1611,6 +1624,8 @@ mod image_data_tests;
 #[cfg(test)]
 mod markdown_tests;
 #[cfg(test)]
+mod node_json_tests;
+#[cfg(test)]
 mod print_tests;
 #[cfg(test)]
 mod proto_expr_mode_tests;
@@ -1626,6 +1641,8 @@ mod repeat_tests;
 mod section_tone_tests;
 #[cfg(test)]
 mod shader_code_tests;
+#[cfg(test)]
+mod share_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

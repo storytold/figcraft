@@ -97,7 +97,7 @@ fn links_another_file_lacks_paste_as_values() {
     assert!(doc.style(st.as_str().unwrap()).is_some() && doc.variables.get_by_id(vid).is_some(), "the ids are taken here");
     s.execute("edit.pasteProperties", &json!({"ids": [b]})).unwrap();
     let nb = s.doc().unwrap().node(b).unwrap();
-    assert_eq!((nb.fills.clone(), nb.strokes.clone()), (copied.fills, copied.strokes), "the values arrive");
+    assert_eq!((nb.fills.clone(), nb.strokes.clone()), (copied.fills.clone(), copied.strokes.clone()), "the values arrive");
     assert!(nb.bound.is_empty() && nb.styles.fill.is_none() && nb.styles.stroke.is_none(), "{:?} {:?}", nb.bound, nb.styles);
 }
 

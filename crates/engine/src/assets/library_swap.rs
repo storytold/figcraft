@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::anim::motion::{ClipStyle, NodeMotion};
-use figcraft_doc::{Document, ImportedComponent, ImportedRecord, LibraryManifest, NodeId, NodeKind, PublishedLibrary, StyleKind, VariableValue};
+use figcraft_doc::{
+    Document, ImportedComponent, ImportedRecord, LayerPool, LibraryManifest, NodeId, NodeKind, PublishedLibrary, StyleKind, VariableValue,
+};
 use serde_json::Value;
 
 use crate::cmd::component::{main_of, swap_instance};
@@ -346,9 +348,13 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         .collect();
     let anims = animation_styles(doc, &styles);
     let ids: Vec<NodeId> = doc.nodes().map(|n| n.id).filter(|id| !preserved.contains(id)).collect();
+    // Writing to a layer gives it its own copy of what it shared, also where nothing changes: those
+    // that are equal share again.
+    let mut pool = LayerPool::default();
     for id in ids {
         let Ok(n) = doc.get_mut(id) else { continue };
-        for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
+        let refs = &mut n.styles;
+        for r in [&mut refs.fill, &mut refs.stroke, &mut refs.effect, &mut refs.grid, &mut refs.text] {
             if let Some(b) = r.as_ref().and_then(|s| styles.get(s)) {
                 *r = Some(b.clone());
             }
@@ -369,7 +375,9 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         );
         // An unmatched subtree may inherit its mode from a layer that also contains moved assets.
         n.var_modes = move_modes(std::mem::take(&mut n.var_modes), &colls, |c| still_a.contains(c) || mode_ancestors.contains(&id));
+        pool.share(n);
     }
+    drop(pool);
     for v in doc.variables.variables.iter_mut().filter(|v| movable_alias(&v.id)) {
         for r in v.values.values_mut().flat_map(VariableValue::references_mut) {
             if let Some(b) = vars.get(r.as_str()) {

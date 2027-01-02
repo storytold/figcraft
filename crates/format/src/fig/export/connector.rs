@@ -89,7 +89,8 @@ impl<'d> Exporter<'d> {
         let reversed = [n.stroke.cap_start, n.stroke.cap_end].map(|cap| cap == StrokeCap::ReversedTriangle);
         if reversed.contains(&true) {
             let mut shown = n.clone();
-            for cap in [&mut shown.stroke.cap_start, &mut shown.stroke.cap_end] {
+            let st = &mut shown.stroke;
+            for cap in [&mut st.cap_start, &mut st.cap_end] {
                 if *cap == StrokeCap::ReversedTriangle {
                     *cap = StrokeCap::TriangleArrow;
                 }

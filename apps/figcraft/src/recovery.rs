@@ -41,7 +41,7 @@ use std::thread::JoinHandle;
 
 use figcraft_engine::branches::{needs_copy, recovery_copy, recovery_file, stamp};
 use figcraft_engine::{DocState, Session};
-use figcraft_format::{Branch, Version};
+use figcraft_format::{DocumentLimit, document_limit};
 use serde_json::json;
 
 /// Seconds between copies of a document that keeps changing.
@@ -74,6 +74,8 @@ pub struct Recovery {
     waiting: Vec<Waiting>,
     /// The images beside this run's copies.
     images: Arc<Images>,
+    /// The largest document a copy may hold: what opening one takes.
+    limit: DocumentLimit,
 }
 
 /// The images beside a run's copies, in its [`IMAGES`] folder: each written once, while a copy
@@ -183,6 +185,12 @@ impl Images {
 struct Copy {
     /// The [`stamp`] whose copy was written.
     done: Option<Vec<u64>>,
+    /// The [`stamp`] too large to be opened again, so not tried again until the document changes.
+    refused: Option<Vec<u64>>,
+    /// Set by a write that failed for that.
+    too_large: Arc<AtomicBool>,
+    /// Whether the person was told ([`Recovery::take_uncopied`]) since the last copy.
+    told: bool,
     /// The write in flight: the stamp it copies, cancellation signal, and completion handle.
     flight: Option<(Vec<u64>, Arc<AtomicBool>, JoinHandle<bool>)>,
 }
@@ -197,16 +205,30 @@ impl Copy {
 
     /// Wait for the write in flight and take in its result.
     fn join(&mut self) {
-        if let Some((stamp, _, h)) = self.flight.take()
-            && h.join().unwrap_or(false)
-        {
-            self.done = Some(stamp);
+        if let Some((stamp, _, h)) = self.flight.take() {
+            let written = h.join().unwrap_or(false);
+            self.settle(stamp, written);
         }
     }
 
-    /// Whether `stamp` has neither been copied nor is being copied.
+    /// Take in how the write of `stamp` ended.
+    fn settle(&mut self, stamp: Vec<u64>, written: bool) {
+        let too_large = self.too_large.swap(false, Ordering::AcqRel);
+        if written {
+            (self.done, self.refused, self.told) = (Some(stamp), None, false);
+        } else if too_large {
+            self.refused = Some(stamp);
+        }
+    }
+
+    /// Whether there is nothing to write for `stamp`: it was copied, or can't be.
+    fn settled(&self, stamp: &[u64]) -> bool {
+        [&self.done, &self.refused].into_iter().any(|s| s.as_deref() == Some(stamp))
+    }
+
+    /// Whether `stamp` still has to be copied and isn't being copied.
     fn pending(&self, stamp: &[u64]) -> bool {
-        self.done.as_deref() != Some(stamp) && self.flight.as_ref().is_none_or(|f| f.0 != stamp)
+        !self.settled(stamp) && self.flight.as_ref().is_none_or(|f| f.0 != stamp)
     }
 }
 
@@ -278,7 +300,7 @@ impl Recovery {
                 }
             };
             let images = Arc::new(Images::new(dir.join(IMAGES)));
-            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new(), images })
+            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new(), images, limit: document_limit })
         })
     }
 
@@ -327,6 +349,19 @@ impl Recovery {
         });
         self.waiting = waiting;
         done.into_iter().for_each(remove_kept);
+    }
+
+    /// The documents with changes no copy can hold because they are too large, each named once until
+    /// a copy of it succeeds: for the app to say so.
+    pub fn take_uncopied(&mut self, s: &Session) -> Vec<String> {
+        let mut names = Vec::new();
+        for d in s.docs.iter().filter(|d| needs_copy(s, d)) {
+            if let Some(w) = self.written.get_mut(&d.uid).filter(|w| w.refused.is_some() && !w.told) {
+                w.told = true;
+                names.push(d.document_itself().name.clone());
+            }
+        }
+        names
     }
 
     /// Whether document `d`'s work is on disk: saved (or nothing to keep), or copied here (a write
@@ -384,9 +419,10 @@ impl Recovery {
             } else {
                 entry.reap();
             }
-            // A write still in flight (for any revision) is waited for; a failed one is tried again.
+            // A write still in flight (for any revision) is waited for; a failed one is tried again,
+            // unless it would fail the same way.
             let stamp = stamp(s, d);
-            if entry.done.as_ref() == Some(&stamp) || entry.flight.is_some() {
+            if entry.settled(&stamp) || entry.flight.is_some() {
                 continue;
             }
             let (doc, versions, branches) = recovery_copy(s, d);
@@ -402,12 +438,21 @@ impl Recovery {
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_bg = Arc::clone(&cancel);
             let (images, uid) = (Arc::clone(&self.images), d.uid);
+            let (limit, too_large) = (self.limit, Arc::clone(&entry.too_large));
             let job = move || {
                 if cancel_bg.load(Ordering::Acquire) {
                     remove_copy(&path);
                     return false;
                 }
-                if !write_atomic(&path, uid, &doc, &versions, &branches, &images, file.as_deref()) {
+                let copy = match figcraft_format::save_bytes_images_beside_within(&doc, &versions, &branches, limit) {
+                    Ok(copy) => copy,
+                    Err(error) => {
+                        log::warn!("recovery: can't copy the document: {error}");
+                        too_large.store(figcraft_format::is_too_large(&error), Ordering::Release);
+                        return false;
+                    }
+                };
+                if !write_atomic(&path, uid, copy, &images, file.as_deref()) {
                     // The copy before it may be of the file as it was before a save: without a
                     // note it comes back with no path rather than with this one's.
                     let note = path.with_extension(FILE);
@@ -432,9 +477,8 @@ impl Recovery {
             };
             // The stamp counts as copied only once its write succeeded.
             if wait {
-                if job() {
-                    entry.done = Some(stamp);
-                }
+                let written = job();
+                entry.settle(stamp, written);
             } else {
                 entry.flight = match std::thread::Builder::new().name("recovery".into()).spawn(job) {
                     Ok(h) => Some((stamp, cancel, h)),
@@ -472,7 +516,13 @@ impl Recovery {
     /// Test hook: pretend a write of `uid` at `revision` is in flight in `writer`.
     #[cfg(test)]
     pub fn hold(&mut self, uid: u64, revision: u64, writer: JoinHandle<bool>) {
-        self.written.insert(uid, Copy { done: None, flight: Some((vec![revision], Arc::new(AtomicBool::new(false)), writer)) });
+        self.written.insert(uid, Copy { flight: Some((vec![revision], Arc::new(AtomicBool::new(false)), writer)), ..Copy::default() });
+    }
+
+    /// Test hook: copies hold documents up to `limit`.
+    #[cfg(test)]
+    pub fn hold_up_to(&mut self, limit: DocumentLimit) {
+        self.limit = limit;
     }
 
     /// Test hook: whether a write of `uid` is in flight.
@@ -657,20 +707,11 @@ fn file_of(copy: &Path) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Write document `uid`'s `doc` with its version history and branches to `path` through a
-/// temporary file, its images keyed by content hash in `images` beside it (each written once);
-/// false when it couldn't be written (the copy before it is still there). `file`: the note of the
-/// file it is of ([`write_file_note`]), written whole just before the copy takes its place.
-fn write_atomic(
-    path: &Path,
-    uid: u64,
-    doc: &figcraft_engine::doc::Document,
-    versions: &[Version],
-    branches: &[Branch],
-    images: &Images,
-    file: Option<&str>,
-) -> bool {
-    let Ok(copy) = figcraft_format::save_bytes_images_beside(doc, versions, branches) else { return false };
+/// Write document `uid`'s `copy` to `path` through a temporary file, its images keyed by content
+/// hash in `images` beside it (each written once); false when it couldn't be written (the copy
+/// before it is still there). `file`: the note of the file it is of ([`write_file_note`]), written
+/// whole just before the copy takes its place.
+fn write_atomic(path: &Path, uid: u64, copy: figcraft_format::ImagesBeside, images: &Images, file: Option<&str>) -> bool {
     // Claimed before they are looked for, so they aren't removed meanwhile.
     images.claim(uid, copy.images.keys().cloned());
     // The images first: a copy never lists an image that isn't on disk yet.

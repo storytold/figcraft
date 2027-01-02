@@ -42,7 +42,8 @@ impl Node {
         }
         let mut n = Box::new(self.clone());
         let mut toned = false;
-        for p in n.fills.iter_mut().chain(n.strokes.iter_mut()) {
+        let (fills, strokes) = n.paint_lists_mut();
+        for p in fills.iter_mut().chain(strokes) {
             if let PaintKind::Solid { color } = &mut p.kind
                 && let Some(dark) = section_dark_tone(*color)
             {

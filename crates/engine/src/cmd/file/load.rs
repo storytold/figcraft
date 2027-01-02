@@ -112,6 +112,11 @@ pub(super) fn load_with(
     let (mut loaded, rest, retryable) = load_any(bytes, name_hint, variables, images, higher)?;
     let notes = crate::components::break_component_cycles(&mut loaded.doc);
     loaded.issues.extend(notes);
+    // An import makes each copy by itself: those that hold the same take its memory once. (A native
+    // file's do as it is read.)
+    if rest {
+        loaded.doc.share_equal_layers();
+    }
     Ok((loaded, rest, retryable))
 }
 

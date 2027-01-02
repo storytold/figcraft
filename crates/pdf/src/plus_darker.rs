@@ -445,27 +445,22 @@ fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
         let parent = d.node(id)?.parent;
         // The layer just made keeps its own token; the rest is rebuilt from `n` below.
         let guid = d.node(id)?.guid;
-        *d.node_mut(id)? = figcraft_doc::Node {
-            id,
-            guid,
-            parent,
-            children: Vec::new(),
-            kind,
-            transform: figcraft_geom::Affine::translate((-grow, -grow)),
-            width: n.width + 2.0 * grow,
-            height: n.height + 2.0 * grow,
-            fills: if fills { n.fills.clone() } else { Vec::new() },
-            strokes: if fills { Vec::new() } else { n.strokes.clone() },
+        let mut layer = n.clone();
+        (layer.id, layer.guid, layer.parent, layer.kind) = (id, guid, parent, kind);
+        layer.children.clear();
+        layer.transform = figcraft_geom::Affine::translate((-grow, -grow));
+        (layer.width, layer.height) = (n.width + 2.0 * grow, n.height + 2.0 * grow);
+        if fills {
+            layer.strokes.clear();
             // The bleed is square-cornered, as the PDF draws it.
-            corners: if fills { figcraft_doc::Corners::default() } else { n.corners },
-            effects: Vec::new(),
-            opacity: 1.0,
-            blend: BlendMode::Normal,
-            is_mask: false,
-            clip: false,
-            layout: None,
-            ..n.clone()
-        };
+            layer.corners = figcraft_doc::Corners::default();
+        } else {
+            layer.fills.clear();
+        }
+        layer.effects.clear();
+        (layer.opacity, layer.blend) = (1.0, BlendMode::Normal);
+        (layer.is_mask, layer.clip, layer.layout) = (false, false, None);
+        *d.node_mut(id)? = layer;
         Some(())
     };
     // A vector network over the bleed, its paints over the frame's box (`width` × `height`).

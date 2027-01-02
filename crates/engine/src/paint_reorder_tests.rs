@@ -65,7 +65,7 @@ fn moves_out_of_range_change_nothing_and_junk_is_refused() {
     let mut s = Session::new();
     let r = rect(&mut s);
     ex(&mut s, "fill.add", json!({"ids": [r], "color": "#00FF00"}));
-    let before = node(&s, r).fills;
+    let before = node(&s, r).fills.clone();
     let undo = s.ds().unwrap().history.undo.len();
     for cmd in ["fill.move", "stroke.move", "effect.move", "grid.move"] {
         // Nothing to move: no change.
@@ -213,7 +213,7 @@ fn layout_grid_fields_bind_to_number_variables_and_follow_moves() {
     let keys: Vec<String> = node(&s, f).bound.keys().cloned().collect();
     assert_eq!(keys, ["layoutGrids/1/count", "layoutGrids/1/gutter"]);
     ex(&mut s, "variable.set", json!({"variable": "gap", "mode": "Dark", "value": 8}));
-    let gs = node(&s, f).grids;
+    let gs = node(&s, f).grids.clone();
     assert_eq!((gs[0].kind, gs[0].count), (GridKind::Rows, 3));
     assert_eq!((gs[1].kind, gs[1].count, gs[1].gutter), (GridKind::Columns, 5, 8.0));
     // Removing the grid below shifts them down; removing the bound grid drops them.

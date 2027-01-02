@@ -220,7 +220,7 @@ mod tests {
         let small = id(&ex(&mut s, "text.create", json!({"text": "Small", "x": 0, "y": 0, "parent": f, "props": {"fontSize": 12}})));
         let big = id(&ex(&mut s, "text.create", json!({"text": "Big", "x": 0, "y": 0, "parent": f, "props": {"fontSize": 48}})));
         ex(&mut s, "node.set", json!({"id": f, "props": {"crossAlign": "baseline"}}));
-        assert_eq!(node(&s, f).layout.unwrap().cross_align, CrossAlign::Baseline);
+        assert_eq!(node(&s, f).layout.clone().unwrap().cross_align, CrossAlign::Baseline);
         let base =
             |s: &Session, t: NodeId| figcraft_text::layout_node(&node(s, t)).and_then(|(l, dy)| l.lines.first().map(|line| line.baseline + dy));
         // Only meaningful when the text was measured (fonts available).
@@ -269,18 +269,18 @@ mod tests {
         let kids: Vec<NodeId> =
             (0..4).map(|_| id(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": f})))).collect();
         ex(&mut s, "node.set", json!({"id": f, "props": {"columnTracks": [100, "1fr", "auto"]}}));
-        let l = node(&s, f).layout.unwrap();
+        let l = node(&s, f).layout.clone().unwrap();
         assert_eq!(l.column_tracks, vec![GridTrack::fixed(100.0), GridTrack::fill(1.0), GridTrack::hug()]);
         // 320 - 20 gaps - 100 - 20 (hug) = 180 for the 1fr column.
         assert_eq!(x(&s, kids[1]).0, 110.0);
         assert_eq!(x(&s, kids[2]).0, 300.0);
         // layout.setTrack: switching to fixed keeps the current size.
         ex(&mut s, "layout.setTrack", json!({"ids": [f], "axis": "columns", "index": 1, "sizing": "fixed"}));
-        assert_eq!(node(&s, f).layout.unwrap().column_tracks.get(1).copied(), Some(GridTrack::fixed(180.0)));
+        assert_eq!(node(&s, f).layout.clone().unwrap().column_tracks.get(1).copied(), Some(GridTrack::fixed(180.0)));
         ex(&mut s, "layout.setTrack", json!({"ids": [f], "axis": "rows", "index": 0, "sizing": "fixed", "value": 50}));
-        assert_eq!(node(&s, f).layout.unwrap().row_tracks, vec![GridTrack::fixed(50.0)]);
+        assert_eq!(node(&s, f).layout.clone().unwrap().row_tracks, vec![GridTrack::fixed(50.0)]);
         s.undo().unwrap();
-        assert!(node(&s, f).layout.unwrap().row_tracks.is_empty());
+        assert!(node(&s, f).layout.clone().unwrap().row_tracks.is_empty());
         // Cells: anchor the last child at column 2, row 1, span the first over two columns.
         ex(&mut s, "node.set", json!({"id": kids[3], "props": {"gridColumn": 2, "gridRow": 1}}));
         ex(&mut s, "node.set", json!({"id": kids[0], "props": {"gridColumnSpan": 2, "sizingH": "fill"}}));
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(node(&s, kids[3]).child_layout.grid_column, None);
         // Fewer columns drop the extra tracks.
         ex(&mut s, "node.set", json!({"id": f, "props": {"gridColumns": 2}}));
-        assert_eq!(node(&s, f).layout.unwrap().column_tracks.len(), 2);
+        assert_eq!(node(&s, f).layout.clone().unwrap().column_tracks.len(), 2);
         // Errors roll back.
         for bad in [
             json!({"ids": [f], "axis": "diagonal", "index": 0, "sizing": "fixed"}),
@@ -324,7 +324,7 @@ mod tests {
         s.doc_mut().unwrap().get_mut(f).unwrap().layout.as_mut().unwrap().grid_columns = 5_000_000;
         let p = json!({"ids": [f], "axis": "columns", "index": 4_999_999, "sizing": "hug"});
         assert!(s.execute("layout.setTrack", &p).is_err());
-        assert!(node(&s, f).layout.unwrap().column_tracks.len() <= 1000);
+        assert!(node(&s, f).layout.clone().unwrap().column_tracks.len() <= 1000);
     }
 
     #[test]

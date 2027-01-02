@@ -141,7 +141,7 @@ fn recolouring_tape_paints_its_own_parts_whatever_their_names_and_nothing_put_in
     ] {
         inside.push(id(&s.execute(cmd, &p).unwrap(), "id"));
     }
-    let fills = |s: &Session, ids: &[NodeId]| ids.iter().map(|k| node(s, *k).fills).collect::<Vec<_>>();
+    let fills = |s: &Session, ids: &[NodeId]| ids.iter().map(|k| node(s, *k).fills.clone()).collect::<Vec<_>>();
     let (before_parts, before_inside) = (fills(&s, &parts), fills(&s, &inside));
     s.execute("board.setColor", &json!({"ids": [t], "color": "green"})).unwrap();
     assert!(fills(&s, &parts).iter().zip(&before_parts).all(|(a, b)| a != b), "renamed parts still recolour");
@@ -531,7 +531,7 @@ fn a_placed_strip_changes_its_pattern_and_keeps_its_colour() {
     let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 300, "y2": 0, "pattern": "dots", "color": "green"})).unwrap(), "id");
     let outline = |s: &Session| {
         let Some(BoardItem::Tape { outline: Some(o), .. }) = node(s, t).board else { panic!("an outline") };
-        node(s, o).fills
+        node(s, o).fills.clone()
     };
     let colour = outline(&s);
     for (name, want, printed) in [("stripes", TapePattern::Stripes, true), ("plain", TapePattern::Plain, false), ("grid", TapePattern::Grid, true)] {

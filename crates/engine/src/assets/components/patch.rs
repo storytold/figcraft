@@ -8,7 +8,7 @@ use super::{
     BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
     owning_component, owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
 };
-use figcraft_doc::LayoutMode;
+use figcraft_doc::{LayoutMode, NodeLook, Shared, same_look};
 
 type OverrideGroups = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
 
@@ -454,9 +454,7 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
         n.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
         n.source = Some(*d);
         n.overrides.clear();
-        n.prop_refs.clear();
-        n.annotations.clear();
-        n.measurements.clear();
+        clear_set!(n, prop_refs, annotations, measurements);
         let id = n.id;
         if let Err(e) = insert_linked(doc, n) {
             log::warn!("copying main layer {d:?} as {id:?}: {e}");
@@ -481,6 +479,7 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
             return false;
         }
         let Some(pn) = doc.node(p).cloned() else { continue };
+        let mut patched = PatchedLooks::default();
         for c in copies.get(&p).cloned().unwrap_or_default() {
             let Some(cn) = doc.node(c) else { continue };
             // A swapped nested instance shows its own main, not the layer it stands in for.
@@ -525,10 +524,12 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
                 NodeKind::Text(t) if gs.iter().any(|g| text(g)) && cn.overrides.iter().any(|g| text(g)) => Some(t.runs.clone()),
                 _ => None,
             };
+            let was = cn.look.clone();
             if let Some(m) = doc.node_mut(c) {
                 for g in &gs {
                     copy_group(&pn, m, g);
                 }
+                patched.share(&pn, was, &gs, m);
                 if let (Some(r), NodeKind::Text(t)) = (runs, &mut m.kind) {
                     t.runs = r;
                 }
@@ -543,6 +544,32 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
         }
     }
     true
+}
+
+/// The looks an edit of a main layer gave its copies: copies that shared one before the edit, and
+/// took the same groups, share one after it (the main's, when that is what they look like).
+#[derive(Default)]
+struct PatchedLooks(Vec<(Shared<NodeLook>, Vec<&'static str>, Shared<NodeLook>)>);
+
+impl PatchedLooks {
+    /// Different looks remembered per main layer; copies past them keep a look of their own.
+    const MAX: usize = 16;
+
+    /// Copy `m`, whose look was `was`, just took `groups` of `main`.
+    fn share(&mut self, main: &Node, was: Shared<NodeLook>, groups: &[&'static str], m: &mut Node) {
+        // What the size does to a look also depends on the copy's own size.
+        if m.look.ptr_eq(&was) || groups.contains(&"size") {
+            return;
+        }
+        if let Some((.., look)) = self.0.iter().find(|(from, gs, _)| from.ptr_eq(&was) && gs == groups) {
+            m.look = look.clone();
+        } else if self.0.len() < Self::MAX {
+            if same_look(&m.look, &main.look) {
+                m.look = main.look.clone();
+            }
+            self.0.push((was, groups.to_vec(), m.look.clone()));
+        }
+    }
 }
 
 /// Whether layer `id` is, or sits in, an instance shown at another scale than its main in

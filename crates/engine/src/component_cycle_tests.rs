@@ -189,13 +189,37 @@ fn components_around_instances_and_instances_in_slots_stay_allowed() {
 fn looped() -> (Document, NodeId, NodeId) {
     let mut s = Session::new();
     let (card, badge, _, in_badge) = chain(&mut s);
+    (loop_through(&s, card, in_badge), card, badge)
+}
+
+/// The document of `s` with instance `in_badge` made one of `card`, which shows it.
+fn loop_through(s: &Session, card: NodeId, in_badge: NodeId) -> Document {
     let mut doc = s.doc().unwrap().clone();
     if let NodeKind::Instance { component, .. } = &mut doc.get_mut(in_badge).unwrap().kind {
         *component = card;
     }
     crate::components::sync_instance(&mut doc, in_badge);
     assert!(component_cycle(&doc).is_some());
-    (doc, card, badge)
+    doc
+}
+
+/// Reading a file counts on its copies sharing their look, so breaking a loop must not give each
+/// layer of the detached instance one of its own.
+#[test]
+fn layers_detached_to_break_a_loop_still_share_their_look() {
+    let mut s = Session::new();
+    let (card, badge, _, in_badge) = chain(&mut s);
+    for x in 0..20 {
+        for parent in [card, badge] {
+            ex(&mut s, "shape.rectangle", json!({"x": x, "y": 5, "width": 10, "height": 10, "parent": parent}));
+        }
+    }
+    let mut doc = loop_through(&s, card, in_badge);
+    doc.share_equal_layers();
+    let looks = |doc: &Document| doc.nodes().map(|n| Arc::as_ptr(n.look.as_arc())).collect::<std::collections::BTreeSet<_>>().len();
+    let before = looks(&doc);
+    assert!(!crate::components::break_component_cycles(&mut doc).is_empty());
+    assert!(looks(&doc) < before + 20, "{before} looks became {}", looks(&doc));
 }
 
 /// Edit mains `a` and `b` `n` times, every instance rebuilt in full each time; the layer count

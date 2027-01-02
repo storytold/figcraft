@@ -423,7 +423,7 @@ fn stroke_joins_miter_angle_and_caps() {
     assert!((node(&s, id).stroke.miter_limit - 2.0).abs() < 1e-9 && (node(&s, id).stroke.miter_angle() - 60.0).abs() < 1e-9, "60° is a limit of 2");
     // Each end of an open path has its own cap.
     ex(&mut s, "node.set", json!({"ids": [id], "props": {"startCap": "round", "endCap": "triangleArrow"}}));
-    let st = node(&s, id).stroke;
+    let st = node(&s, id).stroke.clone();
     assert_eq!((st.cap_start, st.cap_end), (StrokeCap::Round, StrokeCap::TriangleArrow), "start and end caps are set apart");
     let all = ["none", "round", "square", "lineArrow", "triangleArrow", "reversedTriangle", "circleFilled", "diamondFilled"];
     for c in all {
@@ -772,7 +772,7 @@ fn outline_stroke_outlines_a_text_without_a_stroke() {
     assert_eq!(ids.len(), 1, "one outline: {out}");
     let v = node(&s, ids[0]);
     assert!(matches!(v.kind, NodeKind::Vector { .. }), "the glyphs become a vector");
-    assert_eq!((&v.fills, v.styles.fill), (&before.fills, before.styles.fill), "filled as the text was, colour style too");
+    assert_eq!((&v.fills, v.styles.fill.clone()), (&before.fills, before.styles.fill.clone()), "filled as the text was, colour style too");
     assert_eq!(s.doc().unwrap().node(page).unwrap().children, ids, "the outline stands in for the text");
     assert_eq!(s.selection(), ids, "the outline is selected");
     s.undo().unwrap();

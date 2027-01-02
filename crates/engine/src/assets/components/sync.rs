@@ -232,14 +232,16 @@ fn copy_layers(
         // The main's Figma identity stays on the main.
         n.drop_figma_identity();
         n.overrides.clear();
-        n.prop_refs.clear();
+        clear_set!(n, prop_refs);
         let prev = old.get(&nid);
         // A copy made for the first time gets a token of its own; one rebuilt by a later sync
         // keeps the token of the copy it replaces (see `NodeGuid`).
         n.guid = prev.map_or_else(NodeGuid::fresh, |o| o.guid);
         // Annotations belong to the layer they were added to, not to its copies.
-        n.annotations = prev.map(|o| o.annotations.clone()).unwrap_or_default();
-        n.measurements = prev.map(|o| o.measurements.clone()).unwrap_or_default();
+        match prev {
+            Some(o) => copy_changed!(n, o, annotations, measurements),
+            None => clear_set!(n, annotations, measurements),
+        }
         if let Some(o) = prev {
             carry_overrides(o, &mut n, Carry::Values);
             keep_laid_out(doc, orig, o, &mut n);
@@ -449,6 +451,20 @@ fn instance_child_layout(doc: &Document, root: &Node, comp: &Node) -> figcraft_d
     cl
 }
 
+/// Give `fresh`, instance `root` rebuilt from its main, what is the instance's own.
+fn keep_own_fields(root: &Node, fresh: &mut Node) {
+    fresh.locked = root.locked;
+    fresh.visible = root.visible;
+    copy_changed!(fresh, root, constraints, interactions, exports, prop_refs, plugin_data, annotations, measurements);
+    // Its dev resources (its main's are listed with them, not copied).
+    copy_changed!(fresh, root, dev_resources);
+    // The scale it was given (a nested copy's own factor comes from its main layer).
+    copy_changed!(fresh, root, var_modes, scale_factor);
+    copy_changed!(fresh, root, is_mask, show_mask, exposed, guides, dev_status, dev_changed, dev_note, constrain_proportions);
+    // How it combines in a boolean group it sits in.
+    copy_changed!(fresh, root, bool_op);
+}
+
 /// The rebuilt root of instance `inst` of `comp`.
 fn fresh_root(
     doc: &Document,
@@ -473,34 +489,16 @@ fn fresh_root(
     // A nested instance keeps mirroring its layer of the outer main.
     let nested_copy = inside_instance(doc, inst);
     fresh.source = if nested_copy { root.source } else { Some(component) };
-    fresh.constraints = root.constraints;
-    fresh.child_layout = instance_child_layout(doc, root, comp);
-    fresh.interactions = root.interactions.clone();
-    fresh.exports = root.exports.clone();
-    fresh.prop_refs = root.prop_refs.clone();
-    fresh.plugin_data = root.plugin_data.clone();
-    fresh.annotations = root.annotations.clone();
+    keep_own_fields(root, &mut fresh);
+    let child_layout = instance_child_layout(doc, root, comp);
+    if fresh.child_layout != child_layout {
+        fresh.child_layout = child_layout;
+    }
     // Code links belong to the main component; instances read them from it.
-    fresh.code_links.clear();
-    fresh.docs_url = None;
-    // An instance's own dev resources (its main's are listed with them, not copied).
-    fresh.dev_resources = root.dev_resources.clone();
-    fresh.measurements = root.measurements.clone();
-    fresh.locked = root.locked;
-    fresh.visible = root.visible;
-    fresh.var_modes = root.var_modes.clone();
-    // The scale an instance was given (a nested copy's own factor comes from its main layer).
-    fresh.scale_factor = root.scale_factor;
-    fresh.is_mask = root.is_mask;
-    fresh.show_mask = root.show_mask;
-    fresh.exposed = root.exposed;
-    fresh.guides = root.guides.clone();
-    fresh.dev_status = root.dev_status;
-    fresh.dev_changed = root.dev_changed;
-    fresh.dev_note = root.dev_note.clone();
-    fresh.constrain_proportions = root.constrain_proportions;
-    // How the instance combines in a boolean group it sits in is its own.
-    fresh.bool_op = root.bool_op;
+    clear_set!(fresh, code_links);
+    if fresh.docs_url.is_some() {
+        fresh.docs_url = None;
+    }
     // A board's library sticker is an instance: who placed it and what it sticks to are its own.
     if matches!(root.board, Some(figcraft_doc::BoardItem::Sticker { .. })) {
         fresh.board = root.board.clone();
@@ -716,7 +714,8 @@ fn keep_laid_out(doc: &Document, orig: &Node, o: &Node, n: &mut Node) {
     }
     // Only layers whose shape is their box (a vector's points scale with it).
     let boxed = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Text(_) | NodeKind::Rectangle | NodeKind::Ellipse { .. });
-    let derived = |s: Sizing| boxed && ((s == Sizing::Hug && n.layout.is_some()) || (s == Sizing::Fill && flows));
+    let stacks = n.layout.is_some();
+    let derived = |s: Sizing| boxed && ((s == Sizing::Hug && stacks) || (s == Sizing::Fill && flows));
     if derived(n.child_layout.sizing_h) {
         n.width = o.width;
     }

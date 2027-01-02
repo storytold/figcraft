@@ -2,7 +2,7 @@
 //! data such as styles, variables and comments) with properties; a [`Change`] creates, writes or
 //! deletes one of them, and a batch of changes is one user action.
 
-use figcraft_doc::{Node, NodeId};
+use figcraft_doc::{Node, NodeFields, NodeId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Error;
@@ -136,7 +136,7 @@ macro_rules! node_props {
         /// Fails to build when `Node` gains a field that isn't listed as a property above.
         #[allow(dead_code)]
         fn every_node_field_is_a_property(n: &Node) {
-            let Node { id: _, parent: _, children: _, $($field: _),* } = n;
+            let NodeFields { id: _, parent: _, children: _, $($field: _),* } = n.fields();
         }
     };
 }

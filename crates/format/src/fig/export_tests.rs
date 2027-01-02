@@ -611,9 +611,10 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
     if let NodeKind::Text(t) = &mut n.kind {
         // The size an opened file keeps for auto-size text is the layer's size, compared as that.
         t.saved_size = None;
+        let resize = t.auto_resize;
         let cl = &mut n.child_layout;
         let hug = |s: &mut Sizing| *s = if *s == Sizing::Fixed { Sizing::Hug } else { *s };
-        match t.auto_resize {
+        match resize {
             TextAutoResize::WidthAndHeight => [&mut cl.sizing_h, &mut cl.sizing_v].into_iter().for_each(hug),
             TextAutoResize::Height => hug(&mut cl.sizing_v),
             _ => {}
@@ -664,6 +665,7 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
         n.stroke.cap_end = StrokeCap::TriangleArrow;
     }
     let mut ends = true;
+    let mut fills = std::mem::take(&mut n.fills);
     match &mut n.kind {
         NodeKind::Instance { component, props } => {
             *component = ix(*component);
@@ -689,7 +691,7 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
         NodeKind::Text(td) => {
             // The text's own fills are the layer's; runs without fills keep showing the layer's.
             if let Some(f) = td.style.fills.take() {
-                let layer = std::mem::replace(&mut n.fills, f);
+                let layer = std::mem::replace(&mut fills, f);
                 for r in &mut td.runs {
                     r.style.fills.get_or_insert_with(|| layer.clone());
                 }
@@ -727,6 +729,7 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
         }
         _ => {}
     }
+    n.fills = fills;
     // One cap for both ends, except where a vector's end points carry them.
     if !ends || !matches!(n.kind, NodeKind::Vector { .. }) {
         n.stroke.cap_end = n.stroke.cap_start;

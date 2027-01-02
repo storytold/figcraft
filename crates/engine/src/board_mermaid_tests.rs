@@ -14,7 +14,7 @@ fn nodes(v: &Value) -> HashMap<String, NodeId> {
 }
 
 fn shape(s: &Session, id: NodeId) -> BoardShape {
-    match node(s, id).board {
+    match node(s, id).board.clone() {
         Some(BoardItem::Shape { shape, .. }) => shape,
         other => panic!("not a shape: {other:?}"),
     }

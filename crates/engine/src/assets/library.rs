@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
-    Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
+    Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LayerPool, LibraryAsset, LibraryCollection, LibraryLink,
     LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind,
     Variable, VariableId, Variables, node_images, paint_images, used_images,
 };
@@ -1207,7 +1207,8 @@ fn localize(
         _ => {}
     }
     if let Some(styles) = styles {
-        for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
+        let refs = &mut n.styles;
+        for r in [&mut refs.fill, &mut refs.stroke, &mut refs.effect, &mut refs.grid, &mut refs.text] {
             *r = r.take().and_then(|s| styles.get(&s).cloned());
         }
         if let NodeKind::Text(t) = &mut n.kind {
@@ -1307,11 +1308,14 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         }
     }
     let mut hashes = BTreeSet::new();
+    // `localize` gives each layer its own copy of what it shared: those that are equal share again.
+    let mut pool = LayerPool::default();
     for (u, sub) in &write {
         let mut nodes = Vec::with_capacity(sub.len());
         for id in sub {
             let Some(mut n) = src.node(*id).cloned() else { continue };
             localize(&mut n, src, &map, Some(&styles), Some((&vars, &doc.variables)));
+            pool.share(&mut n);
             node_images(&n, &mut hashes);
             nodes.push(n);
         }

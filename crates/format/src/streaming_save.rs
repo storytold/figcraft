@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use figcraft_doc::{Document, ImageData, ImageLoader};
 
-use crate::{Branch, FormatError, Version, io_err, version_store};
+use crate::{Branch, DocumentLimit, FormatError, Version, document_limit, io_err, read_back, version_store};
 
 static STREAM_STAGING: AtomicU64 = AtomicU64::new(0);
 
@@ -124,15 +124,35 @@ pub fn save_file_with_history<Held>(
     extra_stores: &[Arc<dyn ImageLoader>],
     before_replace: impl FnOnce() -> Result<Held, FormatError>,
 ) -> Result<u64, FormatError> {
+    save_file_within(Contents { doc, thumbnail_png, versions, branches }, path, extra_stores, before_replace, document_limit)
+}
+
+/// What a file is written with.
+pub(crate) struct Contents<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) thumbnail_png: Option<&'a [u8]>,
+    pub(crate) versions: &'a [Version],
+    pub(crate) branches: &'a [Branch],
+}
+
+/// [`save_file_with_history`] for a reader that takes documents up to `limit`.
+pub(crate) fn save_file_within<Held>(
+    Contents { doc, thumbnail_png, versions, branches }: Contents<'_>,
+    path: &Path,
+    extra_stores: &[Arc<dyn ImageLoader>],
+    before_replace: impl FnOnce() -> Result<Held, FormatError>,
+    limit: DocumentLimit,
+) -> Result<u64, FormatError> {
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
         let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
-        version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches, None)?;
+        version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches, None, limit)?;
         let mut buf = z.finish().map_err(io_err)?;
         buf.flush().map_err(io_err)?;
         let file = buf.into_inner().map_err(|e| io_err(e.into_error()))?;
         let len = file.metadata().map_err(io_err)?.len();
         drop(file);
+        read_back::check_document(std::io::BufReader::new(File::open(&tmp).map_err(io_err)?), len, limit)?;
         Ok(len)
     })()
     .and_then(|len| before_replace().map(|held| (len, held)));

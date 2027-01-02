@@ -1,10 +1,15 @@
-//! Whether a written file is within what reading takes of one. The writer has no limits of its own, and
+//! Whether a written file is within what reading takes of one. The writer limits only the document, and
 //! the reader leaves out what passes its limits, so a file kept in place of an older one is checked
 //! first. The sizes come from the archive's directory: nothing is unpacked.
 
+use std::io::{Read, Seek};
+
 use figcraft_doc::ImageData;
 
-use crate::{IMAGE_BUDGET, ImageBudget, MAX_BRANCHES, MAX_MEMBER, MAX_UNPACKED, MAX_VERSION_BYTES, MAX_VERSION_INDEX, MAX_VERSIONS, document_limit};
+use crate::{
+    FormatError, IMAGE_BUDGET, ImageBudget, MAX_BRANCHES, MAX_MEMBER, MAX_UNPACKED, MAX_VERSION_BYTES, MAX_VERSION_INDEX, MAX_VERSIONS,
+    document_limit, io_err,
+};
 
 /// The most the ZIP a version is kept in after reading adds to its compressed bytes.
 const VERSION_ZIP_BYTES: u64 = 256;
@@ -22,6 +27,35 @@ struct Limits {
 }
 
 const LIMITS: Limits = Limits { images: IMAGE_BUDGET, total: MAX_UNPACKED, index: MAX_VERSION_INDEX, history: MAX_VERSION_BYTES };
+
+/// Why a document isn't written: reading would refuse it.
+pub(crate) const TOO_LARGE: &str = "the document is too large for a .figcraft file: it could not be opened again";
+
+/// Whether a save failed because the document is too large to be opened again: until it changes,
+/// another try fails too.
+pub fn is_too_large(error: &FormatError) -> bool {
+    matches!(error, FormatError::Io(why) if why == TOO_LARGE)
+}
+
+/// The most a document may unpack to, given its packed size and that of the archive:
+/// [`document_limit`], or a smaller one for tests.
+pub type DocumentLimit = fn(u64, u64) -> u64;
+
+/// The most a document may unpack to in any archive: what writing one stops at.
+pub(crate) fn largest_document(limit: DocumentLimit) -> u64 {
+    limit(u64::MAX, u64::MAX)
+}
+
+/// Fail unless reading takes the document of the `archive` just written, `len` bytes long: it may
+/// only unpack in proportion to its packed size.
+pub(crate) fn check_document(archive: impl Read + Seek, len: u64, limit: DocumentLimit) -> Result<(), FormatError> {
+    let mut z = zip::ZipArchive::new(archive).map_err(io_err)?;
+    let document = z.by_name("document.json").map_err(io_err)?;
+    if document.size() > limit(document.compressed_size(), len) {
+        return Err(FormatError::Io(TOO_LARGE.to_owned()));
+    }
+    Ok(())
+}
 
 /// Whether [`load_bytes_with_versions`](crate::load_bytes_with_versions) would read all of the
 /// archive `bytes`, as [`save_bytes_with_history`](crate::save_bytes_with_history) made it.
