@@ -3372,6 +3372,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-jpeg",
  "craft-media",
+ "craft-pdf",
  "craft-penpot",
  "craft-raw",
  "craft-sketch",
