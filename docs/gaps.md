@@ -425,6 +425,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   write lock, went from about 45 µs to 0.2 µs (the lookup logic timed alone). The faces drawn are
   those drawn before, except where two are equally near the run's style (the one read already is
   kept) and for Hiragino's W3-style names (read as their weight).
+- **Landed (2027-01-01):** a page of more than 4,096 distinct texts keeps them laid out. The cache of
+  layouts started over from empty past that number, so each pass over such a page laid every text
+  out again: 6,000 labels asked for in turn, 6,000 layouts a pass, now none. It has a limit in bytes
+  instead (256 MiB, 64 MiB in the browser), drops a few layouts to make room, and is in parts with a
+  lock each, so the render's threads no longer wait for one another.
 - **Landed (2026-11-17):** the desktop's render thread waits the same way after a zoom's preview
   (`SETTLE_MS`, or the last full render's time when shorter) before refining it. A full render
   there can't be stopped, so one started between two steps of a held zoom made every later step
