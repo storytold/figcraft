@@ -12,8 +12,9 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, guideline_documents, import, import_styles,
-    import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections, published_variables,
+    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, ensure_asset_guids, find_link, guideline_documents, import,
+    import_styles, import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections,
+    published_variables, recover_asset_guids,
 };
 use crate::library_builtin::is_builtin_link;
 use crate::library_relink::{matches, relink_with, unlinked};
@@ -56,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publishToServer",
             "Publish library to server",
-            "{server? (an edit link of this file on a figcraft-server; omit while this file is in a live session on a server, or give the server's address with its key to keep the file there first), key?, description?, include?, exclude? (as library.publish)}  publishes the library as the next version of the one kept on the server under this file (per-asset versions as library.publish); files that enabled it with a link of the file see the update → {id, version, components, styles, collections, variables, file?, edit?, view? (links when the file was kept there now)}",
+            "{server? (an edit link of this file on a figcraft-server; omit while this file is in a live session on a server, or give the server's address with its key to keep the file there first), key?, description?, include?, exclude? (as library.publish), expectedBaseVersion? (server version the choices were based on, 0 for no publication; refused if changed)}  publishes the library as the next version of the one kept on the server under this file (per-asset versions as library.publish); files that enabled it with a link of the file see the update → {id, version, components, styles, collections, variables, file?, edit?, view? (links when the file was kept there now)}",
             false,
             publish_to_server
         ),
@@ -305,7 +306,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// What `p` asks `cmd` to publish of `doc` (`include`, else the default after `prev`; less
 /// `exclude`) and its description.
-fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManifest>) -> Result<(Selection, Option<String>)> {
+fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&PublishedLibrary>) -> Result<(Selection, Option<String>)> {
     let all = publishable(doc);
     let coll_named = |c: &String, t: &str| doc.variables.collections.iter().any(|x| x.id == *c && x.name == t);
     let count = |s: &Selection| s.components.len() + s.styles.len() + s.collections.len();
@@ -343,7 +344,7 @@ fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManif
     if get(p, "include").is_some()
         && let Some(prev) = prev
     {
-        let left_out = withdrawn(doc, prev, &all, &sel, &x);
+        let left_out = withdrawn(doc, &prev.manifest, &all, &sel, &x);
         if !left_out.is_empty() {
             return Err(bad(
                 cmd,
@@ -451,12 +452,16 @@ fn main_file_only(s: &Session, cmd: &str) -> Result<()> {
 
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     main_file_only(s, "library.publish")?;
-    let doc = s.doc()?;
+    let mut doc = s.doc()?.clone();
     let prev = doc.published.clone();
-    let (sel, description) = publish_args("library.publish", doc, p, prev.as_ref().map(|l| &l.manifest))?;
-    let lib = publish(doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
+    let (sel, description) = publish_args("library.publish", &doc, p, prev.as_deref())?;
+    ensure_asset_guids(&mut doc, prev.as_deref());
+    let lib = publish(&doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
     let out = published_json(&sel, &lib);
-    s.doc_mut()?.published = Some(Arc::new(lib));
+    let d = s.doc_mut()?;
+    d.styles = doc.styles;
+    d.variables.collections = doc.variables.collections;
+    d.published = Some(Arc::new(lib));
     Ok(out)
 }
 
@@ -468,6 +473,10 @@ fn unexpected(r: &LibraryReply) -> EngineError {
 fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.publishToServer";
     main_file_only(s, cmd)?;
+    let expected = p
+        .get("expectedBaseVersion")
+        .map(|v| v.as_u64().ok_or_else(|| bad(cmd, "`expectedBaseVersion` must be a non-negative integer")))
+        .transpose()?;
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let server = string(p, "server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
@@ -475,6 +484,9 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let link = match server {
         // The server's address with its key: the file is kept there first.
         Some(server) if key.is_some() || (server.contains("key=") && !server.contains("token=")) => {
+            if expected.is_some_and(|v| v != 0) {
+                return Err(bad(cmd, "`expectedBaseVersion` must be 0 when uploading a new server file"));
+            }
             let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false, expires: None };
             let file = match s.net(NetRequest::Upload(opts))?.0 {
                 NetReply::Upload(r) => r.map_err(|e| bad(cmd, e))?,
@@ -495,9 +507,15 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
         LibraryReply::Empty => None,
         other => return Err(unexpected(&other)),
     };
+    if expected.is_some_and(|v| v != current.as_ref().map_or(0, |lib| lib.manifest.version)) {
+        s.cache_server_publication(&link, current);
+        return Err(bad(cmd, "the server library changed since these choices were loaded: review the updated selection and publish again"));
+    }
     let prev = current.as_ref().or(doc.published.as_deref());
-    let (sel, description) = publish_args(cmd, &doc, p, prev.map(|l| &l.manifest))?;
-    let lib = match (publish(&doc, prev, &sel, description, uid), &doc.published) {
+    let (sel, description) = publish_args(cmd, &doc, p, prev)?;
+    let mut snapshot = (*doc).clone();
+    ensure_asset_guids(&mut snapshot, prev);
+    let lib = match (publish(&snapshot, prev, &sel, description, uid), &doc.published) {
         (Ok(lib), _) => lib,
         // This file's library as last published here, not on the server yet: as it is.
         (Err(_), Some(own)) if current.is_none() && !sel.is_empty() => (**own).clone(),
@@ -505,13 +523,21 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let lib = match s.library_exchange(&link, LibraryReq::Publish { archive: archive(&lib)? })? {
         // Run again in the background: what the server keeps is what went out then (a new copy
-        // differs at least in its time).
+        // differs at least in its time). Stamp tokens from this uploaded snapshot, never from
+        // the replayed pass's freshly minted ones.
         (LibraryReply::Published { .. }, Some(LibraryReq::Publish { archive })) => read_archive(&archive).map_err(EngineError::Other)?,
         (LibraryReply::Published { .. }, _) => lib,
         (other, _) => return Err(unexpected(&other)),
     };
     let mut out = published_json(&sel, &lib);
-    s.libraries.insert(&link, Ok(Arc::new(lib)));
+    let editable = s.live_read_only(uid).is_none();
+    if editable
+        && let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid)
+        && (ds.doc.styles.iter().any(|st| st.guid.is_zero()) || ds.doc.variables.collections.iter().any(|c| c.guid.is_zero()))
+    {
+        recover_asset_guids(Arc::make_mut(&mut ds.doc), &lib);
+    }
+    s.cache_server_publication(&link, Some(lib));
     if let Some(f) = kept {
         out["file"] = json!(f.file);
         out["edit"] = json!(f.edit);
@@ -876,7 +902,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         missing_libraries(doc).map(|(id, assets)| json!({"id": id, "assets": assets.iter().map(ToString::to_string).collect::<Vec<_>>()})).collect();
     let mut res = json!({"libraries": out, "missing": missing, "published": published});
     if with_assets {
-        let (def, all) = (default_selection(doc, doc.published.as_ref().map(|l| &l.manifest)), publishable(doc));
+        let (def, all) = (default_selection(doc, doc.published.as_deref()), publishable(doc));
         let component = |c: &NodeId, name: &str| {
             let mut v = json!({"id": c, "name": name, "selected": def.components.contains(c)});
             if let Some(m) = doc.libraries.moved_from(*c) {

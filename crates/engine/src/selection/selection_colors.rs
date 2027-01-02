@@ -313,7 +313,8 @@ fn create_style(s: &mut Session, p: &Value) -> Result<Value> {
     let bound = targets.first().map(|t| target_bindings(doc, t, &kind)).unwrap_or_default();
     let doc = s.doc_mut()?;
     let id = doc.new_style_id();
-    let style = Style { id: id.clone(), name, description: string(p, "description").unwrap_or_default(), kind, bound };
+    let style =
+        Style { id: id.clone(), guid: figcraft_doc::NodeGuid::fresh(), name, description: string(p, "description").unwrap_or_default(), kind, bound };
     doc.styles.push(style.clone());
     link_style(s, &targets, &style)?;
     Ok(json!({"id": id}))
@@ -524,7 +525,7 @@ fn create_variable(s: &mut Session, p: &Value) -> Result<Value> {
                 .unwrap_or_else(|| "Collection".into());
             let id = doc.new_collection_id();
             let modes = vec![Mode { id: format!("{id}/mode1"), name: "Mode 1".into() }];
-            doc.variables.collections.push(Collection { id: id.clone(), name, modes, extends: None });
+            doc.variables.collections.push(Collection { id: id.clone(), guid: figcraft_doc::NodeGuid::fresh(), name, modes, extends: None });
             id
         }
     };

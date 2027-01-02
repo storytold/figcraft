@@ -31,6 +31,17 @@ pub const MAX_USAGE: usize = 10_000;
 /// checking another forgets the one used longest ago.
 pub const MAX_TEAM_LIBRARIES: usize = 500;
 
+/// Where a server file's own library fetch stands ([`Session::server_publication`]).
+#[derive(Clone, Debug)]
+pub enum ServerPublication {
+    /// A fetch is on its way (or queued behind another background library check).
+    Loading,
+    /// The server answered: `Some(lib)` when published, `None` when not published there yet.
+    Loaded(Option<Arc<PublishedLibrary>>),
+    /// The fetch failed before an answer was cached.
+    Failed(String),
+}
+
 /// How [`Prefs::team_libraries`](crate::Prefs) keeps a link: its SHA-256, so the preferences hold
 /// no token.
 fn link_key(link: &str) -> String {
@@ -351,8 +362,10 @@ impl Session {
         if jobs.is_empty() || crate::file_access::network_refused().is_some() {
             return;
         }
-        if let Some(net) = self.live.link() {
-            net.library_background(jobs);
+        if let Some(net) = self.live.link()
+            && net.library_background(jobs.clone())
+        {
+            self.record_library_in_flight(&jobs);
         }
     }
 
@@ -369,7 +382,7 @@ impl Session {
             Some(Ok(lib)) => lib.manifest.version < version,
             _ => true,
         };
-        let jobs: Vec<(String, LibraryReq)> = doc
+        let mut jobs: Vec<(String, LibraryReq)> = doc
             .libraries
             .enabled
             .iter()
@@ -382,6 +395,21 @@ impl Session {
                 (l.path.clone(), LibraryReq::Fetch { have, usage: Some(usage(&doc, &l.id)) })
             })
             .collect();
+        if let Some(own) = self
+            .live
+            .get(session)
+            .filter(|l| l.syncing())
+            .and_then(|l| l.info.as_ref())
+            .filter(|i| i.role == crate::live::Role::Guest && i.access == crate::live::Access::Edit)
+            .map(|i| i.link.clone())
+            .filter(|link| self.libraries.cached(link).is_some() && newer(link) && !jobs.iter().any(|(l, _)| l == link))
+        {
+            let have = match self.libraries.cached(&own) {
+                Some(Ok(lib)) => Some(lib.manifest.version),
+                _ => None,
+            };
+            jobs.push((own, LibraryReq::Fetch { have, usage: None }));
+        }
         // Confined to automation roots, nothing reaches a server (#1095).
         if jobs.is_empty() || crate::file_access::network_refused().is_some() {
             return;
@@ -392,6 +420,30 @@ impl Session {
         self.library_notices_due();
     }
 
+    /// Count dispatched non-report background requests per link so staleness tracks real replies.
+    fn record_library_in_flight(&mut self, jobs: &[(String, LibraryReq)]) {
+        for (link, req) in jobs {
+            if !matches!(
+                req,
+                LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_)
+            ) {
+                let count = self.live.library_in_flight.entry(link.clone()).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    /// Mark all currently dispatched background replies for `link` as stale so they are discarded
+    /// when they arrive.
+    pub(crate) fn invalidate_library_in_flight(&mut self, link: &str) {
+        let count = self.live.library_in_flight.get(link).copied().unwrap_or(0);
+        if count > 0 {
+            self.live.library_stale.insert(link.to_string(), count);
+        } else {
+            self.live.library_stale.remove(link);
+        }
+    }
+
     /// Send the fetches notices asked for, unless an earlier check is still out (then they wait
     /// for the next call: [`live_poll`](Self::live_poll) makes one every frame).
     pub(crate) fn library_notices_due(&mut self) {
@@ -399,7 +451,16 @@ impl Session {
             return;
         }
         let jobs = self.live.library_notices.clone();
-        let sent = self.live.link().is_none_or(|net| net.library_background(jobs));
+        let sent = match self.live.link() {
+            Some(net) => {
+                let ok = net.library_background(jobs.clone());
+                if ok {
+                    self.record_library_in_flight(&jobs);
+                }
+                ok
+            }
+            None => true,
+        };
         if sent {
             self.live.library_notices.clear();
         }
@@ -408,10 +469,86 @@ impl Session {
     /// A background library request was answered: a newer library replaces the one shown ("Library
     /// updates available" follows).
     pub(crate) fn library_answer(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) {
+        if let Some(n) = self.live.library_in_flight.get_mut(link) {
+            if *n > 1 {
+                *n -= 1;
+            } else {
+                self.live.library_in_flight.remove(link);
+            }
+        }
+        if let Some(stale) = self.live.library_stale.get_mut(link) {
+            if *stale > 1 {
+                *stale -= 1;
+            } else {
+                self.live.library_stale.remove(link);
+            }
+            return;
+        }
         // Neither the link (it may carry a token) nor the error text (it may repeat the link) is logged.
         if self.take_library(link, reply).is_err() {
             log::info!("team library: background request failed");
         }
+        let pending_in_flight = self.live.library_in_flight.get(link).copied().unwrap_or(0);
+        let pending_stale = self.live.library_stale.get(link).copied().unwrap_or(0);
+        let queued = self.live.library_notices.iter().any(|(l, _)| l == link);
+        if pending_in_flight <= pending_stale && !queued {
+            self.live.library_fetching.remove(link);
+        }
+    }
+
+    /// A successful upload or a rejected stale selection supplies the latest publication.
+    pub(crate) fn cache_server_publication(&mut self, link: &str, current: Option<PublishedLibrary>) {
+        self.invalidate_library_in_flight(link);
+        self.live.library_fetching.remove(link);
+        self.live.library_notices.retain(|(l, _)| l != link);
+        match current {
+            Some(lib) => self.libraries.insert(link, Ok(Arc::new(lib))),
+            None => self.libraries.insert_not_published(link),
+        }
+    }
+
+    /// Current cached state of server file `link`'s own published library, starting a background
+    /// fetch when not yet cached (or again when `retry` is `true`).
+    pub fn server_publication(&mut self, link: &str, retry: bool) -> ServerPublication {
+        if retry {
+            self.libraries.remove(link);
+            self.live.library_notices.retain(|(l, _)| l != link);
+            self.invalidate_library_in_flight(link);
+        } else {
+            // Show usage can populate the shared cache independently of this refresh.
+            if self.live.library_fetching.contains(link) {
+                return ServerPublication::Loading;
+            }
+            if self.libraries.is_not_published(link) {
+                return ServerPublication::Loaded(None);
+            }
+            match self.libraries.cached(link) {
+                Some(Ok(lib)) => return ServerPublication::Loaded(Some(lib.clone())),
+                Some(Err(err)) => return ServerPublication::Failed(err.to_string()),
+                None => {}
+            }
+        }
+        if let Some(why) = crate::file_access::network_refused() {
+            self.live.library_fetching.remove(link);
+            self.live.library_notices.retain(|(l, _)| l != link);
+            self.invalidate_library_in_flight(link);
+            self.libraries.insert(link, Err(why.clone()));
+            return ServerPublication::Failed(why);
+        }
+        if !self.live.available() {
+            let why = crate::live::NO_TEAM_LIBRARIES.to_string();
+            self.live.library_fetching.remove(link);
+            self.live.library_notices.retain(|(l, _)| l != link);
+            self.invalidate_library_in_flight(link);
+            self.libraries.insert(link, Err(why.clone()));
+            return ServerPublication::Failed(why);
+        }
+        self.live.library_fetching.insert(link.to_string());
+        let waiting = &mut self.live.library_notices;
+        waiting.retain(|(l, _)| l != link);
+        waiting.push((link.to_string(), LibraryReq::Fetch { have: None, usage: None }));
+        self.library_notices_due();
+        ServerPublication::Loading
     }
 
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the
@@ -425,6 +562,7 @@ impl Session {
             Some(Ok(lib)) => Some(lib.clone()),
             _ => None,
         };
+        let is_empty = matches!(&reply, Ok(LibraryReply::Empty));
         let result = match reply {
             Ok(LibraryReply::Library { archive, .. }) => read_archive(&archive).map(Arc::new),
             Ok(LibraryReply::Unchanged { .. }) => kept.clone().ok_or_else(|| NOT_FETCHED.to_string()),
@@ -435,9 +573,15 @@ impl Session {
         match (result, kept) {
             // An independent refresh may have completed while this fetch was in flight.
             (Ok(reply), Some(lib)) if reply.manifest.id == lib.manifest.id && reply.manifest.version < lib.manifest.version => Ok(lib),
-            (Err(e), Some(lib)) => {
+            // A usage inventory fetched during the form's refresh cannot stand in for
+            // an empty or failed answer to the form's unconditional fetch.
+            (Err(e), Some(lib)) if !self.live.library_fetching.contains(link) => {
                 log::info!("team library {}: {e}; the last version fetched stays in use", shown_path(link));
                 Ok(lib)
+            }
+            (Err(e), _) if is_empty => {
+                self.libraries.insert_not_published(link);
+                Err(e)
             }
             (result, _) => {
                 self.libraries.insert(link, result.clone());

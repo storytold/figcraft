@@ -18,6 +18,7 @@ fn names_split_into_folders() {
     for n in ["Color 1", "Color 2"] {
         d.styles.push(Style {
             id: n.into(),
+            guid: Default::default(),
             name: n.into(),
             description: String::new(),
             kind: StyleKind::Paint { paints: vec![] },
@@ -297,6 +298,7 @@ fn the_style_list_opened_after_a_short_one_shows_every_style_it_fits() {
 fn local_style_drops_move_into_the_folder_above() {
     let st = |id: &str, name: &str| Style {
         id: id.into(),
+        guid: Default::default(),
         name: name.into(),
         description: String::new(),
         kind: StyleKind::Paint { paints: vec![] },
@@ -525,6 +527,7 @@ fn renaming_a_folder_in_one_style_type_leaves_the_same_folder_of_another_type() 
 fn a_new_folder_refuses_a_folder_the_list_shows_or_a_path_the_move_would_cut() {
     let style = |id: &str, name: &str| Style {
         id: id.into(),
+        guid: Default::default(),
         name: name.into(),
         description: String::new(),
         kind: StyleKind::Text { style: TextStyle::default(), paragraph: Default::default() },
@@ -562,6 +565,7 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
     let doc = Document::new("d");
     let style = Style {
         id: "S".into(),
+        guid: Default::default(),
         name: "S".into(),
         description: String::new(),
         kind: StyleKind::Text { style: def.clone(), paragraph: Default::default() },

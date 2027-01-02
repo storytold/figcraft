@@ -640,3 +640,55 @@ fn many_small_layers_and_long_text_mirrors_reopen_after_save() {
     // The layers have no page, so validation drops them afterwards; what matters is that it opens.
     from_json(std::str::from_utf8(&json).unwrap()).expect("a saved document reopens");
 }
+
+#[test]
+fn compact_preserves_publish_excluded_metadata() {
+    let base = build_component_instances_doc(1, 2, 4);
+    assert_eq!(base.libraries.publish_excluded, None);
+    let mut raw = Vec::new();
+    write_json(&base, &mut raw).unwrap();
+    let text = std::str::from_utf8(&raw).unwrap();
+    assert!(text.contains("\"mirror\":true"), "fixture uses the compact encoder");
+    let (back_none, _) = from_json(text).unwrap();
+    assert_eq!(back_none.libraries.publish_excluded, None);
+
+    for excluded in [
+        figcraft_doc::PublishExcluded::default(),
+        figcraft_doc::PublishExcluded {
+            components: std::collections::BTreeSet::from([figcraft_doc::NodeId(9)]),
+            component_guids: std::collections::BTreeMap::from([(figcraft_doc::NodeId(9), figcraft_doc::NodeGuid::fresh())]),
+            styles: std::collections::BTreeSet::from(["S:2".to_string()]),
+            style_guids: std::collections::BTreeMap::from([("S:2".to_string(), figcraft_doc::NodeGuid::fresh())]),
+            collections: std::collections::BTreeSet::from(["VariableCollectionId:2".to_string()]),
+            collection_guids: std::collections::BTreeMap::from([("VariableCollectionId:2".to_string(), figcraft_doc::NodeGuid::fresh())]),
+        },
+    ] {
+        let mut doc = base.clone();
+        let sg = figcraft_doc::NodeGuid::fresh();
+        let cg = figcraft_doc::NodeGuid::fresh();
+        doc.libraries_mut().publish_excluded = Some(excluded.clone());
+        doc.styles.push(figcraft_doc::Style {
+            id: "S:1".to_string(),
+            guid: sg,
+            name: "Primary".to_string(),
+            description: String::new(),
+            kind: figcraft_doc::StyleKind::Paint { paints: Vec::new() },
+            bound: Default::default(),
+        });
+        doc.variables.collections.push(figcraft_doc::Collection {
+            id: "VariableCollectionId:1".to_string(),
+            guid: cg,
+            name: "Tokens".to_string(),
+            modes: Vec::new(),
+            extends: None,
+        });
+        let mut out = Vec::new();
+        write_json(&doc, &mut out).unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("\"mirror\":true"));
+        let (back, _) = from_json(text).unwrap();
+        assert_eq!(back.libraries.publish_excluded, Some(excluded));
+        assert_eq!(back.style("S:1").map(|s| s.guid), Some(sg));
+        assert_eq!(back.variables.collection_by_id("VariableCollectionId:1").map(|c| c.guid), Some(cg));
+    }
+}

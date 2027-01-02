@@ -11,6 +11,7 @@ const C3: u64 = 3 << 32;
 fn style(id: &str) -> Style {
     Style {
         id: id.into(),
+        guid: Default::default(),
         name: format!("Style {id}"),
         description: String::new(),
         kind: StyleKind::Paint { paints: Vec::new() },
@@ -34,7 +35,13 @@ fn comment(id: u64, page: NodeId) -> Comment {
 }
 
 fn collection(id: &str, modes: &[&str]) -> Collection {
-    Collection { id: id.into(), name: id.into(), modes: modes.iter().map(|m| Mode { id: (*m).into(), name: (*m).into() }).collect(), extends: None }
+    Collection {
+        id: id.into(),
+        guid: Default::default(),
+        name: id.into(),
+        modes: modes.iter().map(|m| Mode { id: (*m).into(), name: (*m).into() }).collect(),
+        extends: None,
+    }
 }
 
 #[test]

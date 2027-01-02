@@ -170,6 +170,7 @@ fn kind_changes_and_transforms_round_trip() {
 fn style(id: &str) -> Style {
     Style {
         id: id.into(),
+        guid: Default::default(),
         name: format!("S {id}"),
         description: String::new(),
         kind: StyleKind::Paint { paints: vec![Paint::solid(Color::BLACK)] },

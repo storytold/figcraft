@@ -214,7 +214,7 @@ impl Ctx<'_> {
         }
         let name = text(c, "name").filter(|s| !s.trim().is_empty()).map_or("Collection", clip_str).to_string();
         self.var_modes.insert(id.clone(), modes.iter().map(|m| m.id.clone()).collect());
-        self.doc.variables.collections.push(Collection { id, name, modes, extends: None });
+        self.doc.variables.collections.push(Collection { id, guid: Default::default(), name, modes, extends: None });
     }
 
     fn variable(&mut self, key: &str, v: &Value) -> Option<Variable> {

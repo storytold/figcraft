@@ -49,6 +49,7 @@ fn fixture() -> Document {
     let cid = d.new_collection_id();
     d.variables.collections.push(Collection {
         id: cid.clone(),
+        guid: Default::default(),
         name: "Theme".into(),
         modes: vec![Mode { id: format!("{cid}/light"), name: "Light".into() }, Mode { id: format!("{cid}/dark"), name: "Dark".into() }],
         extends: None,

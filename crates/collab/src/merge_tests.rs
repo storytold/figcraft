@@ -30,6 +30,7 @@ fn files() -> Files {
 fn style(id: &str, c: Color) -> Style {
     Style {
         id: id.into(),
+        guid: Default::default(),
         name: format!("Style {id}"),
         description: String::new(),
         kind: StyleKind::Paint { paints: vec![Paint::solid(c)] },

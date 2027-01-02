@@ -313,6 +313,7 @@ fn variables_resolve_stored_ids_never_by_name() {
     let mut v = Variables::default();
     v.collections.push(Collection {
         id: "c1".into(),
+        guid: Default::default(),
         name: "Theme".into(),
         modes: vec![Mode { id: "m".into(), name: "Mode 1".into() }],
         extends: None,
@@ -339,7 +340,8 @@ fn variables_resolve_stored_ids_never_by_name() {
 #[test]
 fn collections_and_modes_resolve_stored_ids_never_by_name() {
     let mut v = Variables::default();
-    let coll = |id: &str, name: &str, modes: Vec<Mode>| Collection { id: id.into(), name: name.into(), modes, extends: None };
+    let coll =
+        |id: &str, name: &str, modes: Vec<Mode>| Collection { id: id.into(), guid: Default::default(), name: name.into(), modes, extends: None };
     let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
     v.collections.push(coll("c1", "c2", vec![mode("m1", "m2")]));
     v.collections.push(coll("c2", "Theme", vec![mode("m2", "Dark"), mode("m3", "m9")]));
@@ -1141,6 +1143,7 @@ fn vars_with_colours(cols: &[(&str, VariableValue, VariableValue)]) -> Variables
     let mut v = Variables::default();
     v.collections.push(Collection {
         id: "c1".into(),
+        guid: Default::default(),
         name: "C".into(),
         modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
         extends: None,

@@ -35,6 +35,7 @@ fn lists_families_of_layers_ranges_styles_and_variables_once_each() {
     let doc = s.doc_mut().unwrap();
     doc.styles.push(Style {
         id: "S:1".into(),
+        guid: Default::default(),
         name: "Heading".into(),
         description: String::new(),
         kind: StyleKind::Text {
@@ -767,6 +768,7 @@ fn families_leave_out_fonts_the_text_does_not_draw_in() {
     let bound = text(&mut s, "FigCraft Unbound");
     s.doc_mut().unwrap().styles.push(Style {
         id: "S:1".into(),
+        guid: Default::default(),
         name: "Unused".into(),
         description: String::new(),
         kind: StyleKind::Text {

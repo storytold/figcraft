@@ -52,6 +52,10 @@ impl StyleKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Style {
     pub id: StyleId,
+    /// Stable generation token for this style instance so deleting and recreating a style that
+    /// reuses the same id is recognized as a brand-new asset.
+    #[serde(default, skip_serializing_if = "crate::NodeGuid::is_zero")]
+    pub guid: crate::NodeGuid,
     /// Slash-separated name: "Brand/Primary".
     pub name: String,
     #[serde(default)]
@@ -234,6 +238,10 @@ pub struct Mode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Collection {
     pub id: CollectionId,
+    /// Stable generation token for this collection instance so deleting and recreating a
+    /// collection that reuses the same id is recognized as a brand-new asset.
+    #[serde(default, skip_serializing_if = "crate::NodeGuid::is_zero")]
+    pub guid: crate::NodeGuid,
     pub name: String,
     pub modes: Vec<Mode>,
     /// An extended collection: the collection (a library copy) it extends. It has that

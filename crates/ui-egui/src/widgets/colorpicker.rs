@@ -3293,6 +3293,7 @@ mod tests {
             let id = format!("{key}-{i}");
             doc.styles.push(figcraft_doc::Style {
                 id: id.clone(),
+                guid: Default::default(),
                 name: id.clone(),
                 description: String::new(),
                 kind: figcraft_doc::StyleKind::Paint { paints },

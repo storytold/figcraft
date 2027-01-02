@@ -2310,20 +2310,27 @@ pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
 
 fn checkbox_tri_in(ui: &mut Ui, id: Option<Id>, state: Option<bool>, label: &str) -> bool {
     let t = Tokens::get(ui.ctx());
+    let enabled = ui.is_enabled();
     let (auto_id, rect) = ui.allocate_space(vec2(ui.available_width().min(200.0), FIELD_H));
-    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), if enabled { Sense::click() } else { Sense::hover() });
     a11y::checkbox_tri(&resp, label, state);
+    if !enabled {
+        a11y::disabled(&resp);
+    }
     let rtl = rtl(ui);
     let b = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x, rect.center().y - 7.0), vec2(14.0, 14.0)));
     if state != Some(false) {
-        crate::theme::accent_box(ui.painter(), &t, b, CornerRadius::same(3), t.accent);
-        icons::paint(ui.painter(), b.shrink(1.5), if state.is_some() { Icon::Check } else { Icon::Minus }, t.accent_on);
+        let fill = if enabled { t.accent } else { t.field };
+        let mark = if enabled { t.accent_on } else { t.text_tertiary };
+        crate::theme::accent_box(ui.painter(), &t, b, CornerRadius::same(3), fill);
+        icons::paint(ui.painter(), b.shrink(1.5), if state.is_some() { Icon::Check } else { Icon::Minus }, mark);
     } else {
-        ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
+        let border = if enabled { t.border_strong } else { t.border };
+        ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, border), StrokeKind::Inside);
     }
     let (x, align) = if rtl { (b.min.x - 8.0, Align2::RIGHT_CENTER) } else { (b.max.x + 8.0, Align2::LEFT_CENTER) };
-    ui.painter().text(pos2(x, rect.center().y), align, label, regular(11.0), t.text);
-    resp.clicked()
+    ui.painter().text(pos2(x, rect.center().y), align, label, regular(11.0), if enabled { t.text } else { t.text_tertiary });
+    enabled && resp.clicked()
 }
 
 /// A radio button with label; returns whether it was clicked.

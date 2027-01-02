@@ -462,7 +462,7 @@ fn assets_panel_lists_files_and_drops_by_the_documented_rules() {
     let first = crate::library::publish(s.doc().unwrap(), None, &crate::library::default_selection(s.doc().unwrap(), None), None, 1).unwrap();
     for (n, offered, why) in rows {
         ex(&mut s, "object.rename", json!({"ids": [badge], "name": n}));
-        let sel = crate::library::default_selection(s.doc().unwrap(), Some(&first.manifest));
+        let sel = crate::library::default_selection(s.doc().unwrap(), Some(&first));
         assert_eq!(sel.components.contains(&badge), offered, "{why}");
     }
     // Dropping an asset: into the frame under the pointer, into an auto layout flow by position.

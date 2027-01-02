@@ -199,6 +199,7 @@ fn foundations(doc: &mut Document) -> (CollectionId, ModeId, ModeId) {
     let (coll, light, dark) = ("ds:theme".to_string(), "ds:light".to_string(), "ds:dark".to_string());
     doc.variables.collections.push(Collection {
         id: coll.clone(),
+        guid: Default::default(),
         name: "Theme".into(),
         modes: vec![Mode { id: light.clone(), name: "Light".into() }, Mode { id: dark.clone(), name: "Dark".into() }],
         extends: None,
@@ -223,6 +224,7 @@ fn foundations(doc: &mut Document) -> (CollectionId, ModeId, ModeId) {
     for (name, hex) in [("Brand/Primary", 0x0D99FFu32), ("Brand/Accent", 0x9747FF), ("Text/Primary", 0x1E1E1E), ("Text/Secondary", 0x757575)] {
         doc.styles.push(Style {
             id: format!("ds:paint:{name}"),
+            guid: Default::default(),
             name: name.into(),
             description: String::new(),
             kind: StyleKind::Paint { paints: vec![Paint::solid(rgb(hex))] },
@@ -240,6 +242,7 @@ fn foundations(doc: &mut Document) -> (CollectionId, ModeId, ModeId) {
         let style = TextStyle { font_size: size, font_style: weight.into(), ..TextStyle::default() };
         doc.styles.push(Style {
             id: format!("ds:text:{name}"),
+            guid: Default::default(),
             name: name.into(),
             description: String::new(),
             kind: StyleKind::Text { style, paragraph: Default::default() },

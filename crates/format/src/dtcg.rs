@@ -257,7 +257,7 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
         }
         let id = format!("c{}", vars.collections.len());
         let modes = names.into_iter().enumerate().map(|(i, name)| Mode { id: format!("{id}:{i}"), name }).collect();
-        vars.collections.push(Collection { id, name: name.to_string(), modes, extends: None });
+        vars.collections.push(Collection { id, guid: Default::default(), name: name.to_string(), modes, extends: None });
         vars.collections.len() - 1
     };
     let mut loose = None;

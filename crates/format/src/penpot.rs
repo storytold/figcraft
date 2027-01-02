@@ -1480,6 +1480,7 @@ fn import_document_colors(z: &mut PenpotArchive<'_>, base: &str, doc: &mut Docum
                     };
                     doc.styles.push(Style {
                         id: format!("penpot:color:{base}:{id}"),
+                        guid: Default::default(),
                         name: full_name.chars().take(256).collect(),
                         description: "Imported from Penpot color library".into(),
                         kind: StyleKind::Paint { paints: vec![Paint::solid(color)] },
@@ -1544,6 +1545,7 @@ fn import_typography_styles(
         let style = text_style(&value, &TextStyle::default());
         doc.styles.push(Style {
             id: format!("penpot:text:{base}:{id}"),
+            guid: Default::default(),
             name: name.chars().take(256).collect(),
             description: "Imported from Penpot typography library".into(),
             kind: StyleKind::Text { style, paragraph: Default::default() },
@@ -1663,6 +1665,7 @@ fn import_composite_token_styles(source: &Value, base: &str, doc: &mut Document,
             if let Some(kind) = composite_token_style(token) {
                 doc.styles.push(Style {
                     id: format!("penpot:token-style:{base}:{set_name}:{name}"),
+                    guid: Default::default(),
                     name: format!("Penpot tokens/{set_name}/{name}").chars().take(256).collect(),
                     description: "Imported from a literal compound Penpot token; theme aliases remain source metadata".into(),
                     kind,
@@ -2339,6 +2342,7 @@ fn import_themed_tokens(
         }
         doc.variables.collections.push(Collection {
             id: id.clone(),
+            guid: Default::default(),
             name: name.clone(),
             modes: modes.iter().map(|(mode, name, _)| Mode { id: mode.clone(), name: name.clone() }).collect(),
             extends: None,
@@ -2463,6 +2467,7 @@ fn import_token_variables(
         if converted > 0 {
             doc.variables.collections.push(Collection {
                 id: collection_id,
+                guid: Default::default(),
                 name: format!("Penpot/{set_name}"),
                 modes: vec![Mode { id: mode_id, name: "Default".into() }],
                 extends: None,
