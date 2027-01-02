@@ -505,10 +505,10 @@ impl eframe::App for WebShell {
         {
             bridge.shown(self.fig.ui.present.as_ref());
         }
-        // The fonts on this computer that text asked for this frame are read; once one is in,
-        // auto-sizing text measured in a fallback fits it.
+        // The fonts on this computer that text asked for this frame are read; once none is still
+        // coming, auto-sizing text measured in a fallback fits them, in files opened meanwhile too.
         crate::local_fonts::load_wanted(ui.ctx());
-        if crate::local_fonts::take_loaded() {
+        if !crate::local_fonts::coming() && crate::local_fonts::take_loaded() {
             self.to_refit = self.fig.session.docs.iter().map(|d| d.uid).collect();
         }
         if !crate::local_fonts::coming()
