@@ -58,6 +58,9 @@ fn present_options_ask_the_ui_and_check_their_values() {
     s.execute("proto.presentOptions", &json!({"scale": "fitWidth", "deviceFrame": false})).unwrap();
     let r = s.ui_requests.last().unwrap();
     assert_eq!((r.kind.as_str(), &r.data), ("present.options", &json!({"scale": "fitWidth", "deviceFrame": false})));
+    s.execute("proto.presentOptions", &json!({"laserPointer": true})).unwrap();
+    assert_eq!(s.ui_requests.last().unwrap().data, json!({"laserPointer": true}));
+    assert!(s.execute("proto.presentOptions", &json!({"laserPointer": "yes"})).is_err());
     for scale in crate::cmd::proto::PRESENT_SCALES {
         s.execute("proto.presentOptions", &json!({"scale": scale})).unwrap();
     }

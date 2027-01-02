@@ -2110,14 +2110,16 @@ in the editor (an axis it hugs keeps hugging its content); the file's frames don
 off by default, has the editor select and show each screen the prototype reaches; `window: true`, or
 the pane's pop-out button, shows it in an OS window of its own that can go on another screen;
 closing that window puts it back over the canvas; the browser build keeps it in the page); `proto.closePreview` closes
-it. `proto.presentOptions {scale?, deviceFrame?, hotspotHints?, inspect?, hideUi?}` sets how the
+it. `proto.presentOptions {scale?, deviceFrame?, hotspotHints?, laserPointer?, inspect?, hideUi?}` sets how the
 full-window presenter sizes the prototype (`fit` scales it down to fit, `fitWidth` fills the width,
 `fill` covers the window, `actual` shows it at 100%; what overflows pans), whether it draws the
 device, whether a click where nothing reacts briefly flashes the screen's hotspots (the layers with
 interactions, on by default; also in the presenter's Options menu) and whether its Inspect panel
 shows the size, colours and typography of the layer under the pointer (also the Inspect button in
 its bar); the options are kept for later presentations (in the presenter Z cycles them and R
-restarts). An Open link to an `http` or `https` address first shows a notice that the link leaves
+restarts). Set `laserPointer: true` or choose Options → Laser pointer to show a ring around
+the pointer on the presented screen. It starts off, stays local and leaves clicks and drags
+with the prototype. An Open link to an `http` or `https` address first shows a notice that the link leaves
 the prototype, with Open link, Cancel and "Don't show this again" (an `openUrl` action with
 `openInNewTab: false` then opens in the web build's own tab, leaving the prototype; the desktop app
 opens the browser either way); `proto.linkNotice {show?}`
