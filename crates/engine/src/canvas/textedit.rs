@@ -169,8 +169,10 @@ pub fn end(s: &mut Session) -> Result<()> {
         return Ok(());
     }
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
+    // So does a table cell's text, which Tab moves through.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
-    let empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    let in_cell = s.doc().ok().and_then(|d| crate::board_table::cell_of_text(d, te.id)).is_some();
+    let empty = owner.is_none() && !in_cell && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
     // The file with the text, once it is taken away.
     let mut was = None;
     if empty {
@@ -675,7 +677,8 @@ pub fn list_indent(s: &mut Session, out: bool) -> Result<bool> {
 }
 
 /// Whether Tab in text layer `id` moves between text layers: not in a board object's text (a
-/// sticky's note, a table cell, a code block) or a widget's field, where it types as before.
+/// sticky's note, a code block) or a widget's field, where it types as before (in a table cell it
+/// moves between cells: [`crate::board_table::tab_cell`]).
 fn tabs_between_texts(doc: &Document, id: NodeId) -> bool {
     !in_board_object(doc, id) && crate::widgets::field_of(doc, id).is_none()
 }
@@ -838,7 +841,8 @@ fn word_right(chars: &[char], mut i: usize) -> usize {
 
 /// A named key: Backspace, Delete, Left, Right, Up, Down, Home, End, Enter, Tab, Escape, SelectAll.
 /// Tab and Shift+Tab outside a list, a code block, a board object and a widget's field edit the
-/// next or previous text layer ([`tab_to_next_text`]).
+/// next or previous text layer ([`tab_to_next_text`]); in a board table cell the next or previous
+/// cell ([`crate::board_table::tab_cell`]).
 /// `word` moves or deletes by word, `line` to the line's ends (Up/Down, Home/End: the text's ends);
 /// [`crate::keymap::text_motion`] gives them for the platform's keys. `ArrowLeft` etc. also work.
 pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> Result<()> {
@@ -847,6 +851,11 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
     let t = text_of(s, te.id)?;
     let chars: Vec<char> = t.characters.chars().collect();
     let n = chars.len();
+    // In a board table cell Tab and Shift+Tab type in the next and previous cell, also from a
+    // list (a list's Tab nests it everywhere else).
+    if key == "Tab" && !word && !line && crate::board_table::tab_cell(s, te.id, shift)? {
+        return Ok(());
+    }
     // In a single-line widget field, Enter ends the edit and hands the value to the widget.
     if key == "Enter" && field_settings(s).is_some_and(|(o, _)| o.single_line) {
         return end(s);
