@@ -5,7 +5,6 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PackagingRoot 'nightly.ps1') -FunctionsOnly
-$sign = Join-Path $PackagingRoot 'sign.ps1'
 $names = @('WINDOWS_CERTIFICATE','WINDOWS_CERTIFICATE_PASSWORD','AZURE_TENANT_ID','AZURE_CLIENT_ID','AZURE_CLIENT_SECRET','AZURE_SIGNING_ENDPOINT','AZURE_SIGNING_ACCOUNT','AZURE_CERT_PROFILE')
 function Clear-SigningFixtures { foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $null) } }
 function Assert-Policy([bool] $Value, [string] $Message) { if (-not $Value) { throw $Message } }
@@ -54,36 +53,6 @@ try {
   Assert-Policy ($global:SigningFixtureCargoCalls -eq 1) 'clean compilation did not reach the mocked compiler boundary'
   Assert-Policy (-not (Test-Path (Join-Path $root 'dist'))) 'mocked compilation produced an artifact'
   Write-Output 'PASS: secret-free-build-reaches-only-mocked-boundary'
-
-  Clear-SigningFixtures
-  Invoke-Refusal { & $sign -Required -CheckOnly } 'Nightly signing is required'
-  $env:AZURE_CLIENT_SECRET = 'generated-partial-fixture'
-  Invoke-Refusal { & $sign -Required -CheckOnly } 'Nightly signing is required'
-  Write-Output 'PASS: required-signer-refuses-missing-and-partial-configuration'
-
-  Clear-SigningFixtures
-  $env:WINDOWS_CERTIFICATE = 'generated-presence-fixture-not-a-certificate'
-  & $sign -Required -CheckOnly
-  Clear-SigningFixtures
-  foreach ($name in $names | Where-Object { $_.StartsWith('AZURE_') }) { [Environment]::SetEnvironmentVariable($name, 'generated-presence-fixture') }
-  & $sign -Required -CheckOnly
-  Clear-SigningFixtures
-  Write-Output 'PASS: supported-configuration-presence-without-signing'
-
-  # Load the policy function without signing. These objects are not crypto evidence.
-  . $sign -CheckOnly
-  foreach ($value in @($null, [pscustomobject]@{Status='NotSigned';SignerCertificate='fixture'}, [pscustomobject]@{Status='HashMismatch';SignerCertificate='fixture'}, [pscustomobject]@{Status='Valid';SignerCertificate=$null})) {
-    Invoke-Refusal { Assert-AuthenticodeSignature $value } 'valid Authenticode signature'
-  }
-  Assert-AuthenticodeSignature ([pscustomobject]@{Status='Valid';SignerCertificate='generated-public-certificate-placeholder'})
-  Write-Output 'PASS: required-signature-policy-rejects-invalid-or-missing-signer'
-
-  $file = Join-Path $root 'owned-sentinel.exe'
-  [IO.File]::WriteAllText($file, 'generated sentinel, not a real executable')
-  $before = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-  & $sign -Files $file
-  Assert-Policy ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ceq $before) 'optional stable policy changed unsigned bytes'
-  Write-Output 'PASS: stable-optional-policy-preserves-owned-bytes'
 } finally {
   Clear-SigningFixtures
   Remove-Item -LiteralPath $root -Recurse -Force

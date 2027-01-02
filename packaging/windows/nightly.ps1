@@ -75,7 +75,10 @@ if ($SkipBuild) { throw 'nightly-v1 forbids -SkipBuild; the executable flavor mu
 if ($Target -ne 'x86_64-pc-windows-msvc') { throw 'nightly-v1 target must be x86_64-pc-windows-msvc' }
 if (-not $BuildOnly) { throw 'Nightly compilation requires -BuildOnly; final archives are produced in the separate trusted signing job' }
 # No key values may enter compilation. This produces an internal intermediate, not a feed artifact.
-& (Join-Path $PSScriptRoot 'sign.ps1') -CheckBuildEnvironment
+$signingNames = 'WINDOWS_CERTIFICATE', 'WINDOWS_CERTIFICATE_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_CERT_PROFILE'
+if ($signingNames | Where-Object { [Environment]::GetEnvironmentVariable($_) }) {
+  throw 'Compilation must not receive signing credentials; use a separate trusted signing step'
+}
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Source = Get-NightlySourceState $Root
 Assert-NightlySource $Version $env:FIGCRAFT_BUILD_SHA $env:FIGCRAFT_BUILD_DATE $Source.Head $Source.Status
@@ -115,7 +118,7 @@ $Stage = Join-Path $TargetDir 'windows-package\nightly-v1-x86_64'
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item -LiteralPath $Exe -Destination (Join-Path $Stage 'figcraft.exe')
-# Signing happens only in the separate trusted step, using sign.ps1 -Required.
+# Signing happens only in the separate trusted step, with the shared craft-common-actions script.
 # The intermediate's filename cannot satisfy the feed-ready archive contract.
 Copy-NightlyNotices $Root $env:CRAFT_FONTS_DIR $Stage
 if ((Get-ChildItem -LiteralPath $Stage -Filter '*.exe').Count -ne 1 -or (Test-Path (Join-Path $Stage 'portable'))) {
