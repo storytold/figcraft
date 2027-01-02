@@ -26,6 +26,7 @@ pub(crate) enum Warn {
     MaskApprox,
     MaskOmitted,
     TooLarge,
+    ElementLimit,
     NothingDrawn,
 }
 
@@ -55,6 +56,7 @@ impl Warn {
             Warn::MaskApprox => "alpha and luminance masks clip to the mask's outline",
             Warn::MaskOmitted => "layers under alpha or luminance masks were left out (exact mode)",
             Warn::TooLarge => "shapes with coordinates beyond ±10,000,000 were left out",
+            Warn::ElementLimit => "shapes exceeding the export limit of 8,000,000 path elements were left out",
             Warn::NothingDrawn => "nothing in it could be drawn: the drawable is empty",
         }
     }
