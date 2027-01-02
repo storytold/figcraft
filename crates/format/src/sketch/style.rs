@@ -341,10 +341,15 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
         match b.get("type").and_then(Value::as_i64).unwrap_or(0) {
             0 => out.push(json!({"type": "LAYER_BLUR", "visible": true, "radius": deviation})),
             3 => out.push(background_blur(b, deviation)),
+            // Sketch's glass frosts as its blurs do, splits colours only by its chromatic
+            // aberration and has a light rim only where the file turns its lighting on (kits
+            // draw theirs with shadows).
             4 => out.push(json!({
                 "type": "GLASS",
                 "visible": true,
-                "radius": radius,
+                "radius": deviation,
+                "lightIntensity": glass_light(b),
+                "dispersion": num(b, "chromaticAberrationMultiplier").unwrap_or(0.0).clamp(0.0, 1.0),
                 "refraction": num(b, "distortion").unwrap_or(0.5).clamp(0.0, 1.0),
                 "depth": num(b, "depth").unwrap_or(0.5).clamp(0.0, 1.0),
             })),
@@ -358,6 +363,12 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
     }
     out.truncate(MAX_LIST);
     out
+}
+
+/// How bright the light rim of glass `b` is: FigCraft's usual one where the file turns the lighting on
+/// (`skipLightingEffects` is there and false), else none.
+fn glass_light(b: &Value) -> f64 {
+    if b.get("skipLightingEffects").and_then(Value::as_bool) == Some(false) { figcraft_doc::Glass::default().light_intensity } else { 0.0 }
 }
 
 /// A background blur; a progressive one (`isProgressive`) ramps along its gradient, whose stops'
