@@ -135,3 +135,16 @@ fn node_set_export_settings_keep_the_output_intent() {
     s.execute("node.set", &json!({"ids": [f], "props": {"exports": [{"format": "pdf", "print": {"cmyk": true}}]}})).unwrap();
     assert!(print(&s).cmyk && !print(&s).output_intent);
 }
+
+#[test]
+fn pdf_results_carry_the_warnings_of_the_export() {
+    // Every path that writes a PDF gives a list, empty when the export drew everything; an
+    // export past a work limit fills it (the PDF writer's own tests force that).
+    let (mut s, f) = session();
+    assert_eq!(s.execute("file.export", &json!({"ids": [f], "format": "pdf"})).unwrap()["warnings"], json!([]));
+    assert_eq!(s.execute("file.exportFramesPdf", &json!({})).unwrap()["warnings"], json!([]));
+    s.execute("export.add", &json!({"ids": [f], "setting": {"format": "pdf"}})).unwrap();
+    assert_eq!(s.execute("file.exportLayers", &json!({"ids": [f]})).unwrap()["files"][0]["warnings"], json!([]));
+    // A PNG has none to give.
+    assert!(s.execute("file.export", &json!({"ids": [f], "format": "png"})).unwrap().get("warnings").is_none());
+}

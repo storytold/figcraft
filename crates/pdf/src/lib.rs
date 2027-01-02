@@ -119,8 +119,15 @@ pub fn export_nodes_pdf(doc: &Document, ids: &[NodeId]) -> Result<Vec<u8>, PdfEr
 }
 
 /// One page per group of ids. For print, a page of one frame is trimmed to the frame's box (its
-/// shadows and outside strokes go into the bleed).
+/// shadows and outside strokes go into the bleed). Past a work limit of the export the file is
+/// still written with a cruder drawing; [`export_groups_noted`] says so.
 pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_groups_noted(doc, groups, opts).map(|(bytes, _)| bytes)
+}
+
+/// [`export_groups`] and a note for each kind of content the export left out or drew more simply
+/// because it spent a work limit (empty when it drew everything as the canvas does).
+pub fn export_groups_noted(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) -> Result<(Vec<u8>, Vec<String>), PdfError> {
     // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
     let applied = doc.with_repeats_applied(&groups.concat()).map_err(|e| PdfError::Repeats(e.to_string()))?;
     let doc = &*applied;
@@ -170,13 +177,11 @@ pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) 
             r => r,
         }
     });
-    if work.backdrop_left_out.get() {
-        log::warn!("PDF export: backdrop effects and plus-darker blends past the export's render budget were left out or drawn more simply");
+    let notes = work.notes(tiles_left_out);
+    for note in &notes {
+        log::warn!("PDF export: {note}");
     }
-    if work.patterns_left_out.get() || tiles_left_out {
-        log::warn!("PDF export: pattern fills past the export's pattern budget were left out or drawn coarser");
-    }
-    out
+    out.map(|bytes| (bytes, notes))
 }
 
 /// Longest hyperlink kept (bytes).
@@ -210,6 +215,24 @@ struct ExportWork {
     patterns: std::rc::Rc<std::cell::Cell<u64>>,
     backdrop_left_out: std::rc::Rc<std::cell::Cell<bool>>,
     patterns_left_out: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl ExportWork {
+    /// A note for each kind of content an allowance that ran out left out or drew more simply;
+    /// `tiles_left_out`: the renderer's pattern tiles did.
+    fn notes(&self, tiles_left_out: bool) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.backdrop_left_out.get() {
+            notes.push(
+                "Background blur, glass or Plus darker on some layers went past the export's render limit: the blur or glass was left out, and Plus darker drawn as a plain layer"
+                    .to_string(),
+            );
+        }
+        if self.patterns_left_out.get() || tiles_left_out {
+            notes.push("Some pattern fills went past the export's pattern limit and were left out or drawn coarser".to_string());
+        }
+        notes
+    }
 }
 
 fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions, work: &ExportWork) -> Result<Vec<u8>, PdfError> {
