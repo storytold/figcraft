@@ -566,10 +566,11 @@ fn sized_own(n: &Node) -> bool {
 }
 
 /// Rebuild every instance of `comps` (and of the components that hold those instances, and so on
-/// outwards), each outermost instance once, inner components first.
-pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, before: Option<&Document>) {
+/// outwards), each outermost instance once, inner components first. Returns how many layers the
+/// rebuilt instances hold afterwards.
+pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, before: Option<&Document>) -> usize {
     if comps.is_empty() {
-        return;
+        return 0;
     }
     // Outermost instances by the components their layers instantiate.
     let mut roots_of: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
@@ -607,9 +608,12 @@ pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, be
     // Instances inside components by level, then the rest (each once).
     let mut order: Vec<(usize, NodeId)> = outer.iter().map(|(r, o)| (o.and_then(|x| level.get(&x).copied()).unwrap_or(usize::MAX), *r)).collect();
     order.sort();
+    let mut layers = 0usize;
     for (_, r) in order {
         if doc.contains(r) {
             sync_instance_from(doc, r, before);
+            layers = layers.saturating_add(doc.subtree(r).len());
         }
     }
+    layers
 }

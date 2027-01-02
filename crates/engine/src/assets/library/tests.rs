@@ -623,6 +623,53 @@ fn pruning_keeps_a_copy_used_from_inside_a_root_that_stays() {
     assert_eq!(doc.libraries.components.iter().map(|r| r.root).collect::<Vec<_>>(), [copy]);
 }
 
+/// Unused copies side by side under the store go together, a chain of them (each used only by the
+/// one before) included; one still used from a page stays, with the copies it uses.
+#[test]
+fn pruning_removes_a_chain_of_sibling_copies_and_keeps_the_used_ones() {
+    let mut doc = Document::new("x");
+    let page = doc.pages[0];
+    let store = doc.ensure_library_store();
+    let kind = || NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let copies: Vec<NodeId> = (0..20).map(|i| doc.create(store, kind(), &format!("C{i}"), 0.0, 0.0, 40.0, 20.0).unwrap()).collect();
+    // C0 uses C1, C1 uses C2, and so on; C10 onwards is used from the page as well.
+    for pair in copies.windows(2) {
+        doc.create(pair[0], NodeKind::Instance { component: pair[1], props: Default::default() }, "Next", 0.0, 0.0, 40.0, 20.0).unwrap();
+    }
+    let used_from_page =
+        doc.create(page, NodeKind::Instance { component: copies[10], props: Default::default() }, "Use", 0.0, 0.0, 40.0, 20.0).unwrap();
+    let records = copies.iter().enumerate().map(|(i, root)| ImportedComponent {
+        library: "L".into(),
+        key: NodeId(i as u64 + 1),
+        root: *root,
+        version: 1,
+        ids: BTreeMap::new(),
+        guids: BTreeMap::new(),
+    });
+    doc.libraries_mut().components.extend(records);
+    prune(&mut doc, "L").unwrap();
+    // C0..C9 are used by no one outside the chain; C10 is used from the page, and so is what it uses.
+    assert!(copies[..10].iter().all(|c| !doc.contains(*c)));
+    assert!(copies[10..].iter().all(|c| doc.contains(*c)));
+    assert!(doc.contains(used_from_page));
+    assert_eq!(doc.node(store).unwrap().children, copies[10..].to_vec());
+    assert_eq!(doc.libraries.components.iter().map(|r| r.root).collect::<Vec<_>>(), copies[10..].to_vec());
+}
+
+/// Many incoming records are sorted out by asset and by library key, the first one winning.
+#[test]
+fn many_incoming_records_are_adopted_once_per_asset_and_key() {
+    let rec = |library: &str, key: &str, local: &str| ImportedRecord { library: library.into(), key: key.into(), local: local.into(), version: 1 };
+    let theirs: Vec<ImportedRecord> =
+        (0..2_000).flat_map(|i| [rec("A", &format!("k{i}"), &format!("S:{i}")), rec("B", &format!("k{i}"), &format!("S:{i}"))]).collect();
+    let mine = [rec("A", "k0", "S:own")];
+    let adopted = new_records(&mine, &theirs, |_| true);
+    assert_eq!(adopted.len(), 2_000, "one record for each asset");
+    // A's record of the recipient's own key is skipped, so B's record of that asset is the first.
+    assert_eq!(adopted[0], rec("B", "k0", "S:0"));
+    assert!(adopted[1..].iter().all(|r| r.library == "A"));
+}
+
 /// An asset has one owner: of two incoming records naming the same copy, or the same library
 /// asset, the first is adopted.
 #[test]

@@ -1495,11 +1495,10 @@ pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
             }
         }
     }
-    for root in &gone {
-        if doc.contains(*root) && doc.is_remote(*root) {
-            doc.remove(*root)?;
-        }
-    }
+    // The copies sit side by side under the store: remove them together, so its child list is
+    // filtered once, not once per copy.
+    let removed: BTreeSet<NodeId> = gone.iter().copied().filter(|r| doc.contains(*r) && doc.is_remote(*r)).collect();
+    doc.remove_many(&removed)?;
     if !gone.is_empty() {
         doc.libraries_mut().components.retain(|r| r.library != library || !gone.contains(&r.root));
     }
@@ -1573,10 +1572,15 @@ pub struct Brought {
 /// file didn't bring, or one that another of `theirs` claims, is not adopted: a file can't claim
 /// what it didn't bring, and an asset has one owner.
 fn new_records(mine: &[ImportedRecord], theirs: &[ImportedRecord], brought: impl Fn(&str) -> bool) -> Vec<ImportedRecord> {
+    // The ids and (library, key) pairs `mine` lists, then those adopted so far: sets, so choosing
+    // among many records costs a lookup each, not a scan of everything listed.
+    let mut locals: BTreeSet<&str> = mine.iter().map(|x| x.local.as_str()).collect();
+    let mut keys: BTreeSet<(&str, &str)> = mine.iter().map(|x| (x.library.as_str(), x.key.as_str())).collect();
     let mut out: Vec<ImportedRecord> = Vec::new();
     for s in theirs {
-        let listed = |x: &ImportedRecord| (x.library == s.library && x.key == s.key) || x.local == s.local;
-        if brought(&s.local) && !mine.iter().chain(&out).any(listed) {
+        if brought(&s.local) && !locals.contains(s.local.as_str()) && !keys.contains(&(s.library.as_str(), s.key.as_str())) {
+            locals.insert(&s.local);
+            keys.insert((&s.library, &s.key));
             out.push(s.clone());
         }
     }
