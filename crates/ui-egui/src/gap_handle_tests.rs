@@ -32,6 +32,8 @@ fn scene(props: Value) -> (Ui, NodeId) {
 fn drag(u: &mut Ui, from: (f64, f64), by: (f32, f32)) {
     let p = u.app.to_screen(from.0, from.1);
     let zoom = u.app.session.ds().unwrap().view.zoom as f32;
+    // The handles are pressed where they show: let the pixels of an earlier drag arrive.
+    crate::canvas_drag_tests::settle(u);
     u.frame(vec![Event::PointerMoved(p)]);
     u.frame(vec![Event::PointerMoved(p)]);
     u.button(p, true);

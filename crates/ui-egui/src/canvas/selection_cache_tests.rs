@@ -547,3 +547,468 @@ fn resizing_a_still_displayed_corner_after_rotation_uses_only_the_drag_distance(
     assert!(held, "the displayed box stays put until the first move");
     assert!(super::displayed_handle_doc(&app).is_none());
 }
+
+/// One pass of the canvas's pink handles, as `canvas::show` runs them: the pointer's input, then
+/// the selection's overlay and the handles. Returns what they paint.
+fn handle_pass(app: &mut FigApp, ctx: &Context, at: egui::Pos2, down: Option<bool>) -> Vec<egui::Shape> {
+    let mut events = vec![egui::Event::PointerMoved(at)];
+    let button = egui::PointerButton::Primary;
+    events.extend(down.map(|pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE }));
+    let input = egui::RawInput { screen_rect: Some(app.canvas.rect), events, ..Default::default() };
+    let mut out = ctx.run_ui(input, |ui| {
+        if !crate::selection_spacing::input(app, ctx, Some(at), true, false) {
+            crate::handles::input(app, ctx, at);
+        }
+        super::follow_handle_drag(app, ctx);
+        overlays(app, ui.painter(), &Tokens::light());
+        crate::handles::draw(app, ui.painter());
+        crate::selection_spacing::draw(app, ui.painter());
+    });
+    out.textures_delta.clear();
+    crate::live_tests::flat(&out.shapes)
+}
+
+/// Dragging a pink handle edits the document ahead of the pixels: the selection's outlines and
+/// the handles stay on the layers as shown, through the release, until its pixels arrive (#4282).
+#[test]
+fn layout_handle_drags_draw_over_the_presented_frame() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    // The handle's press and drag in page units, for the gap between two of three layers, a
+    // layer's reorder ring, an auto layout frame's left padding and the gap between its items; and
+    // where the handle goes with the drag.
+    for (what, from, to, after) in [
+        ("Spacing", (65.0, 25.0), (85.0, 25.0), 75.0),
+        ("Reorder selection", (25.0, 25.0), (105.0, 25.0), 105.0),
+        ("Padding", (10.0, 45.0), (30.0, 45.0), 20.0),
+        ("Gap", (75.0, 45.0), (95.0, 45.0), 85.0),
+    ] {
+        let (mut app, ctx, ids) = setup();
+        if matches!(what, "Padding" | "Gap") {
+            let auto = json!({"layout": "horizontal", "padding": 20, "gap": 10});
+            let frame = id(app.session.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 90, "props": auto})).unwrap());
+            app.session.execute("node.reparent", &json!({"ids": ids[..2], "parent": frame})).unwrap();
+            app.session.execute("select.set", &json!({"ids": [frame]})).unwrap();
+        }
+        let present = |app: &mut FigApp| {
+            let ds = app.session.ds().unwrap();
+            let image = render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap();
+            app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+        };
+        present(&mut app);
+        let (before, after) = (app.to_screen(from.0, from.1), app.to_screen(after, from.1));
+        let (from, to) = (app.to_screen(from.0, from.1), app.to_screen(to.0, to.1));
+        handle_pass(&mut app, &ctx, from, None);
+        let still = handle_pass(&mut app, &ctx, from, Some(true));
+        assert_eq!(app.session.ds().unwrap().interaction.as_ref().map(|i| i.label.to_string()).as_deref(), Some(what));
+        let held = super::displayed_handle_doc(&app).is_some();
+        assert!(!held, "{what}: nothing changed yet");
+
+        let selection_drawn = |app: &FigApp, shapes: &[egui::Shape], doc: &figcraft_doc::Document| {
+            app.session.selection().iter().all(|id| {
+                let b = doc.world_bounds(*id).unwrap();
+                let (a, z) = (app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
+                shapes.iter().any(|s| {
+                    let r = s.visual_bounding_rect();
+                    (r.min - a).length() < 3.0 && (r.max - z).length() < 3.0
+                })
+            })
+        };
+        // The pink handle itself, by its middle.
+        let handle_at = |shapes: &[egui::Shape], at: egui::Pos2| {
+            shapes.iter().any(|s| {
+                let pink = match s {
+                    egui::Shape::LineSegment { stroke, .. } => stroke.color == crate::handles::PINK && stroke.width == 3.0,
+                    egui::Shape::Circle(c) => c.fill == crate::handles::PINK,
+                    egui::Shape::Rect(r) => r.fill == Tokens::get(&ctx).padding_grip || r.fill == crate::handles::PINK.gamma_multiply(0.3),
+                    _ => false,
+                };
+                pink && s.visual_bounding_rect().center().distance(at) < 0.6
+            })
+        };
+        let shown = app.canvas.tex_doc.clone().unwrap();
+        assert!(handle_at(&still, before), "{what}: the pressed handle shows");
+        assert!(selection_drawn(&app, &still, &shown), "{what}");
+        let check = |app: &FigApp, shapes: &[egui::Shape]| {
+            assert!(!Arc::ptr_eq(&shown, &app.session.ds().unwrap().doc), "{what}: the drag edits the document");
+            assert!(selection_drawn(app, shapes, &shown), "{what}: the outlines stay on the layers shown");
+            assert!(!handle_at(shapes, after), "{what}: the handle is not ahead of the layers");
+            assert!(Arc::ptr_eq(super::displayed_handle_doc(app).unwrap(), &shown), "{what}");
+        };
+        let moved = handle_pass(&mut app, &ctx, to, None);
+        check(&app, &moved);
+        assert!(handle_at(&moved, before), "{what}: the dragged handle stays on the layers shown");
+        let released = handle_pass(&mut app, &ctx, to, Some(false));
+        assert!(app.session.ds().unwrap().interaction.is_none(), "{what}: the release ends the drag");
+        check(&app, &released);
+        let waiting = handle_pass(&mut app, &ctx, to, None);
+        check(&app, &waiting);
+        present(&mut app);
+        assert!(super::displayed_handle_doc(&app).is_none(), "{what}: the pixels caught up");
+        let caught_up = handle_pass(&mut app, &ctx, to, None);
+        let live = app.session.doc().unwrap().clone();
+        assert!(selection_drawn(&app, &caught_up, &live), "{what}");
+    }
+}
+
+/// The crop handles too: a drag on the image in crop mode moves them with the picture shown, not
+/// ahead of it (#4282).
+#[test]
+fn a_crop_drag_draws_its_handles_over_the_presented_frame() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (crate::layers_drag_tests::Ui { mut app, .. }, _, _) = crate::crop_image_tests::setup();
+    let ctx = Context::default();
+    set_canvas_page(&ctx, Color32::WHITE);
+    app.run("image.crop", json!({}));
+    let present = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        let image = render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap();
+        app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+    };
+    // The handle on the image's top left corner, `x` page units from the layer's.
+    let handle_at = |app: &FigApp, shapes: &[egui::Shape], x: f64| {
+        let at = app.to_screen(x, 0.0);
+        let small = |r: Rect| r.center().distance(at) < 0.1 && r.width() == 8.0 && r.height() == 8.0;
+        shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if small(r.rect) && r.fill == Color32::WHITE))
+    };
+    present(&mut app);
+    let zoom = app.session.ds().unwrap().view.zoom;
+    let from = app.to_screen(100.0, 50.0);
+    let to = from + vec2((30.0 * zoom) as f32, 0.0);
+    handle_pass(&mut app, &ctx, from, None);
+    let pressed = handle_pass(&mut app, &ctx, from, Some(true));
+    assert!(handle_at(&app, &pressed, 0.0));
+    for button in [None, Some(false), None] {
+        let shapes = handle_pass(&mut app, &ctx, to, button);
+        assert!(handle_at(&app, &shapes, 0.0) && !handle_at(&app, &shapes, 30.0), "the handles wait for the picture");
+    }
+    present(&mut app);
+    let shapes = handle_pass(&mut app, &ctx, to, None);
+    assert!(handle_at(&app, &shapes, 30.0) && !handle_at(&app, &shapes, 0.0), "the picture arrived with its handles");
+}
+
+/// A handle pressed again before the pixels of its last drag arrive goes on from the values as
+/// edited: holding it still changes nothing, and moving it a little changes a little (#4282).
+#[test]
+fn a_handle_pressed_again_before_the_pixels_goes_on_from_the_edited_values() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let present = |app: &mut FigApp, ctx: &Context| {
+        let ds = app.session.ds().unwrap();
+        let image = render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap();
+        app.canvas.take_render(ctx, image, egui::TextureOptions::LINEAR);
+    };
+    let drag = |app: &mut FigApp, ctx: &Context, from: egui::Pos2, by: f32| {
+        handle_pass(app, ctx, from, None);
+        handle_pass(app, ctx, from, Some(true));
+        handle_pass(app, ctx, from + vec2(by, 0.0), None);
+        handle_pass(app, ctx, from + vec2(by, 0.0), Some(false));
+    };
+
+    // An auto layout gap dragged to nothing, which leaves no band in the edited document.
+    let (mut app, ctx, ids) = setup();
+    let auto = json!({"layout": "horizontal", "padding": 20, "gap": 10});
+    let frame = id(app.session.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 90, "props": auto})).unwrap());
+    app.session.execute("node.reparent", &json!({"ids": ids[..2], "parent": frame})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    present(&mut app, &ctx);
+    let gap = |app: &FigApp| app.session.doc().unwrap().node(frame).unwrap().layout.as_ref().unwrap().gap;
+    let zoom = app.session.ds().unwrap().view.zoom as f32;
+    let at = app.to_screen(75.0, 45.0);
+    drag(&mut app, &ctx, at, -10.0 * zoom);
+    assert_eq!(gap(&app), 0.0);
+    drag(&mut app, &ctx, at, 0.0);
+    assert_eq!(gap(&app), 0.0, "held still");
+    drag(&mut app, &ctx, at, 4.0 * zoom);
+    assert_eq!(gap(&app), 4.0);
+
+    // A reorder: a small move of the ring where it shows doesn't take the layer back.
+    let (mut app, ctx, ids) = setup();
+    present(&mut app, &ctx);
+    let x = |app: &FigApp| app.session.doc().unwrap().world_bounds(ids[0]).unwrap().x0;
+    let (at, to) = (app.to_screen(25.0, 25.0), app.to_screen(105.0, 25.0));
+    drag(&mut app, &ctx, at, to.x - at.x);
+    let moved = x(&app);
+    assert!(moved > 50.0);
+    drag(&mut app, &ctx, at, 4.0);
+    assert_eq!(x(&app), moved);
+
+    // A crop's corner, after the image moved in its layer.
+    let (crate::layers_drag_tests::Ui { mut app, .. }, layer, _) = crate::crop_image_tests::setup();
+    let ctx = Context::default();
+    set_canvas_page(&ctx, Color32::WHITE);
+    app.run("image.crop", json!({}));
+    present(&mut app, &ctx);
+    let crop = |app: &FigApp| format!("{:?}", app.session.doc().unwrap().node(layer).unwrap().fills);
+    let zoom = app.session.ds().unwrap().view.zoom as f32;
+    let middle = app.to_screen(100.0, 50.0);
+    // Shown away from the layer's own corner, whose resize handle would take the press.
+    handle_pass(&mut app, &ctx, middle, None);
+    handle_pass(&mut app, &ctx, middle, Some(true));
+    handle_pass(&mut app, &ctx, middle + vec2(30.0, 20.0) * zoom, None);
+    handle_pass(&mut app, &ctx, middle + vec2(30.0, 20.0) * zoom, Some(false));
+    present(&mut app, &ctx);
+    drag(&mut app, &ctx, middle, 30.0 * zoom);
+    let moved = crop(&app);
+    let corner = app.to_screen(30.0, 20.0);
+    handle_pass(&mut app, &ctx, corner, None);
+    handle_pass(&mut app, &ctx, corner, Some(true));
+    assert!(crate::handles::layout_or_crop_dragging(&ctx), "the crop's corner is pressed");
+    handle_pass(&mut app, &ctx, corner + vec2(0.01, 0.0), None);
+    handle_pass(&mut app, &ctx, corner, None);
+    handle_pass(&mut app, &ctx, corner, Some(false));
+    let close = |a: &str, b: &str| {
+        let numbers =
+            |s: &str| s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-'))).filter_map(|n| n.parse::<f64>().ok()).collect::<Vec<_>>();
+        let (a, b) = (numbers(a), numbers(b));
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-3)
+    };
+    assert!(close(&crop(&app), &moved), "held still: {} from {moved}", crop(&app));
+}
+
+/// Escape during a drag whose pixels are still being made: they arrive after the document went
+/// back, and the handles stay on them until the pixels of the document as restored do (#4282).
+#[test]
+fn pixels_of_a_cancelled_drag_that_arrive_late_keep_their_handles() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, _) = setup();
+    let pixels = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap()
+    };
+    let first = pixels(&app);
+    app.canvas.take_render(&ctx, first, egui::TextureOptions::LINEAR);
+    let (from, to) = (app.to_screen(65.0, 25.0), app.to_screen(85.0, 25.0));
+    handle_pass(&mut app, &ctx, from, None);
+    handle_pass(&mut app, &ctx, from, Some(true));
+    handle_pass(&mut app, &ctx, to, None);
+    let (late, dragged) = (pixels(&app), app.session.ds().unwrap().doc.clone());
+    crate::selection_spacing::cancel(&mut app, &ctx);
+    handle_pass(&mut app, &ctx, to, Some(false));
+    app.canvas.take_render(&ctx, late, egui::TextureOptions::LINEAR);
+    assert!(Arc::ptr_eq(super::displayed_handle_doc(&app).unwrap(), &dragged));
+    let last = pixels(&app);
+    app.canvas.take_render(&ctx, last, egui::TextureOptions::LINEAR);
+    assert!(super::displayed_handle_doc(&app).is_none());
+}
+
+/// Makes the canvas's pixels those of the document as it is.
+fn present(app: &mut FigApp, ctx: &Context) {
+    use super::zoom_preview_tests::{job, view_at};
+    let ds = app.session.ds().unwrap();
+    let image = crate::render_worker::render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap();
+    app.canvas.take_render(ctx, image, egui::TextureOptions::LINEAR);
+}
+
+/// Presses at `from`, holds still for a pass, moves by `by` when there is a move, and lets go.
+fn press_and_drag(app: &mut FigApp, ctx: &Context, from: egui::Pos2, by: egui::Vec2) {
+    handle_pass(app, ctx, from, None);
+    handle_pass(app, ctx, from, Some(true));
+    handle_pass(app, ctx, from, None);
+    if by != egui::Vec2::ZERO {
+        handle_pass(app, ctx, from + by, None);
+    }
+    handle_pass(app, ctx, from + by, Some(false));
+}
+
+/// A frame of the first layers, `widths` wide, with an auto gap; it wraps when they don't fit.
+fn auto_gap_frame(app: &mut FigApp, ids: &[NodeId], widths: &[u32], width: u32) -> NodeId {
+    for (id, width) in ids.iter().zip(widths) {
+        app.session.execute("node.set", &json!({"id": id, "props": {"width": width}})).unwrap();
+    }
+    let props = json!({"layout": "horizontal", "padding": 20, "gap": 0, "wrap": true, "mainAlign": "spaceBetween"});
+    let frame = id(app.session.execute("frame.create", &json!({"x": 0, "y": 0, "width": width, "height": 160, "props": props})).unwrap());
+    app.session.execute("node.reparent", &json!({"ids": ids[..widths.len()], "parent": frame})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    frame
+}
+
+/// Items that wrapped anew under a padding drag have as many gaps as before, but other ones: a gap
+/// still shown between two layers no longer side by side goes on from the distance it shows, not
+/// from that of the gap now in its place (#4282).
+#[test]
+fn a_gap_pressed_before_the_pixels_of_a_wrap_keeps_its_own_distance() {
+    let (mut app, ctx, ids) = setup();
+    let frame = auto_gap_frame(&mut app, &ids, &[50, 50, 50, 60], 230);
+    present(&mut app, &ctx);
+    let zoom = app.session.ds().unwrap().view.zoom as f32;
+    let x = |app: &FigApp, i: usize| app.session.doc().unwrap().world_bounds(ids[i]).unwrap();
+    // Three in the first line, 20 apart; the right padding then leaves room for two a line.
+    assert_eq!((x(&app, 2).x0 - x(&app, 1).x1, x(&app, 3).y0 > x(&app, 2).y0), (20.0, true));
+    let between = app.to_screen(x(&app, 1).x1 + 10.0, x(&app, 1).y0 + 25.0);
+    let padding = app.to_screen(220.0, 80.0);
+    press_and_drag(&mut app, &ctx, padding, vec2(-45.0 * zoom, 0.0));
+    assert_eq!((x(&app, 1).x0 - x(&app, 0).x1, x(&app, 3).x0 - x(&app, 2).x1), (45.0, 35.0));
+    press_and_drag(&mut app, &ctx, between, vec2(4.0 * zoom, 0.0));
+    let gap = app.session.doc().unwrap().node(frame).unwrap().layout.as_ref().unwrap().gap;
+    assert_eq!(gap, 24.0, "from the 20 shown");
+}
+
+/// A gap or padding handle pressed, held still and let go changes nothing: an auto gap stays auto,
+/// and values between whole pixels stay as they are.
+#[test]
+fn a_layout_handle_held_still_changes_nothing() {
+    let (mut app, ctx, ids) = setup();
+    let frame = auto_gap_frame(&mut app, &ids, &[50, 50], 200);
+    app.session.execute("node.set", &json!({"id": frame, "props": {"paddingLeft": 20.4}})).unwrap();
+    present(&mut app, &ctx);
+    let layout = |app: &FigApp| app.session.doc().unwrap().node(frame).unwrap().layout.clone().unwrap();
+    let before = layout(&app);
+    assert!(before.main_align.is_auto_gap());
+    for (what, at) in [("Gap", (100.0, 45.0)), ("Padding", (10.0, 80.0))] {
+        let at = app.to_screen(at.0, at.1);
+        handle_pass(&mut app, &ctx, at, None);
+        handle_pass(&mut app, &ctx, at, Some(true));
+        assert_eq!(app.session.ds().unwrap().interaction.as_ref().map(|i| i.label.as_str()), Some(what));
+        handle_pass(&mut app, &ctx, at, None);
+        handle_pass(&mut app, &ctx, at, Some(false));
+        assert_eq!(layout(&app), before, "{what}");
+    }
+    // Moved away and back, the drag did change it: the gap is fixed at the distance it had.
+    let at = app.to_screen(100.0, 45.0);
+    handle_pass(&mut app, &ctx, at, Some(true));
+    handle_pass(&mut app, &ctx, at + vec2(9.0, 0.0), None);
+    handle_pass(&mut app, &ctx, at, None);
+    handle_pass(&mut app, &ctx, at, Some(false));
+    assert!(!layout(&app).main_align.is_auto_gap());
+    assert_eq!(layout(&app).gap, 60.0);
+}
+
+/// A ring pressed again before its pixels goes where it is let go: to the place in the row of the
+/// ring shown there, or nowhere when it is back about its own; that place as shown is outlined
+/// (#4282).
+#[test]
+fn a_ring_pressed_again_before_the_pixels_drops_under_the_pointer() {
+    // The layers' widths, 30 apart; the first drag, between rings; the stops of the second layer's
+    // ring in the drag after it; and the order that makes.
+    let same = [50, 50, 50];
+    let wide = [200, 50, 50];
+    for (widths, (first, onto), stops, order) in [
+        (same, (25.0, 105.0), &[185.0][..], [0, 2, 1]),
+        (same, (25.0, 105.0), &[25.0], [1, 0, 2]),
+        (same, (25.0, 105.0), &[109.0], [1, 0, 2]),
+        (same, (25.0, 105.0), &[140.0], [1, 0, 2]),
+        (same, (25.0, 105.0), &[185.0, 105.0], [1, 0, 2]),
+        // The first layer is moved last: the second is first by now, and stays so or goes last.
+        (wide, (100.0, 335.0), &[100.0], [1, 2, 0]),
+        (wide, (100.0, 335.0), &[335.0], [2, 0, 1]),
+        // The last layer is moved first: the second takes that place, or stays last.
+        (wide, (335.0, 100.0), &[100.0], [1, 2, 0]),
+        (wide, (335.0, 100.0), &[335.0], [2, 0, 1]),
+    ] {
+        let (mut app, ctx, ids) = setup();
+        let mut x = 0;
+        for (id, width) in ids.iter().zip(widths) {
+            app.session.execute("node.set", &json!({"id": id, "props": {"x": x, "width": width}})).unwrap();
+            x += width + 30;
+        }
+        present(&mut app, &ctx);
+        let at = |app: &FigApp, x: f64| app.to_screen(x, 25.0);
+        let (from, to) = (at(&app, first), at(&app, onto));
+        press_and_drag(&mut app, &ctx, from, to - from);
+        let ring = at(&app, f64::from(widths[0]) + 55.0);
+        handle_pass(&mut app, &ctx, ring, None);
+        handle_pass(&mut app, &ctx, ring, Some(true));
+        assert!(crate::selection_spacing::dragging(&ctx));
+        let stops: Vec<_> = stops.iter().map(|x| at(&app, *x)).collect();
+        let mut shown = vec![];
+        for (width, x) in widths.iter().zip([0, widths[0] + 30, widths[0] + widths[1] + 60]) {
+            shown.push(Rect::from_two_pos(app.to_screen(f64::from(x), 0.0), app.to_screen(f64::from(x + width), 50.0)));
+        }
+        for stop in &stops {
+            let shapes = handle_pass(&mut app, &ctx, *stop, None);
+            let place = shown.iter().find(|r| r.contains(*stop)).or_else(|| shown.iter().min_by_key(|r| r.center().distance(*stop) as i32));
+            let outlined: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.stroke.width == 2.0 && r.stroke_kind == egui::StrokeKind::Outside => Some(r.rect.shrink(3.0)),
+                    _ => None,
+                })
+                .collect();
+            let near = |r: &Rect| place.is_some_and(|p| (r.min - p.min).length() < 0.1 && (r.max - p.max).length() < 0.1);
+            assert!(outlined.len() == 1 && outlined.iter().all(near), "{widths:?} at {stop:?}: {outlined:?} outlined, not {place:?}");
+        }
+        handle_pass(&mut app, &ctx, stops[stops.len() - 1], Some(false));
+        let x = |i: usize| app.session.doc().unwrap().world_bounds(ids[i]).unwrap().x0;
+        let mut now = [0, 1, 2];
+        now.sort_by(|a, b| x(*a).total_cmp(&x(*b)));
+        assert_eq!(now, order, "{widths:?}: {first} onto {onto}, then to {stops:?}");
+    }
+}
+
+/// A spacing handle pressed before the pixels of layers moved to another row stays in the row where
+/// it was pressed until they arrive (#4282).
+#[test]
+fn a_spacing_handle_pressed_before_the_pixels_stays_in_the_row_shown() {
+    let (mut app, ctx, ids) = setup();
+    present(&mut app, &ctx);
+    for id in &ids[..3] {
+        app.session.execute("node.set", &json!({"id": id, "props": {"y": 100}})).unwrap();
+    }
+    // As after a drag that took them there.
+    app.canvas.pending_handle_drag = Arc::downgrade(&app.session.ds().unwrap().doc);
+    let bar_at = |shapes: &[egui::Shape], at: egui::Pos2| {
+        shapes.iter().any(|s| {
+            matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == crate::handles::PINK && stroke.width == 3.0)
+                && s.visual_bounding_rect().center().distance(at) < 0.6
+        })
+    };
+    let (shown, edited) = (app.to_screen(65.0, 25.0), app.to_screen(65.0, 125.0));
+    handle_pass(&mut app, &ctx, shown, None);
+    handle_pass(&mut app, &ctx, shown, Some(true));
+    let held = handle_pass(&mut app, &ctx, shown, None);
+    assert!(crate::selection_spacing::dragging(&ctx));
+    assert!(bar_at(&held, shown) && !bar_at(&held, edited), "in the row shown");
+    present(&mut app, &ctx);
+    let caught_up = handle_pass(&mut app, &ctx, shown, None);
+    assert!(bar_at(&caught_up, edited) && !bar_at(&caught_up, shown), "with its layers once they show");
+}
+
+/// The image in crop mode is pressed where it shows while its layer, scaled, is ahead of the
+/// pixels: inside it to move the crop, on a corner to go on from the crop as it is (#4282).
+#[test]
+fn a_crop_is_pressed_where_it_shows_while_its_layer_scales() {
+    let (crate::layers_drag_tests::Ui { mut app, .. }, layer, _) = crate::crop_image_tests::setup();
+    let ctx = Context::default();
+    set_canvas_page(&ctx, Color32::WHITE);
+    app.run("image.crop", json!({}));
+    present(&mut app, &ctx);
+    let zoom = app.session.ds().unwrap().view.zoom as f32;
+    let crop = |app: &FigApp| match &app.session.doc().unwrap().node(layer).unwrap().fills[0].kind {
+        figcraft_color::PaintKind::Image(img) => img.crop.map(figcraft_color::ImagePaint::crop_rect).unwrap(),
+        _ => panic!("image fill"),
+    };
+    let close = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| [a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3].iter().all(|d| d.abs() < 1e-4);
+    // The image's corner away from the layer's own, whose resize handle would take the press.
+    let middle = app.to_screen(100.0, 50.0);
+    press_and_drag(&mut app, &ctx, middle, vec2(30.0, 20.0) * zoom);
+    assert!(close(crop(&app), (0.15, 0.2, 1.15, 1.2)), "{:?}", crop(&app));
+    present(&mut app, &ctx);
+    app.session.tool.tool = figcraft_engine::ToolId::Scale;
+    app.session.execute("node.set", &json!({"id": layer, "props": {"width": 100, "height": 50}})).unwrap();
+    assert!(!Arc::ptr_eq(super::displayed_handle_doc(&app).unwrap(), &app.session.ds().unwrap().doc));
+
+    for corner in [(30.0, 20.0), (32.0, 21.0)] {
+        let corner = app.to_screen(corner.0, corner.1);
+        handle_pass(&mut app, &ctx, corner, None);
+        handle_pass(&mut app, &ctx, corner, Some(true));
+        assert!(crate::handles::layout_or_crop_dragging(&ctx), "the corner shown is pressed");
+        assert!(!Arc::ptr_eq(super::displayed_handle_doc(&app).unwrap(), &app.session.ds().unwrap().doc), "the handles stay on the pixels");
+        handle_pass(&mut app, &ctx, corner, None);
+        handle_pass(&mut app, &ctx, corner, Some(false));
+        assert!(close(crop(&app), (0.15, 0.2, 1.15, 1.2)), "held still: {:?}", crop(&app));
+    }
+    // Inside the image as shown, outside it as edited, and on the edited layer's own edge.
+    for (at, x) in [((150.0, 75.0), 0.25), ((100.0, 40.0), 0.35)] {
+        let at = app.to_screen(at.0, at.1);
+        press_and_drag(&mut app, &ctx, at, vec2(10.0 * zoom, 0.0));
+        assert!(app.ui.crop.is_some(), "still in crop mode");
+        assert!(close(crop(&app), (x, 0.2, x + 1.0, 1.2)), "{:?}", crop(&app));
+    }
+}

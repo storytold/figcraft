@@ -573,6 +573,8 @@ fn the_dragged_handle_stays_and_shows_its_gap_as_layers_cross() {
     for (by, gap) in [(-80., "-50"), (-85., "-55")] {
         let at = p + vec2(by * z, 0.);
         u.frame(vec![Event::PointerMoved(at)]);
+        // The handle and its label follow the layers as shown: let the drag's pixels arrive.
+        crate::canvas_drag_tests::settle(&mut u);
         let output = u.frame_output(vec![Event::PointerMoved(at)]);
         let b = u.app.session.doc().unwrap().world_bounds(ids[1]).unwrap();
         assert!((b.x0 - u.app.session.doc().unwrap().world_bounds(ids[0]).unwrap().x1 - gap.parse::<f64>().unwrap()).abs() < 1e-6);

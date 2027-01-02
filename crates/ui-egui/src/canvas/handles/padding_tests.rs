@@ -5,8 +5,13 @@ use figcraft_doc::{AutoLayout, NodeId};
 use figcraft_engine::{Session, params::id_of};
 use serde_json::json;
 
-use super::{Drag, al_zones, drag_id};
+use super::{Drag, Zones, drag_id};
 use crate::layers_drag_tests::Ui;
+
+/// The selected frame's zones in the document as edited, which a press acts on.
+fn al_zones(app: &crate::FigApp) -> Option<Zones> {
+    super::zones_in(app, app.session.doc().ok()?)
+}
 
 fn scene() -> (Ui, NodeId) {
     let mut s = Session::new();
@@ -256,6 +261,8 @@ fn shift_dragging_padding_and_gap_snaps_to_the_big_nudge() {
     type Case = (Pos2, Vec2, fn(&AutoLayout) -> f64);
     let cases: [Case; 2] = [(zones.bands[0].1.center(), vec2(0.0, 7.0), |l| l.padding[0]), (zones.gaps[0].rect.center(), vec2(7.0, 0.0), |l| l.gap)];
     for (from, delta, value) in cases {
+        // The handles are pressed where they show: let the pixels of the last drag arrive.
+        crate::canvas_drag_tests::settle(&mut u);
         let before = layout(&u);
         u.frame(vec![Event::PointerMoved(from)]);
         u.button(from, true);
@@ -294,7 +301,8 @@ fn modifier_keys_highlight_linked_padding_bands_before_and_during_a_drag() {
     u.button(center, true);
     let modifiers = egui::Modifiers { alt: true, shift: true, ..Default::default() };
     let output = u.frame_with(vec![], modifiers);
-    let zones = al_zones(&u.app).unwrap();
+    // The keys changed the paddings, whose pixels may not have arrived: the bands wait for them.
+    let zones = super::shown_zones(&u.app).unwrap().0;
     let shapes = crate::live_tests::flat(&output.shapes);
     for (_, rect, _) in &zones.bands {
         assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.rect == *rect && r.fill == super::PINK.gamma_multiply(0.25))));

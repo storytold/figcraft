@@ -91,6 +91,10 @@ pub struct CanvasState {
     tex_doc: Option<Arc<Document>>,
     /// The just-committed rotation, until its pixels arrive. Any subsequent edit supersedes it.
     pending_rotation: Weak<Document>,
+    /// The latest document a spacing, padding, gap or crop handle drag made, until its pixels
+    /// arrive, and the document at the last pass while such a drag is on.
+    pending_handle_drag: Weak<Document>,
+    handle_drag: Option<Weak<Document>>,
     tex_scale: Option<figcraft_engine::tools::ScaleHint>,
     /// The file ([`figcraft_engine::DocState::uid`]) and page the texture shows: it is drawn only
     /// on them.
@@ -247,6 +251,8 @@ impl Default for CanvasState {
             tex_view: None,
             tex_doc: None,
             pending_rotation: Weak::new(),
+            pending_handle_drag: Weak::new(),
+            handle_drag: None,
             tex_scale: None,
             tex_of: None,
             tex_coarse: false,
@@ -451,6 +457,9 @@ impl CanvasState {
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
         if self.pending_rotation.as_ptr() == Arc::as_ptr(&done.doc) {
             self.pending_rotation = Weak::new();
+        }
+        if self.pending_handle_drag.as_ptr() == Arc::as_ptr(&done.doc) {
+            self.pending_handle_drag = Weak::new();
         }
         self.tex_doc = Some(done.doc);
         self.tex_scale = done.scale_hint;
@@ -657,7 +666,29 @@ impl FigApp {
     }
 }
 
-/// Keep the transform box on the displayed fill through the last frame of a scale or rotation.
+/// A spacing, padding, gap or crop handle drag edits the document ahead of its pixels: note the
+/// document whose pixels the handles wait for, that of the release or the cancel included. A press
+/// that has moved nothing leaves the handles where they are.
+fn follow_handle_drag(app: &mut FigApp, ctx: &egui::Context) {
+    let dragging = crate::selection_spacing::dragging(ctx) || crate::handles::layout_or_crop_dragging(ctx);
+    let Ok(ds) = app.session.ds() else { return };
+    let now = Arc::downgrade(&ds.doc);
+    let edited = app.canvas.handle_drag.as_ref().is_some_and(|before| !before.ptr_eq(&now));
+    // Also where the pixels shown are this document's: after a cancel, those of the drag can still arrive.
+    if edited {
+        app.canvas.pending_handle_drag = now.clone();
+    }
+    app.canvas.handle_drag = dragging.then_some(now);
+}
+
+/// The document whose layers the handles are drawn and pressed on: the displayed one while its
+/// pixels are behind ([`displayed_handle_doc`]), else the document as edited.
+fn handle_doc(app: &FigApp) -> Option<&Document> {
+    displayed_handle_doc(app).map(|shown| &**shown).or_else(|| app.session.doc().ok())
+}
+
+/// Keep the transform box and the dragged handles on the displayed fill through the last frame of
+/// a scale, a rotation, or a spacing, padding, gap or crop drag.
 fn displayed_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
     let ds = app.session.ds().ok()?;
     let scaling = app.session.tool.overlay.scale.is_some()
@@ -665,7 +696,8 @@ fn displayed_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
     // Pressing a resize handle doesn't change the document until the first move.
     let rotating = app.session.tool.rotating()
         || (ds.interaction.as_ref().is_none_or(|i| i.label == "Resize") && app.canvas.pending_rotation.as_ptr() == Arc::as_ptr(&ds.doc));
-    if !(scaling || rotating) || app.ui.motion.preview.is_some() || app.canvas.tex_of != Some((ds.uid, ds.page)) {
+    let dragging_handle = app.canvas.pending_handle_drag.as_ptr() == Arc::as_ptr(&ds.doc);
+    if !(scaling || rotating || dragging_handle) || app.ui.motion.preview.is_some() || app.canvas.tex_of != Some((ds.uid, ds.page)) {
         return None;
     }
     app.canvas.tex_doc.as_ref().filter(|shown| Arc::ptr_eq(shown, &ds.doc) || ds.selection.iter().all(|id| shown.node(*id).is_some()))
@@ -797,6 +829,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     } else {
         input(app, ui, &resp)
     };
+    follow_handle_drag(app, &ctx);
     // A browser names no dragged file until the drop, so documents there still say "import", or
     // in Dev Mode show the Dev Mode note, though they open when dropped.
     let documents = ctx.input(|i| i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(crate::is_document)));
