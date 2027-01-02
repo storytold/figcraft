@@ -207,12 +207,12 @@ impl FileSnapshot {
         if ds.revision == self.revision {
             ds.versions_changed = false;
         }
-        ds.saved_doc = self.doc;
+        ds.set_saved_baseline(self.doc);
         ds.revision += 1;
         for tab in &mut s.docs {
             let Some((_, id)) = tab.branch_of.as_ref().filter(|(main, _)| *main == self.uid) else { continue };
             if let Some(branch) = self.branches.iter().find(|b| b.id == *id) {
-                tab.saved_doc = branch.head.clone();
+                tab.set_saved_baseline(branch.head.clone());
             }
         }
         true

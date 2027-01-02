@@ -233,6 +233,21 @@ impl Comment {
     pub fn touched_by(&mut self, user: &str) {
         self.read_by = Some(vec![user.to_string()]);
     }
+
+    /// Whether this thread has the same saved content as `other`, ignoring per-person read state
+    /// (`read_by`).
+    pub fn same_content(&self, other: &Self) -> bool {
+        let Self { id, page, x, y, anchor, area, first, resolved, replies, read_by: _ } = self;
+        *id == other.id
+            && *page == other.page
+            && *x == other.x
+            && *y == other.y
+            && *anchor == other.anchor
+            && *area == other.area
+            && *first == other.first
+            && *resolved == other.resolved
+            && *replies == other.replies
+    }
 }
 
 /// The page transform of a comment's anchor (the identity for none, or one that is gone).

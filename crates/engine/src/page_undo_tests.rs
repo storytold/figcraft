@@ -817,3 +817,50 @@ fn page_scoped_undo_and_redo_refresh_cross_page_markdown_links() {
     assert_eq!(st.decoration, TextDecoration::Underline, "link must recover once target is redone");
     assert_eq!(st.fills, Some(vec![Paint::solid(MD_LINK)]));
 }
+
+#[test]
+fn undoing_edits_across_pages_and_live_sessions_clears_dirty_state() {
+    // 1. Page-scoped multi-page undo splices later snapshots into a fresh Arc.
+    let (mut s, one, two) = two_pages();
+    s.ds_mut().unwrap().mark_saved();
+    assert!(!s.ds().unwrap().is_dirty());
+
+    let on_one = rect(&mut s, 0.0);
+    assert!(s.ds().unwrap().is_dirty());
+    select(&mut s, two);
+    let on_two = rect(&mut s, 50.0);
+    assert!(s.ds().unwrap().is_dirty());
+
+    // Undo Page One first (out of order), then undo Page Two.
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, on_one) && has(&s, on_two));
+    assert!(s.ds().unwrap().is_dirty(), "Page Two's edit is still present");
+
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, on_one) && !has(&s, on_two));
+    assert!(s.ds().unwrap().history.undo.is_empty());
+    assert!(!s.ds().unwrap().is_dirty(), "document matches saved baseline after undoing both pages");
+
+    // Redoing dirties again; undoing clears dirty again.
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(s.ds().unwrap().is_dirty());
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!s.ds().unwrap().is_dirty());
+
+    // 2. Live-session undo rebuilds ds.doc as a fresh Arc from the sync client.
+    let (mut base, one, _) = two_pages();
+    let box_id = rect(&mut base, 10.0);
+    let mut room = Room::new(base.doc().unwrap().clone(), 1, 11);
+    let p = room.s(0);
+    select(p, one);
+    p.ds_mut().unwrap().mark_saved();
+    assert!(!p.ds().unwrap().is_dirty());
+    ex(p, "node.set", json!({"id": box_id, "props": {"name": "Edited"}}));
+    room.settle();
+    assert!(room.s(0).ds().unwrap().is_dirty());
+    assert_eq!(ex(room.s(0), "edit.undo", json!({}))["undone"], true);
+    room.settle();
+    assert!(!room.s(0).ds().unwrap().is_dirty(), "live-session undo back to saved contents must clear dirty");
+}

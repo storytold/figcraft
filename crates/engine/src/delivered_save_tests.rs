@@ -58,3 +58,69 @@ fn a_confirmation_for_a_tab_saved_or_closed_since_changes_nothing() {
     s.execute("file.close", &json!({"force": true})).unwrap();
     assert!(!snapshot.delivered(&mut s), "the tab is gone");
 }
+
+#[test]
+fn recovering_a_blank_copy_stays_dirty_until_saved() {
+    let dir = std::env::temp_dir().join(format!("figcraft-4408-recover-blank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let disk_path = dir.join("single-layer.figcraft").to_string_lossy().into_owned();
+    let copy_path = dir.join("recovery-copy.figcraft").to_string_lossy().into_owned();
+
+    // Save a file with one default page and one layer, then delete the layer so the document is blank.
+    let mut s = Session::new();
+    let layer = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("file.save", &json!({"path": disk_path})).unwrap();
+    let stamp = s.ds().unwrap().on_disk.as_ref().unwrap().to_text();
+    s.execute("edit.delete", &json!({"ids": [layer]})).unwrap();
+    assert!(s.ds().unwrap().is_dirty());
+    let copy_bytes = crate::cmd::file::file_bytes(s.ds().unwrap()).unwrap();
+    std::fs::write(&copy_path, &copy_bytes).unwrap();
+
+    // Recovering that blank copy must leave it dirty and prompt on close until saved.
+    let mut recovered = Session::empty();
+    recovered.execute("file.recover", &json!({"path": copy_path, "file": disk_path, "stamp": stamp})).unwrap();
+    assert!(recovered.ds().unwrap().is_dirty(), "recovered blank copy must stay dirty until saved");
+    recovered.ui_requests.clear();
+    assert!(recovered.execute("file.close", &json!({})).is_err(), "closing a recovered blank copy without force must prompt");
+    assert!(recovered.ui_requests.iter().any(|u| u.kind == "dialog.unsaved"), "closing must request dialog.unsaved");
+
+    // Editing and undoing back to the recovered blank state must still stay dirty before a real save.
+    rect(&mut recovered, 10.0);
+    assert!(recovered.undo().unwrap());
+    assert!(recovered.ds().unwrap().is_dirty(), "undoing back to an unsaved recovery copy must stay dirty");
+
+    // Saving writes the blank copy over the disk file and clears dirty; closing then succeeds.
+    recovered.execute("file.save", &json!({})).unwrap();
+    assert!(!recovered.ds().unwrap().is_dirty(), "saving the recovered copy clears dirty");
+    assert!(recovered.execute("file.close", &json!({})).is_ok(), "closing after saving succeeds without prompt");
+
+    let mut reopened = Session::empty();
+    reopened.execute("file.open", &json!({"path": disk_path})).unwrap();
+    assert_eq!(reopened.doc().unwrap().nodes().filter(|n| !n.is_page()).count(), 0, "saved deletion persists on disk");
+
+    // A recovered blank copy without a disk path stays dirty until delivered (or marked saved),
+    // and undoing a post-snapshot edit clears dirty once that snapshot was delivered.
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(&copy_bytes);
+    let mut unbacked = Session::empty();
+    unbacked.execute("file.recover", &json!({"data": data})).unwrap();
+    assert!(unbacked.ds().unwrap().is_dirty());
+    let snapshot = FileSnapshot::of(unbacked.ds().unwrap());
+    rect(&mut unbacked, 30.0);
+    assert!(snapshot.delivered(&mut unbacked));
+    assert!(unbacked.ds().unwrap().is_dirty(), "concurrent edit after snapshot stays dirty");
+    assert!(unbacked.undo().unwrap());
+    assert!(!unbacked.ds().unwrap().is_dirty(), "undoing back to the delivered snapshot clears dirty");
+
+    // Even when a recovered document has the exact same content as its placeholder saved_doc
+    // (without relying on distinct NodeGuids), unsaved() must stay dirty until saved.
+    let mut matching = crate::DocState::new(figcraft_doc::Document::new("Blank"), None).unsaved();
+    matching.doc = std::sync::Arc::new((*matching.saved_doc).clone());
+    assert!(matching.doc.same_saved_content(&matching.saved_doc));
+    assert!(matching.is_dirty(), "unsaved() must not treat its placeholder saved_doc as a real saved copy");
+    matching.mark_saved();
+    assert!(!matching.is_dirty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -157,6 +157,13 @@ pub(crate) fn sync(s: &mut Session) {
     for (main, id, doc, versions) in tabs {
         let Some(ds) = s.docs.iter_mut().find(|d| d.uid == main) else { continue };
         let Some(i) = ds.branches.iter().position(|b| b.id == id && (versions.is_some() || !Arc::ptr_eq(&b.head, &doc))) else { continue };
+        if versions.is_none()
+            && let Some(b) = ds.branches.get_mut(i)
+            && b.head.same_saved_content(&doc)
+        {
+            b.head = doc;
+            continue;
+        }
         if let Some(b) = ds.branches_mut().get_mut(i) {
             b.head = doc;
             if let Some(v) = versions {

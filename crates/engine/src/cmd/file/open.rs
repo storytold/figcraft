@@ -234,8 +234,8 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
-        // Undo/normalisation can copy the saved document without changing its contents.
-        let edited = ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc);
+        // Undo/normalisation and comment read receipts can copy the saved document without changing its saved contents.
+        let edited = ds.is_dirty();
         if edited {
             // Both versions stand: say so, rather than letting a later save be the first notice.
             let message = format!(
