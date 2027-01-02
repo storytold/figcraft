@@ -224,8 +224,8 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
 }
 
 /// Hide node `id` and everything painted after it (later siblings up its ancestry, the later
-/// `roots` and the strokes its ancestors paint over their children): what is left is its backdrop
-/// on the page made of `roots` (in z-order).
+/// `roots`, and the strokes and group inner shadows its ancestors paint over their children): what
+/// is left is its backdrop on the page made of `roots` (in z-order).
 pub fn hide_above(doc: &mut Document, id: NodeId, roots: &[NodeId]) {
     let mut hide: Vec<NodeId> = vec![id];
     let mut cur = id;
@@ -241,7 +241,12 @@ pub fn hide_above(doc: &mut Document, id: NodeId, roots: &[NodeId]) {
             hide.extend(drawn.skip_while(|c| *c != cur).skip(1));
         }
         if let Some(pn) = doc.node_mut(parent) {
-            pn.strokes.clear();
+            if !pn.strokes_under_children() {
+                pn.strokes.clear();
+            }
+            if matches!(pn.kind, NodeKind::Group) {
+                pn.effects.retain(|e| !matches!(e.kind, EffectKind::InnerShadow(_)));
+            }
         }
         cur = parent;
     }

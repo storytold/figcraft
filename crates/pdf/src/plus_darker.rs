@@ -191,7 +191,6 @@ impl Exporter<'_> {
             scope.as_content(&mut scene, reads_outside);
         }
         backdrop::hide_above(&mut scene, id, &roots);
-        keep_under(doc, &mut scene, id, &roots);
         // Without the layer, though there for what depends on it (the shadows its ancestors cast
         // from what they hold).
         let n = scene.node_mut(id)?;
@@ -224,20 +223,21 @@ impl Exporter<'_> {
         let first = self.scopes.first()?.start()?;
         let mut page = doc.clone();
         backdrop::hide_above(&mut page, first, &self.page_ids);
-        keep_under(doc, &mut page, first, &self.page_ids);
         let mut below = Pixmap::new(around.width.clamp(1, 16_384), around.height.clamp(1, 16_384))?;
         figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(&page, &self.page_ids, around, &mut below));
         let mut out: Vec<Level> = Vec::new();
         for (j, scope) in self.scopes.iter().enumerate() {
-            let (opacity, blend, clip) = scope.onto(doc, around)?;
-            out.push(Level { pix: below, opacity, blend, clip });
+            out.push(Level { pix: below, opacity: 1.0, blend: BlendMode::Normal, clip: None });
+            let (opacity, blend, clip) = within(&out, None, &|u| scope.onto(doc, around, u))?;
+            if let Some(level) = out.last_mut() {
+                (level.opacity, level.blend, level.clip) = (opacity, blend, clip);
+            }
             let Some(next) = self.scopes.get(j + 1) else { break };
             let start = next.start()?;
             let layers = scope.layers();
             let mut scene = doc.clone();
             scope.as_content(&mut scene, true);
             backdrop::hide_above(&mut scene, start, &layers);
-            keep_under(doc, &mut scene, start, &layers);
             below = within(&out, None, &|u| draw_roots(&scene, &layers, around, u))?;
         }
         Some(out)
@@ -284,12 +284,12 @@ impl Scope {
     }
 
     /// How its content goes onto what lies under it, over `around`: its opacity and blend, or
-    /// its mask's coverage.
-    fn onto(&self, doc: &Document, around: &View) -> Option<(f32, BlendMode, Option<tiny_skia::Mask>)> {
+    /// its mask's coverage (its background blur and glass read `under`).
+    fn onto(&self, doc: &Document, around: &View, under: Option<&backdrop::Under<'_>>) -> Option<(f32, BlendMode, Option<tiny_skia::Mask>)> {
         match self {
             Scope::Layer(a) => doc.node(*a).map(|n| (n.opacity.clamp(0.0, 1.0), n.blend, None)),
             Scope::Run { mask: Some(m), .. } => {
-                let c = mask_coverage(doc, *m, around)?;
+                let c = mask_coverage(doc, *m, around, under)?;
                 Some((1.0, BlendMode::Normal, Some(tiny_skia::Mask::from_pixmap(c.as_ref(), tiny_skia::MaskType::Alpha))))
             }
             Scope::Run { mask: None, .. } => Some((1.0, BlendMode::Normal, None)),
@@ -404,28 +404,6 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
     Some(pix)
 }
 
-/// After [`backdrop::hide_above`] hid `id` and what follows it in `scene` (in `roots`): the
-/// strokes its frames draw under their children lie under it again, and the inner shadows its
-/// groups cast over their layers, which lie over it, are left out.
-fn keep_under(doc: &Document, scene: &mut Document, id: NodeId, roots: &[NodeId]) {
-    let mut cur = id;
-    for _ in 0..=MAX_DEPTH {
-        if roots.contains(&cur) {
-            break;
-        }
-        let Some(parent) = scene.node(cur).and_then(|n| n.parent) else { break };
-        if let (Some(p), Some(sp)) = (doc.node(parent), scene.node_mut(parent)) {
-            if p.strokes_under_children() {
-                sp.strokes.clone_from(&p.strokes);
-            }
-            if matches!(p.kind, NodeKind::Group) {
-                sp.effects.retain(|e| !matches!(e.kind, EffectKind::InnerShadow(_)));
-            }
-        }
-        cur = parent;
-    }
-}
-
 /// `doc` with frame `root` drawn as the PDF draws a page's frame into a bleed `b` points wide: its
 /// fills reach out to the bleed (their paints keep the frame's box) and it clips to the bleed,
 /// not its box (`Exporter::raster_view` ends at the bleed). `None` when `root` isn't a frame.
@@ -525,8 +503,8 @@ fn gather(scene: &mut Document, run: &[NodeId]) -> Option<NodeId> {
 
 /// How much of what mask `mask` applies to shows through it over `view`, pixel by pixel: the
 /// alpha of a white layer over the whole area drawn through it (its alpha or luminance, as the
-/// renderer masks).
-fn mask_coverage(doc: &Document, mask: NodeId, view: &View) -> Option<Pixmap> {
+/// renderer masks over `under`).
+fn mask_coverage(doc: &Document, mask: NodeId, view: &View, under: Option<&backdrop::Under<'_>>) -> Option<Pixmap> {
     let mut cov = doc.clone();
     cov.node_mut(mask)?.show_mask = false;
     let parent = cov.node(mask)?.parent?;
@@ -540,9 +518,7 @@ fn mask_coverage(doc: &Document, mask: NodeId, view: &View) -> Option<Pixmap> {
     n.strokes.clear();
     n.effects.clear();
     let group = gather(&mut cov, &[mask, white])?;
-    let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(&cov, &[group], view, &mut pix));
-    Some(pix)
+    draw_roots(&cov, &[group], view, under)
 }
 
 /// The image `s` that, drawn normally over `under`, gives `with` (premultiplied pixmaps of one

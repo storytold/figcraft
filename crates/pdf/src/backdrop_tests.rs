@@ -112,7 +112,7 @@ fn a_masks_backdrop_effects_mask_as_in_the_png() {
         g
     }
     // Each with the coverage it reaches at least.
-    let cases: [(&str, u8, Setup); 7] = [
+    let cases: [(&str, u8, Setup); 8] = [
         ("inside the page", 200, |_, _, _| {}),
         ("over the page's edge", 200, |d, _, m| d.get_mut(m).unwrap().width = 200.0),
         ("with a layer blur", 200, |d, _, m| d.get_mut(m).unwrap().effects.push(Effect::layer_blur())),
@@ -122,6 +122,11 @@ fn a_masks_backdrop_effects_mask_as_in_the_png() {
             d.get_mut(g).unwrap().opacity = 0.5;
         }),
         ("with plus darker", 200, |d, _, m| d.get_mut(m).unwrap().blend = figcraft_color::BlendMode::PlusDarker),
+        ("over its frame's own strokes, on a transparent page", 200, |d, f, _| {
+            let n = d.get_mut(f).unwrap();
+            (n.strokes, n.clip) = (std::mem::take(&mut n.fills), false);
+            (n.stroke.weight, n.stroke.align) = (60.0, figcraft_doc::StrokeAlign::Inside);
+        }),
         ("first child on top, on a transparent page", 40, |d, f, _| {
             let n = d.get_mut(f).unwrap();
             n.fills.clear();
@@ -160,6 +165,27 @@ fn a_masks_backdrop_effects_mask_as_in_the_png() {
         let (diff, _) = crate::plus_darker_tests::pdf_vs_png(&d, f);
         assert!(diff <= 4, "{why}: the exported PDF is {diff} off the PNG");
     }
+}
+
+/// A group's inner shadow lies over its layers, so a mask in it doesn't read that.
+#[test]
+fn a_mask_doesnt_read_its_groups_inner_shadow() {
+    let (mut d, f, mask) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0)));
+    let g = d.create(f, NodeKind::Group, "Group", 0.0, 0.0, 1.0, 1.0).unwrap();
+    let under = d.create(g, NodeKind::Rectangle, "Under", 80.0, 40.0, 120.0, 80.0).unwrap();
+    solid(&mut d, under, "FFFFFF");
+    d.reparent(mask, g, None).unwrap();
+    let n = d.get_mut(mask).unwrap();
+    (n.is_mask, n.mask_type) = (true, figcraft_doc::MaskType::Luminance);
+    let content = d.create(g, NodeKind::Rectangle, "Content", 80.0, 40.0, 120.0, 80.0).unwrap();
+    solid(&mut d, content, "0000FF");
+    let mut shadow = Effect::inner_shadow();
+    if let EffectKind::InnerShadow(s) = &mut shadow.kind {
+        (s.offset, s.radius, s.color) = ((40.0, 0.0), 0.0, Color { a: 0.5, ..Color::BLACK });
+    }
+    d.get_mut(g).unwrap().effects = vec![shadow];
+    let (diff, _) = crate::plus_darker_tests::pdf_vs_png(&d, f);
+    assert!(diff <= 4, "{diff}");
 }
 
 /// A frame's fill goes on into the print bleed under a mask with a background blur, so the blur doesn't fade at the trim.
