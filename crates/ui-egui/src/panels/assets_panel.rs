@@ -336,6 +336,9 @@ pub(crate) fn thumbnail_pixmap_for_setting(
     } else {
         figcraft_render::render_node(doc, id, scale)
     }?;
+    if setting.trim && setting.format.is_raster() {
+        pix = figcraft_engine::cmd::file::trimmed(pix);
+    }
     if setting.format == figcraft_doc::ExportFormat::Jpg {
         figcraft_render::flatten_over_white(&mut pix);
     }

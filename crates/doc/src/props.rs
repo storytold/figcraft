@@ -1778,6 +1778,9 @@ pub struct ExportSetting {
     #[serde(skip_serializing_if = "is_false")]
     #[serde(alias = "include_bounding_box")]
     pub include_bounding_box: bool,
+    /// PNG, JPG and WebP: leave out the rows and columns at the edges where nothing shows.
+    #[serde(skip_serializing_if = "is_false")]
+    pub trim: bool,
     /// SVG: text as outlines (on) or as `<text>` elements (off).
     #[serde(skip_serializing_if = "is_true")]
     #[serde(alias = "svg_outline_text")]
@@ -1927,6 +1930,7 @@ impl Default for ExportSetting {
             print: PrintSettings::default(),
             contents_only: true,
             include_bounding_box: false,
+            trim: false,
             svg_outline_text: true,
             svg_id_attribute: false,
             svg_simplify_stroke: true,

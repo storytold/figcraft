@@ -44,6 +44,7 @@ pub(crate) fn starting_points(page: &Value) -> Vec<Value> {
 /// Layer `l`'s export options as REST `exportSettings`.
 pub(crate) fn export_settings(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
     let formats = l.get("exportOptions").and_then(|o| o.get("exportFormats")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let trim = l.get("exportOptions").and_then(|o| o.get("shouldTrim")).and_then(Value::as_bool) == Some(true);
     let mut out = Vec::new();
     for f in formats.iter().take(MAX_EXPORTS) {
         let format = match str_field(f, "fileFormat").unwrap_or("png").to_ascii_lowercase().as_str() {
@@ -67,7 +68,7 @@ pub(crate) fn export_settings(cx: &mut Cx, l: &Value, node: &mut JsonMap<String,
         if f.get("namingScheme").and_then(Value::as_i64) == Some(1) && !name.is_empty() {
             cx.warn("export names Sketch puts before the layer name come after it");
         }
-        out.push(json!({"format": format, "suffix": name, "constraint": constraint}));
+        out.push(json!({"format": format, "suffix": name, "constraint": constraint, "trim": trim}));
     }
     if !out.is_empty() {
         node.insert("exportSettings".into(), Value::Array(out));
