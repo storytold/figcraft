@@ -11,10 +11,12 @@ pub use kurbo::{Affine, BezPath, Point, Rect, Shape, Size, Vec2};
 use kurbo::ParamCurve;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+mod border;
 pub mod measure;
 mod simplify;
 mod smooth;
 mod transform;
+pub use border::*;
 pub use simplify::simplify_path;
 pub use smooth::smooth_stroke;
 pub use transform::*;
