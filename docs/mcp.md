@@ -1133,11 +1133,18 @@ tips; headless, it only sets the preference.
 
 `data.fill {id, rows, gap?, formats?, dir?, format?, scale?}` repeats a frame once per row (a carousel, a set
 of posts, a card per item) in one undo step: each key of a row names layers in the copy, and a
-string (or number) sets their text, `{text?, fill?, visible?}` sets more; `name` names the copy
+string (or number) sets their text, `{text?, fill?, image?, visible?}` sets more; `name` names the copy
 (default "<frame> <n>"). Copies go in a row to the right, `gap` apart (default 100). With `dir`, each
 copy is exported there as `<name>.<format>` (png by default) after the edits land. Returns `{ids,
 missing (keys no layer is named), files?, errors?}`. `errors` lists the exports that failed as
 `[{id, path, error}]`; the copies stay, and the files that were written are in `files`.
+
+For a different picture in each copy, use `{"Photo": {"image": "…"}}` with the `image` key
+returned by `image.place` in this document. The top image fill keeps its crop and adjustments.
+Text uses the fills shared by its characters. Different fills across characters are refused.
+A layer without an image gets one above its existing fills. Use either `image` or `fill` for
+a layer. Unknown or unavailable images stop the batch before any copies or exports are made.
+The command accepts only document image keys for this field, never paths or URLs.
 
 Copy that changes length per row can size itself: `{"Headline": {"text": "…", "fit": {"maxLines": 2}}}` runs
 `text.fit` on those layers after the text is set.

@@ -140,3 +140,96 @@ fn review_export_names_are_unique_and_failures_are_reported() {
     assert_eq!(r["errors"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(s.doc().unwrap().contains(NodeId(r["ids"][0].as_u64().unwrap())));
 }
+
+#[test]
+fn rows_reuse_document_images_across_sizes_and_keep_the_templates_crop() {
+    use base64::Engine as _;
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind};
+
+    // Two small PNGs generated here, with different aspect ratios.
+    let place = |s: &mut Session, w, h| {
+        let bytes = figcraft_render::encode_png(&figcraft_render::Pixmap::new(w, h).unwrap()).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        ex(s, "image.place", json!({"data":data,"x":-30,"y":0}))["image"].as_str().unwrap().to_owned()
+    };
+    let mut s = Session::new();
+    let original = place(&mut s, 2, 4);
+    let next = place(&mut s, 5, 3);
+    let f = post(&mut s);
+    let badge = |s: &Session, frame| {
+        let doc = s.doc().unwrap();
+        doc.subtree(frame).into_iter().find(|id| doc.node(*id).unwrap().name == "Badge").unwrap()
+    };
+    let target = badge(&s, f);
+    let solid = s.doc().unwrap().node(target).unwrap().fills.clone();
+    let first = ex(&mut s, "data.fill", json!({"id":f,"rows":[{"Badge":{"image":next}}]}));
+    let frame = crate::params::id_of(&first["ids"][0]).unwrap();
+    let fills = &s.doc().unwrap().node(badge(&s, frame)).unwrap().fills;
+    assert!(fills.starts_with(&solid));
+    assert!(matches!(&fills.last().unwrap().kind, PaintKind::Image(img) if img.image == next));
+    s.undo().unwrap();
+    let mut paint = Paint::image(&original, ImageScaleMode::Crop);
+    let PaintKind::Image(ref mut image) = paint.kind else { panic!() };
+    image.crop = Some([0.6, 0.0, 0.0, 0.5, 0.2, 0.1]);
+    ex(&mut s, "fill.add", json!({"id":target, "paint":paint}));
+    let before = s.doc().unwrap().node(target).unwrap().fills.clone();
+    let out = ex(
+        &mut s,
+        "data.fill",
+        json!({"id":f, "formats":[{"width":400,"height":200},{"width":200,"height":400}],
+        "rows":[{"Title":"Summer","Badge":{"image":next}},{"Title":"Winter","Badge":{"image":original}}]}),
+    );
+    let copies: Vec<_> = out["ids"].as_array().unwrap().iter().map(|v| crate::params::id_of(v).unwrap()).collect();
+    assert_eq!(copies.len(), 4);
+    for (i, &id) in copies.iter().enumerate() {
+        let mut expected = before.clone();
+        let PaintKind::Image(img) = &mut expected.last_mut().unwrap().kind else { panic!() };
+        if i < 2 {
+            img.image.clone_from(&next);
+        }
+        assert_eq!(s.doc().unwrap().node(badge(&s, id)).unwrap().fills, expected);
+        assert_eq!(text(&s, id, "Title"), if i < 2 { "Summer" } else { "Winter" });
+    }
+    assert_eq!(s.doc().unwrap().node(target).unwrap().fills, before);
+    s.undo().unwrap();
+    assert!(copies.iter().all(|i| !s.doc().unwrap().contains(*i)));
+    let before = s.doc().unwrap().node(s.page().unwrap()).unwrap().children.clone();
+    for invalid in [json!({"image":"absent"}), json!({"image":next,"fill":"#ffffff"}), json!({"image":{"path":"photo.png"}})] {
+        assert!(s.execute("data.fill", &json!({"id":f,"rows":[{"Title":"First"},{"Badge":invalid}]})).is_err());
+        assert_eq!(s.doc().unwrap().node(s.page().unwrap()).unwrap().children, before, "the whole batch rolls back");
+    }
+}
+
+#[test]
+fn an_image_row_uses_the_characters_shared_crop_and_refuses_mixed_fills() {
+    use base64::Engine as _;
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind};
+
+    let mut s = Session::new();
+    let f = post(&mut s);
+    let title = |s: &Session, frame| {
+        let doc = s.doc().unwrap();
+        doc.subtree(frame).into_iter().find(|id| doc.node(*id).unwrap().name == "Title").unwrap()
+    };
+    let id = title(&s, f);
+    let bytes = figcraft_render::encode_png(&figcraft_render::Pixmap::new(4, 3).unwrap()).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let key = ex(&mut s, "image.place", json!({"data":data,"x":-30,"y":0}))["image"].as_str().unwrap().to_owned();
+    let mut paint = Paint::image("old", ImageScaleMode::Crop);
+    let PaintKind::Image(ref mut image) = paint.kind else { panic!() };
+    image.crop = Some([0.6, 0.0, 0.0, 0.5, 0.2, 0.1]);
+    let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(id).unwrap().kind else { panic!() };
+    t.style.fills = Some(vec![paint.clone()]);
+    let params = json!({"id":f,"rows":[{"Title":{"image":key}}]});
+    let out = ex(&mut s, "data.fill", params.clone());
+    let copy = crate::params::id_of(&out["ids"][0]).unwrap();
+    let displayed = crate::cmd::lists::displayed_fills(s.doc().unwrap().node(title(&s, copy)).unwrap()).unwrap();
+    let PaintKind::Image(ref mut image) = paint.kind else { panic!() };
+    image.image = key;
+    assert_eq!(displayed, &[paint]);
+    s.undo().unwrap();
+    ex(&mut s, "text.style", json!({"id":id, "start":1,"end":3,"textFills":["#FF0000"]}));
+    let before = s.doc().unwrap().node(s.page().unwrap()).unwrap().children.clone();
+    assert!(s.execute("data.fill", &params).is_err());
+    assert_eq!(s.doc().unwrap().node(s.page().unwrap()).unwrap().children, before);
+}

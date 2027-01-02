@@ -1,8 +1,9 @@
 //! `data.fill`: one frame repeated per row of data (a carousel, a set of posts, cards from a
-//! list): each copy gets its row's texts, colours and visibility on the layers named by the row's
+//! list): each copy gets its row's texts, colours, images and visibility on the layers named by the row's
 //! keys, in one undo step, and optionally each copy exported as a file. Agents make a series with
 //! one call instead of a duplicate, a lookup and an edit per layer and an export per copy.
 
+use figcraft_color::{ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::NodeId;
 use serde_json::{Value, json};
 
@@ -17,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "data.fill",
         "Fill copies with data",
-        "{id (the frame to repeat), rows: [{<layer name>: text | {text?, fill? (#rrggbb), visible?, fit? (true or text.fit's {maxLines?, minSize?, orphans?}: size the text to its box)}, name? (the copy's name)}] (every layer with that name in the copy; up to 500 rows), gap? (between copies, placed in a row to the right; default 100), formats? ([{name?, width, height}]: each row once per size, the copy resized so its auto layout reflows and named <name>-<format name>; e.g. feed 1080×1350, story 1080×1920, square 1080×1080), dir? (export each copy there as <name>.<format>), format? (png|jpg|webp|svg|pdf; default png), scale? (default 1)}  one undo step  → {ids (the copies, in row order), missing (keys no layer is named), files? (paths written, one per copy: same file names get a numbered suffix), errors? ([{id, path, error}] for exports that failed; the copies stay)}",
+        "{id (the frame to repeat), rows: [{<layer name>: text | {text?, fill? (#rrggbb) | image? (document image key from image.place, replaces the top image fill or adds one), visible?, fit? (true or text.fit's {maxLines?, minSize?, orphans?}: size the text to its box)}, name? (the copy's name)}] (every layer with that name in the copy; up to 500 rows), gap? (between copies, placed in a row to the right; default 100), formats? ([{name?, width, height}]: each row once per size, the copy resized so its auto layout reflows and named <name>-<format name>; e.g. feed 1080×1350, story 1080×1920, square 1080×1080), dir? (export each copy there as <name>.<format>), format? (png|jpg|webp|svg|pdf; default png), scale? (default 1)}  one undo step  → {ids (the copies, in row order), missing (keys no layer is named), files? (paths written, one per copy: same file names get a numbered suffix), errors? ([{id, path, error}] for exports that failed; the copies stay)}",
         false,
         fill
     )]
@@ -40,6 +41,7 @@ fn fill(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Array(a)) if a.iter().all(Value::is_object) && a.len() <= MAX_ROWS => a.clone(),
         _ => return Err(bad(CMD, "rows: an array of objects (up to 500)")),
     };
+    validate_images(s, &rows)?;
     let gap = num_or(p, "gap", 100.0);
     if !gap.is_finite() {
         return Err(bad(CMD, "gap: a number"));
@@ -141,6 +143,47 @@ fn copy_row(
     Ok(Some((copy, name)))
 }
 
+/// Check each image once, before making copies in any format. A lazy image
+/// may still have a key after its backing file becomes unavailable.
+fn validate_images(s: &Session, rows: &[Value]) -> Result<()> {
+    let doc = s.doc()?;
+    let mut checked = std::collections::HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        for (key, field) in row.as_object().into_iter().flatten() {
+            let Some(image) = field.get("image") else { continue };
+            if key == "name" {
+                continue;
+            }
+            let invalid = |why: &str| bad(CMD, format!("row {}, {key}: {why}", i + 1));
+            if field.get("fill").is_some() {
+                return Err(invalid("choose either fill or image"));
+            }
+            let image = image.as_str().ok_or_else(|| invalid("image must be a document image key"))?;
+            if checked.insert(image) && !doc.images.get(image).is_some_and(|data| data.bytes_available()) {
+                return Err(invalid("the image isn't available in this document"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fill_image(s: &mut Session, id: NodeId, image: &str) -> Result<()> {
+    let node = s.doc()?.get(id)?;
+    if !crate::cmd::create::accepts_image_fill(&node.kind) {
+        return Err(bad(CMD, format!("{} cannot take an image fill", node.name)));
+    }
+    let fills = crate::cmd::lists::displayed_fills(node).ok_or_else(|| bad(CMD, format!("{} has different fills across characters", node.name)))?;
+    if let Some((index, paint)) = fills.iter().enumerate().rfind(|(_, p)| matches!(p.kind, PaintKind::Image(_))) {
+        let mut paint = paint.clone();
+        crate::cmd::image::set_image(&mut paint, image);
+        s.execute("fill.set", &json!({"id":id, "index":index, "paint":paint}))?;
+    } else {
+        let paint = Paint::image(image, ImageScaleMode::Fill);
+        s.execute("fill.add", &json!({"id":id, "paint":paint}))?;
+    }
+    Ok(())
+}
+
 /// Give every layer named `key` in `copy` the row's `value`: its text, fill, visibility and fit.
 /// A key no layer has goes on `missing` (once).
 fn fill_layers(s: &mut Session, copy: NodeId, (key, value): (&str, &Value), missing: &mut Vec<String>) -> Result<()> {
@@ -172,6 +215,9 @@ fn fill_layers(s: &mut Session, copy: NodeId, (key, value): (&str, &Value), miss
         }
         if let Some(f) = fill {
             s.execute("node.set", &json!({"id": t, "props": {"fills": [f]}}))?;
+        }
+        if let Some(image) = value.get("image").and_then(Value::as_str) {
+            fill_image(s, t, image)?;
         }
         if let Some(v) = visible {
             s.execute("node.set", &json!({"id": t, "props": {"visible": v}}))?;
