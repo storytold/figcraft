@@ -1,5 +1,5 @@
 //! The sets board shapes come in, which the More shapes panel shows and searches, and the outlines
-//! only those sets have: architecture and network symbols, UML activity and state symbols, and
+//! only those sets have: architecture and network symbols, UML symbols, and
 //! journey and site map blocks, all drawn for FigCraft.
 
 use figcraft_geom::kurbo::{Ellipse, RoundedRect};
@@ -28,7 +28,7 @@ impl ShapeSet {
             ShapeSet::Basic => ("basic", "Basic shapes"),
             ShapeSet::Flowchart => ("flowchart", "Flowchart"),
             ShapeSet::Architecture => ("architecture", "Architecture and network"),
-            ShapeSet::Uml => ("uml", "UML activity and state"),
+            ShapeSet::Uml => ("uml", "UML diagrams"),
             ShapeSet::Journey => ("journey", "Journey and site map"),
         }
     }
@@ -83,8 +83,8 @@ impl ShapeSet {
                 SummingJunction,
                 Or,
             ],
-            ShapeSet::Architecture => &[Server, Database, Cloud, User, Queue, Firewall, Browser, MobileDevice],
-            ShapeSet::Uml => &[Action, Diamond, State, FinalNode, SendSignal, ReceiveSignal],
+            ShapeSet::Architecture => &[Server, Database, Cloud, User, Queue, Firewall, Browser, MobileDevice, ErdEntity],
+            ShapeSet::Uml => &[Action, Diamond, State, FinalNode, SendSignal, ReceiveSignal, UmlClass],
             ShapeSet::Journey => &[User, Page, PageGroup, Milestone, Chevron, SpeechBubble, ArrowRight],
         }
     }
@@ -99,11 +99,16 @@ impl ShapeSet {
             .collect()
     }
 
+    /// The original UML group name remains searchable for its activity and state symbols.
+    pub fn search_alias(self, shape: BoardShape) -> Option<&'static str> {
+        (self == ShapeSet::Uml && shape != BoardShape::UmlClass).then_some("UML activity and state")
+    }
+
     /// Whether search `query` finds `shape` in this set: every word of it is part of the shape's
     /// English name or its other words, or of this set's name (not another set's, so a set's name
     /// finds only the shapes under it), ignoring case. An empty query finds every shape.
     pub fn finds(self, shape: BoardShape, query: &str) -> bool {
-        let hay = format!("{} {} {}", shape.label(), shape.keywords(), self.label()).to_lowercase();
+        let hay = format!("{} {} {} {}", shape.label(), shape.keywords(), self.label(), self.search_alias(shape).unwrap_or_default()).to_lowercase();
         query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
     }
 }
@@ -120,6 +125,8 @@ impl BoardShape {
             BoardShape::Firewall => "security wall network",
             BoardShape::Browser => "web website window app",
             BoardShape::MobileDevice => "phone tablet app",
+            BoardShape::UmlClass => "attributes methods operations object",
+            BoardShape::ErdEntity => "relationship diagram schema table key",
             BoardShape::Action => "activity task step",
             BoardShape::State => "status",
             BoardShape::FinalNode => "end stop final",

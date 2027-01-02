@@ -105,8 +105,33 @@ fn searching_finds_shapes_by_name_word_and_set() {
     // name or word finds it in every set it is in.
     let uml = ShapeSet::search("uml");
     assert!(uml.len() == 1 && uml[0].0 == ShapeSet::Uml && uml[0].1.contains(&BoardShape::Diamond), "{uml:?}");
+    let activity = found("UML activity and state");
+    assert!(activity.contains(&BoardShape::Diamond) && !activity.contains(&BoardShape::UmlClass));
     let decision = ShapeSet::search("decision");
     assert!(decision.iter().any(|(s, _)| *s == ShapeSet::Basic) && decision.iter().any(|(s, _)| *s == ShapeSet::Uml), "{decision:?}");
+}
+
+#[test]
+fn diagram_boxes_keep_the_title_above_the_compartments() {
+    for (query, rows) in [("uml class", 3), ("erd entity", 2)] {
+        let found: Vec<_> = ShapeSet::search(query).into_iter().flat_map(|(_, shapes)| shapes).collect();
+        let [shape] = found[..] else { panic!("expected one diagram box for {query}, got {found:?}") };
+        for (w, h) in [(240.0, 120.0), (120.0, 240.0)] {
+            let path = shape.path(w, h);
+            let dividers: Vec<_> = path
+                .segments()
+                .filter_map(|s| match s {
+                    figcraft_geom::kurbo::PathSeg::Line(l) if l.p0.y == l.p1.y && l.p0.y > 0.0 && l.p0.y < h && (l.p1.x - l.p0.x).abs() == w => {
+                        Some(l.p0.y)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(dividers.len() + 1, rows, "{query}");
+            let [top, _, bottom, _] = shape.text_insets();
+            assert!(top < 1.0 - bottom && dividers.iter().all(|y| (1.0 - bottom) * h < *y), "{query}");
+        }
+    }
 }
 
 /// Connectors attach to the middle of a shape's sides, so on the further shapes those points are

@@ -84,7 +84,7 @@ fn a_shape_grows_down_to_fit_its_text_and_shrinks_back_to_its_height() {
 
 #[test]
 fn every_kind_of_shape_fits_its_text() {
-    for kind in ["ellipse", "diamond", "triangle", "star", "plus", "speechBubble", "database"] {
+    for kind in ["ellipse", "diamond", "triangle", "star", "plus", "speechBubble", "database", "umlClass", "erdEntity"] {
         let mut s = board();
         let (sh, text) = shape(&mut s, kind);
         fill(&mut s, text);
