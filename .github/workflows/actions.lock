@@ -8,7 +8,7 @@ workflows:
     '.github/workflows/house-rules.yml': []
     '.github/workflows/lockfile.yml':
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@v2.23.0'
+        - 'step-security/harden-runner@v2.24.1'
     '.github/workflows/nightly-dispatch.yml': []
     '.github/workflows/nightly-sign.yml': []
     '.github/workflows/nightly.yml': []
@@ -16,13 +16,13 @@ workflows:
     '.github/workflows/notify-services.yml': []
     '.github/workflows/packaging-lint.yml':
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@v2.23.0'
+        - 'step-security/harden-runner@v2.24.1'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@v2.23.0'
+        - 'step-security/harden-runner@v2.24.1'
     '.github/workflows/server-image.yml':
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@v2.23.0'
+        - 'step-security/harden-runner@v2.24.1'
     '.github/workflows/sonarcloud.yml': []
     '.github/workflows/windows-arm64.yml': []
 dependencies:
@@ -31,8 +31,8 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
-    'step-security/harden-runner@v2.23.0':
-        ref: 'v2.23.0'
-        commit: 'sha1-aebdcf6156ab6691adf63218240e476564a1ed4c'
+    'step-security/harden-runner@v2.24.1':
+        ref: 'v2.24.1'
+        commit: 'sha1-2729a7c62761011636927c1fdd6ae297c79cf96c'
         owner_id: 88700172
         repo_id: 422287306
