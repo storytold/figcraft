@@ -191,6 +191,8 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     let mut node = base(l, "INSTANCE", parent, world, w, h, root);
     node.insert("componentId".into(), json!(str_field(&m, "do_objectID").unwrap_or(sid)));
     frame_look(cx, &m, w, h, &mut node);
+    // It blends by its own mode; the master's is the master's alone.
+    node.remove("blendMode");
     // An instance shows its master's background (its fills, or an older file's background
     // colour) only when the master includes it both in instances and in exports.
     let shown = bool_field(&m, "includeBackgroundColorInInstance") == Some(true) && bool_field(&m, "includeBackgroundColorInExport") == Some(true);
