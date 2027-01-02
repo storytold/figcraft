@@ -266,7 +266,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
             position.apply(doc, i);
         }
     }
-    crate::cmd::styles::detach_edited(doc, &before);
+    crate::cmd::styles::detach_edited_with_props(doc, &before, |id| Some(skipped.get(&id).unwrap_or(&props)));
     if let Some(o) = pivot {
         for (i, q) in pinned {
             let d = o - doc.world_transform(i) * q;
