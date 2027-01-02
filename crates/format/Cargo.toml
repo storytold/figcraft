@@ -57,6 +57,10 @@ craft-color-transform = { workspace = true }
 craft-crop-geom = { workspace = true }
 craft-heif = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The Sketch hue tests make their own stills and timed HEVC samples.
+craft-heif = { workspace = true, features = ["test-support"] }
+
 [dev-dependencies]
 # Tests make their own clips (`video::test_clip`).
 craft-video = { workspace = true, features = ["h264-decode", "h264-encode", "av1-encode", "vp9-decode", "vp9-encode", "vp8-decode", "vp8-encode"] }

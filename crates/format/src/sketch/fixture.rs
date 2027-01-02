@@ -6,6 +6,68 @@ use std::io::Write;
 
 use serde_json::{Value, json};
 
+/// Two timed pictures. If a primary item already exists, append the track at
+/// the end, preserving the original item's file offsets and file-type box.
+pub(super) fn image_sequence(prefix: &[u8], entry: craft_media::isobmff::SampleEntry, samples: [(&[u8], bool); 2]) -> Vec<u8> {
+    use craft_media::isobmff::{Brand, Mp4Writer, TrackConfig, WriteSample, WriterOptions, open};
+
+    let mut out = std::io::Cursor::new(prefix.to_vec());
+    out.set_position(prefix.len() as u64);
+    let mut mux = Mp4Writer::new(out, WriterOptions::new(Brand::Mp4)).unwrap();
+    let id = mux.add_track(TrackConfig::new(entry, 10)).unwrap();
+    for (data, is_sync) in samples {
+        mux.write_sample(id, WriteSample { data, duration: 1, composition_offset: 0, is_sync }).unwrap();
+    }
+    let mut file = mux.finish().unwrap().into_inner();
+    let added = &mut file[prefix.len()..];
+    if !prefix.is_empty() {
+        // Make the muxer's second ftyp padding without moving the samples.
+        assert_eq!(&added[4..8], b"ftyp");
+        added[4..8].copy_from_slice(b"free");
+    }
+    picture_track(added, prefix.len() as u64);
+
+    // Read from the entire file. A decodable primary item alone proves nothing about the track.
+    let movie = open(file.as_slice()).unwrap();
+    assert_eq!(movie.tracks[0].samples.len(), samples.len());
+    for (index, (data, _)) in samples.into_iter().enumerate() {
+        assert_eq!(movie.read_sample(file.as_slice(), 0, index).unwrap(), data);
+    }
+    file
+}
+
+fn picture_track(added: &mut [u8], prefix: u64) {
+    use craft_media::isobmff::boxes::boxes;
+
+    fn child<'a>(parent: &'a mut [u8], kind: &[u8; 4]) -> &'a mut [u8] {
+        let range = boxes(parent).map(Result::unwrap).find(|b| b.kind == kind).unwrap().payload_range();
+        &mut parent[range]
+    }
+    let mdia = child(child(child(added, b"moov"), b"trak"), b"mdia");
+    let handler = &mut child(mdia, b"hdlr")[8..12];
+    assert_eq!(handler, b"vide");
+    handler.copy_from_slice(b"pict");
+    if prefix == 0 {
+        return;
+    }
+    // Mp4Writer counts from where it started writing. Both kinds of chunk table
+    // must instead point into the combined file, including the primary item.
+    let stbl = child(child(mdia, b"minf"), b"stbl");
+    let offsets = boxes(stbl).map(Result::unwrap).find(|b| b.kind == b"stco" || b.kind == b"co64").unwrap();
+    let width = if offsets.kind == b"stco" { 4 } else { 8 };
+    let range = offsets.payload_range();
+    let table = &mut stbl[range];
+    let count = u32::from_be_bytes(table[4..8].try_into().unwrap()) as usize;
+    assert_eq!(table.len(), 8 + count * width);
+    for field in table[8..].chunks_exact_mut(width) {
+        let mut bytes = [0; 8];
+        bytes[8 - width..].copy_from_slice(field);
+        let offset = u64::from_be_bytes(bytes).checked_add(prefix).unwrap();
+        assert!(width == 8 || u32::try_from(offset).is_ok());
+        field.copy_from_slice(&offset.to_be_bytes()[8 - width..]);
+    }
+}
+
 /// A `.sketch` zip: `document.json`, `meta.json` saying `app_version` / `version`, one
 /// `pages/<id>.json` per page and any other `files` (images, fonts).
 pub(crate) fn sketch_zip(app_version: &str, version: u64, document: Value, pages: &[Value], files: &[(&str, &[u8])]) -> Vec<u8> {

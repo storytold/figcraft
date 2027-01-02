@@ -200,6 +200,62 @@ fn fill(grey: f64) -> Value {
     json!({"style": {"fills": [{"isEnabled": true, "fillType": 0, "color": {"red": grey, "green": grey, "blue": grey, "alpha": 1}}]}})
 }
 
+/// A third of a turn carries red to green before the editable image filters run.
+/// The same turn on a linear PNG must not darken a neutral sample (#4267).
+#[test]
+fn bitmap_hue_renders_with_the_other_adjustments_and_the_png_colour_space() {
+    let bitmap = |name, hue, mixed| {
+        let mut controls = json!({"_class": "colorControls", "isEnabled": true, "hue": hue});
+        if mixed {
+            controls["saturation"] = json!(0.5);
+            controls["contrast"] = json!(0.8);
+            controls["brightness"] = json!(0.1);
+        }
+        shape(
+            "bitmap",
+            name,
+            [0.0, 0.0, 16.0, 16.0],
+            json!({
+                "image": {"_class": "MSJSONFileReference", "_ref": format!("images/{name}")},
+                "style": {"colorControls": controls}
+            }),
+        )
+    };
+    let turn = std::f64::consts::TAU / 3.0;
+    let layers = [bitmap("Shifted", turn, true), bitmap("Green", 0.0, true), bitmap("Linear", turn, false), bitmap("LinearGreen", 0.0, false)];
+    let archive = sketch_with("50.2", &[("A", "Page")], &layers);
+    let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(archive)).unwrap();
+    for (name, rgb) in [("Shifted", [255, 0, 0]), ("Green", [0, 255, 0]), ("Linear", [128, 64, 32]), ("LinearGreen", [32, 128, 64])] {
+        let source = image::RgbImage::from_fn(16, 16, |x, _| image::Rgb(if x < 8 { rgb } else { [128; 3] }));
+        let mut png = Vec::new();
+        source.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        if name.starts_with("Linear") {
+            // Linear light with non-sRGB primaries. Both declarations affect the displayed RGB.
+            let primaries: Vec<u8> = [31270u32, 32900, 64000, 33000, 21000, 71000, 15000, 6000].into_iter().flat_map(u32::to_be_bytes).collect();
+            png = figcraft_render::png_insert_chunk(png, b"cHRM", &primaries);
+            png = figcraft_render::png_insert_chunk(png, b"gAMA", &100_000u32.to_be_bytes());
+        }
+        zip.start_file(format!("images/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&png).unwrap();
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(zip.finish().unwrap().into_inner());
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "hue.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let render = |name: &str| {
+        let id = doc.nodes().find(|n| n.name == name).unwrap().id;
+        figcraft_render::render_node(doc, id, 1.0).unwrap()
+    };
+    let mixed = render("Shifted").pixel(4, 8).unwrap();
+    assert_eq!(mixed, render("Green").pixel(4, 8).unwrap());
+    assert!(mixed.green() > mixed.red() && mixed.red() > 0, "{mixed:?}");
+    let linear = render("Linear");
+    assert_eq!(linear.pixel(4, 8), render("LinearGreen").pixel(4, 8));
+    let grey = linear.pixel(12, 8).unwrap();
+    // Linear 128/255 encodes as about 188 in sRGB.
+    assert!([grey.red(), grey.green(), grey.blue()].iter().all(|v| v.abs_diff(188) <= 2), "{grey:?}");
+}
+
 /// Sketch draws a mask's own fill under what it clips; the clipped layers show inside it.
 #[test]
 fn sketch_masks_show_their_content() {

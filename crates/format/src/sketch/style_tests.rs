@@ -432,6 +432,173 @@ fn bitmap_color_controls_become_filters() {
     assert!(warnings.iter().any(|w| w.contains("hue")), "{warnings:?}");
 }
 
+fn hue_bitmap(name: &str, radians: f64) -> Value {
+    let mut layer = r(name);
+    layer["_class"] = json!("bitmap");
+    layer["image"] = json!({"_class": "MSJSONFileReference", "_ref": "images/shared"});
+    layer["style"]["colorControls"] = json!({"_class": "colorControls", "isEnabled": true, "hue": radians});
+    layer
+}
+
+#[test]
+fn bitmap_hue_is_local_to_the_paint_and_survives_reopen_and_export() {
+    use std::f64::consts::{PI, TAU};
+
+    // A third of a turn cycles the RGB channels. Alpha and grey pixels stay put.
+    let mut source = image::RgbaImage::new(4, 1);
+    source.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+    source.put_pixel(1, 0, image::Rgba([121, 62, 33, 107]));
+    source.put_pixel(2, 0, image::Rgba([80, 80, 80, 255]));
+    source.put_pixel(3, 0, image::Rgba([41, 12, 72, 0]));
+    let mut png = Vec::new();
+    source.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut off = hue_bitmap("Disabled", PI);
+    off["style"]["colorControls"]["isEnabled"] = json!(false);
+    let mut adjusted = hue_bitmap("Adjusted", TAU / 3.0);
+    adjusted["style"]["colorControls"]["saturation"] = json!(1.25);
+    adjusted["style"]["colorControls"]["contrast"] = json!(0.8);
+    adjusted["style"]["colorControls"]["brightness"] = json!(0.1);
+    let pattern = json!({"isEnabled": true, "fillType": 4, "image": {"_ref": "images/shared"}});
+    adjusted["style"]["fills"] = json!([pattern]);
+    let layers = vec![
+        adjusted,
+        hue_bitmap("Original", 0.0),
+        hue_bitmap("Positive", TAU / 3.0),
+        hue_bitmap("Negative", -TAU / 3.0),
+        hue_bitmap("Half", PI),
+        hue_bitmap("Back", -PI),
+        hue_bitmap("Full", TAU),
+        off,
+    ];
+    let (doc, warnings) = open_doc(document(&["P"]), layers, &[("images/shared", &png)]);
+    let paint = |name, index: usize| {
+        let PaintKind::Image(img) = &node(&doc, name).fills[index].kind else { panic!("no image on {name}") };
+        img
+    };
+    let original = &paint("Original", 0).image;
+    assert_eq!(doc.images[original].bytes().unwrap().as_slice(), png);
+    assert_eq!(&paint("Disabled", 0).image, original);
+    assert_eq!(&paint("Full", 0).image, original);
+    assert_eq!(&paint("Adjusted", 1).image, original, "a pattern above the bitmap is a separate paint");
+    assert_eq!(paint("Adjusted", 0).image, paint("Positive", 0).image);
+    assert_eq!(paint("Half", 0).image, paint("Back", 0).image);
+    let filters = paint("Adjusted", 0).filters;
+    assert!(filters.saturation > 0.0 && filters.contrast < 0.0 && filters.exposure > 0.0);
+
+    let check = |doc: &Document| {
+        let pixels = |name| {
+            let PaintKind::Image(img) = &node(doc, name).fills[0].kind else { panic!("no image on {name}") };
+            image::load_from_memory(&doc.images[&img.image].bytes().unwrap()).unwrap().to_rgba8()
+        };
+        assert_eq!(pixels("Original"), source);
+        let positive = pixels("Positive");
+        assert_eq!(positive.get_pixel(0, 0).0, [0, 255, 0, 255]);
+        assert_eq!(positive.get_pixel(1, 0).0, [33, 121, 62, 107]);
+        assert_eq!(positive.get_pixel(2, 0), source.get_pixel(2, 0));
+        assert_eq!(positive.get_pixel(3, 0).0[3], 0);
+        assert_eq!(pixels("Negative").get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(pixels("Half").get_pixel(0, 0).0, [0, 255, 255, 255]);
+    };
+    check(&doc);
+    assert!(warnings.iter().any(|w| w.contains("hue") && w.contains("pixels")), "{warnings:?}");
+    let (saved, _) = crate::load_bytes(&crate::save_bytes(&doc, None).unwrap()).unwrap();
+    check(&saved);
+    let (export, _) = crate::fig::export(&saved, None).unwrap();
+    check(&crate::fig::import(&export, "reopened.fig").unwrap().0);
+}
+
+#[test]
+fn bitmap_hue_keeps_sixteen_bit_precision_without_an_unused_copy() {
+    let source = image::ImageBuffer::from_pixel(1, 1, image::Rgba([50001u16, 15002, 3003, 38004]));
+    let mut png = Vec::new();
+    source.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let (doc, _) = open_doc(document(&["P"]), vec![hue_bitmap("Photo", std::f64::consts::TAU / 3.0)], &[("images/shared", &png)]);
+    let PaintKind::Image(img) = &node(&doc, "Photo").fills[0].kind else { panic!("no image") };
+    let adjusted = image::load_from_memory(&doc.images[&img.image].bytes().unwrap()).unwrap().to_rgba16();
+    assert_eq!(adjusted.get_pixel(0, 0).0, [3003, 50001, 15002, 38004]);
+    assert_eq!(doc.images.len(), 1);
+}
+
+#[test]
+fn bitmap_hue_zero_turns_do_not_reencode_or_warn() {
+    let mut png = Vec::new();
+    image::RgbImage::new(1, 1).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let layers = vec![hue_bitmap("Zero", 0.0), hue_bitmap("Full", -std::f64::consts::TAU)];
+    let (doc, warnings) = open_doc(document(&["P"]), layers, &[("images/shared", &png)]);
+    assert!(!warnings.iter().any(|w| w.contains("hue")), "{warnings:?}");
+    assert_eq!(doc.images.len(), 1);
+    assert_eq!(doc.images.values().next().unwrap().bytes().unwrap().as_slice(), png);
+}
+
+#[test]
+fn bitmap_hue_keeps_an_animation_intact_and_reports_what_was_skipped() {
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        let frames = [[255, 0, 0, 255], [0, 255, 0, 255]].map(|rgba| image::Frame::new(image::RgbaImage::from_pixel(2, 1, image::Rgba(rgba))));
+        encoder.encode_frames(frames).unwrap();
+    }
+    let (doc, warnings) = open_doc(document(&["P"]), vec![hue_bitmap("Animation", 1.0)], &[("images/shared", &gif)]);
+    let PaintKind::Image(img) = &node(&doc, "Animation").fills[0].kind else { panic!("no image") };
+    assert_eq!(doc.images[&img.image].bytes().unwrap().as_slice(), gif);
+    assert!(warnings.iter().any(|w| w.contains("hue") && w.contains("skipped")), "{warnings:?}");
+}
+
+#[test]
+fn bitmap_hue_keeps_a_heif_sequence_with_a_decodable_primary_still() {
+    use craft_heif::testdata::{Spec, build};
+    use craft_image_codecs::{DecodeOptions, Format, Limits, decode_with, detect};
+    use craft_media::isobmff::{HevcConfig, SampleEntry, boxes::find};
+
+    // At 32 × 32 each image is one coded picture, also usable as a track sample.
+    let picture = |y| build(&Spec::new(32, 32, &|_, _| [y, 90, 170]));
+    let still = picture(90);
+    let other = picture(150);
+    let meta = find(&still, b"meta").unwrap();
+    let iprp = find(&meta[4..], b"iprp").unwrap();
+    let props = find(iprp, b"ipco").unwrap();
+    let config = HevcConfig::parse(find(props, b"hvcC").unwrap()).unwrap();
+    let samples = [&still, &other].map(|image| (find(image, b"mdat").unwrap(), true));
+    let track = image_sequence(&still, SampleEntry::hevc(config, 32, 32), samples);
+    let mut branded = track.clone();
+    branded[20..24].copy_from_slice(b"msf1");
+    let mut declared = still.clone();
+    declared[20..24].copy_from_slice(b"hevc");
+
+    // The movie alone must protect the source, without relying on a sequence
+    // brand or on the decoder running out of room for the primary picture.
+    let limits = Limits { max_pixels: 32 * 32, max_alloc: 64 * 1024, ..Default::default() };
+    for (src, keep) in [(still, false), (track, true), (branded, true), (declared, true)] {
+        assert_eq!(detect(&src), Some(Format::Heif));
+        let decoded = decode_with(&src, &DecodeOptions { keep_orientation: false, limits }).unwrap();
+        assert_eq!(decoded.dimensions(), (32, 32));
+        let (doc, warnings) = open_doc(document(&["P"]), vec![hue_bitmap("Photo", 1.0)], &[("images/shared", &src)]);
+        let PaintKind::Image(img) = &node(&doc, "Photo").fills[0].kind else { panic!("no image") };
+        let bytes = doc.images[&img.image].bytes().unwrap();
+        assert_eq!(doc.images.len(), 1);
+        if keep {
+            assert_eq!(bytes.as_slice(), src);
+        } else {
+            assert_eq!(detect(&bytes), Some(Format::Png));
+        }
+        assert_eq!(warnings.iter().any(|w| w.contains("hue") && w.contains("skipped")), keep, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.contains("hue") && w.contains("applied")), !keep, "{warnings:?}");
+    }
+}
+
+#[test]
+fn bitmap_hue_does_not_replace_an_undecodable_image() {
+    // The dimensions still probe correctly, but the IDAT stream cannot be decoded.
+    let mut broken = Vec::new();
+    image::RgbaImage::new(2, 1).write_to(&mut std::io::Cursor::new(&mut broken), image::ImageFormat::Png).unwrap();
+    let data = broken.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+    broken[data] = 0;
+    let (doc, warnings) = open_doc(document(&["P"]), vec![hue_bitmap("Broken", 1.0)], &[("images/shared", &broken)]);
+    let PaintKind::Image(img) = &node(&doc, "Broken").fills[0].kind else { panic!("no image") };
+    assert_eq!(doc.images[&img.image].bytes().unwrap().as_slice(), broken);
+    assert!(warnings.iter().any(|w| w.contains("hue") && w.contains("skipped")), "{warnings:?}");
+}
+
 /// An alpha mask (`clippingMaskMode` 1) only masks: Sketch doesn't draw its fill under the content.
 #[test]
 fn alpha_masks_draw_no_copy() {

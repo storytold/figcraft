@@ -382,13 +382,18 @@ fn background_blur(b: &Value, radius: f64) -> Value {
     })
 }
 
-/// A bitmap's colour adjustments (`colorControls`: saturation and contrast 0–2 with 1 neutral,
-/// brightness −1–1, hue in radians) as REST image filters; hue has no filter (a note).
-pub(crate) fn color_controls(cx: &mut Cx, style: Option<&Value>) -> Option<Value> {
-    let c = style?.get("colorControls").filter(|c| c.get("isEnabled").and_then(Value::as_bool) == Some(true))?;
+/// A bitmap's colour adjustments. Saturation and contrast (0–2 with 1 neutral) and brightness
+/// (−1–1) remain filters. Carry hue in degrees on this paint until its image is resolved.
+pub(crate) fn color_controls(style: Option<&Value>, paint: &mut Value) {
+    let Some(c) = style.and_then(|s| s.get("colorControls")).filter(|c| c.get("isEnabled").and_then(Value::as_bool) == Some(true)) else {
+        return;
+    };
     let get = |k: &str, neutral: f64| num(c, k).unwrap_or(neutral);
-    if get("hue", 0.0).abs() > 1e-6 {
-        cx.warn("hue changes of bitmaps were skipped");
+    // Follow this importer's radian convention. Normalize so ±π agree and whole turns stay lossless.
+    let turn = std::f64::consts::TAU;
+    let angle = get("hue", 0.0).rem_euclid(turn);
+    if angle.min(turn - angle) > 1e-6 {
+        paint["sketchHue"] = json!(angle.to_degrees());
     }
     // Sketch scales about mid-grey by the contrast and then adds the brightness,
     // (v - 0.5)·C + 0.5 + b; FigCraft multiplies by the exposure E first, (v·E - 0.5)·c + 0.5.
@@ -398,11 +403,11 @@ pub(crate) fn color_controls(cx: &mut Cx, style: Option<&Value>) -> Option<Value
     let c = (contrast - 2.0 * b).clamp(1e-6, 2.0);
     let e = (contrast / c).clamp(0.25, 4.0);
     let c = (contrast / e).clamp(0.0, 2.0);
-    Some(json!({
+    paint["filters"] = json!({
         "saturation": (get("saturation", 1.0) - 1.0).clamp(-1.0, 1.0),
         "contrast": (c - 1.0).clamp(-1.0, 1.0),
         "exposure": (e.log2() / 2.0).clamp(-1.0, 1.0),
-    }))
+    });
 }
 
 /// The variable binding of a colour that names a swatch the file has (`{color: alias}`).
