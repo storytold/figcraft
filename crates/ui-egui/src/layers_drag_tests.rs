@@ -951,6 +951,52 @@ fn dropping_into_grid_preserves_untouched_sibling_order_and_mask_runs() {
     u.frame(vec![]);
     assert_eq!(u.app.session.doc().unwrap(), &before);
 
+    // 0b. With a hidden sibling between mask A and automatic B ([A, H, B] -> panel [B, H, A]),
+    // dropping external automatic D below B must land at [B, D, H, A] while keeping B masked by A.
+    {
+        let mut s = Session::new();
+        let grid = id(s
+            .execute(
+                "node.create",
+                &json!({"type": "frame", "name": "GridHiddenMask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+            )
+            .unwrap());
+        let a = rect(&mut s, Some(grid), "A", 0, json!({"isMask": true, "gridColumn": 1, "gridRow": 0}));
+        let h = rect(&mut s, Some(grid), "H", 80, json!({"visible": false}));
+        let b = rect(&mut s, Some(grid), "B", 160, json!({}));
+        let d = rect(&mut s, None, "D", 320, json!({}));
+        s.execute("select.none", &json!({})).unwrap();
+
+        let mut u = Ui::new(s);
+        u.app.ui.expanded.insert(grid);
+        u.frame(vec![]);
+        assert_eq!(u.app.session.doc().unwrap().node(grid).unwrap().children, vec![a, h, b]);
+        assert_eq!(panel_order(&mut u, &[a, h, b]), vec![b, h, a]);
+
+        let before = u.app.session.doc().unwrap().clone();
+        let undo_before = u.app.session.undo_depth().0;
+        let (d_pos, below_b) = (u.row_at(d), u.row_at(b) + vec2(0.0, 6.0));
+        u.drag_to(d_pos, below_b);
+        u.button(below_b, false);
+        assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+        assert_eq!(panel_order(&mut u, &[a, h, b, d]), vec![b, d, h, a]);
+        assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (d, 0, 1), (a, 1, 0)]);
+        let doc = u.app.session.doc().unwrap();
+        let frame = doc.node(grid).unwrap();
+        assert!(
+            doc.paint_runs(frame).into_iter().any(|run| {
+                let slice = &frame.children[run];
+                slice.first() == Some(&a) && slice.contains(&b)
+            }),
+            "B must remain inside A's mask run: {:?}",
+            frame.children
+        );
+
+        u.app.run("edit.undo", json!({}));
+        u.frame(vec![]);
+        assert_eq!(u.app.session.doc().unwrap(), &before);
+    }
+
     // 1. Append unrelated D below C: untouched [A, B, C] stays in stored order so A still masks B.
     let undo_before = u.app.session.undo_depth().0;
     let (d_pos, below_c) = (u.row_at(d), u.row_at(c) + vec2(0.0, 6.0));

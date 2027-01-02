@@ -1464,22 +1464,43 @@ fn drop_grid_layers(
     let mut anchor_steps = Vec::new();
     if keep_index.is_none() && stored_remaining.iter().any(|&id| doc.node(id).is_some_and(|n| n.is_mask && n.visible)) {
         // Copying panel order into paint order can move a sibling outside its mask run.
-        // Retarget conflicting sibling anchors to their resolved cells and keep automatic layers automatic.
+        // Retarget conflicting sibling anchors first, then pin moved (and if needed remaining)
+        // flow nodes to their resolved cells so the drop lands at the requested panel order.
         let (cells, _) = figcraft_layout::grid_place(&scratch, al, &desired_flow);
-        for cell in cells {
-            let id = cell.id;
-            if !moved_set.contains(&id)
-                && clear_ids.remove(&id)
+        let mut anchored = BTreeSet::new();
+        let mut pin = |scratch: &mut Document, clear_ids: &mut BTreeSet<NodeId>, id: NodeId, col: usize, row: usize| {
+            if anchored.insert(id)
                 && let Some(n) = scratch.node_mut(id)
             {
-                n.child_layout.grid_column = Some(cell.column as u32);
-                n.child_layout.grid_row = Some(cell.row as u32);
-                let props = json!({"gridColumn": cell.column, "gridRow": cell.row});
+                clear_ids.remove(&id);
+                n.child_layout.grid_column = Some(col as u32);
+                n.child_layout.grid_row = Some(row as u32);
+                let props = json!({"gridColumn": col, "gridRow": row});
                 anchor_steps.push(json!({"command": "node.set", "params": {"id": id, "props": props}}));
             }
+        };
+        for cell in &cells {
+            if !moved_set.contains(&cell.id) && clear_ids.contains(&cell.id) {
+                pin(&mut scratch, &mut clear_ids, cell.id, cell.column, cell.row);
+            }
         }
-        // Prefer the requested gap. Even if no slot matches, preserve the existing mask runs.
-        keep_index = Some(if matches_at(&scratch, at) { at } else { find_keep_index(&scratch).unwrap_or(at) });
+        let find_slot = |scratch: &Document| matches_at(scratch, at).then_some(at).or_else(|| find_keep_index(scratch));
+        let mut slot = find_slot(&scratch);
+        if slot.is_none() {
+            for cell in &cells {
+                if moved_set.contains(&cell.id) {
+                    pin(&mut scratch, &mut clear_ids, cell.id, cell.column, cell.row);
+                }
+            }
+            slot = find_slot(&scratch);
+        }
+        if slot.is_none() {
+            for cell in &cells {
+                pin(&mut scratch, &mut clear_ids, cell.id, cell.column, cell.row);
+            }
+            slot = find_slot(&scratch);
+        }
+        keep_index = Some(slot.unwrap_or(at));
     }
     if !clear_ids.is_empty() {
         anchor_steps.push(json!({"command": "node.set", "params": {"ids": clear_ids, "props": {"gridColumn": null, "gridRow": null}}}));
