@@ -609,3 +609,38 @@ fn convert_links_rest_frames_to_a_library() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn export_and_render_accept_one_positional_output_and_protect_the_input() {
+    let dir = tmp("positional-output");
+    let script = dir.join("frame.json");
+    std::fs::write(&script, r#"[{"command":"frame.create","params":{"width":120,"height":80,"x":0,"y":0}}]"#).unwrap();
+    let input = dir.join("in.figcraft");
+    assert!(bin().arg("run").arg(&script).arg("--out").arg(&input).status().unwrap().success());
+    let original = std::fs::read(&input).unwrap();
+    for cmd in ["export", "render"] {
+        let help = bin().args([cmd, "--help"]).output().unwrap();
+        let text = String::from_utf8_lossy(&help.stdout);
+        let usage = text.lines().find(|line| line.starts_with("Usage:")).unwrap();
+        assert!(usage.find("<FILE>").unwrap() < usage.find("<OUT>").unwrap(), "{usage}");
+        let output = dir.join(format!("{cmd} preview.png"));
+        let named = dir.join("other.png");
+        let run = || {
+            let mut c = bin();
+            c.arg(cmd).arg(&input);
+            c
+        };
+        let ok = run().arg(&output).args(["--scale", "2"]).output().unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        assert!(std::fs::read(&output).unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(run().arg(&input).output().unwrap().status.code(), Some(2));
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+        assert_eq!(run().arg(&named).arg("-o").arg(&output).output().unwrap().status.code(), Some(2));
+        if cmd == "export" {
+            assert_eq!(run().arg(&named).arg("--strict").output().unwrap().status.code(), Some(2));
+        }
+        assert!(!run().arg(&named).arg("--automation-read-root").arg(&dir).output().unwrap().status.success());
+        assert!(!named.exists());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

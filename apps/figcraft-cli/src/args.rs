@@ -127,13 +127,13 @@ pub struct DiffArgs {
 /// <OUT> ending in .webm) as a VP9 video. The format comes from --format, else <OUT>'s extension,
 /// else png.
 #[derive(Args)]
+#[command(override_usage = "figcraft-cli export [OPTIONS] <FILE> <OUT>\n       figcraft-cli export [OPTIONS] <FILE> --out <OUT>")]
 pub struct ExportArgs {
     /// The document to read
     #[arg(value_name = "FILE")]
     pub file: String,
-    /// The folder or file to write
-    #[arg(short = 'o', long = "out", value_name = "OUT")]
-    pub out: String,
+    #[command(flatten)]
+    pub out: OutputPath,
     /// png, jpg, svg, webp, pdf, xml (Android Vector Drawable), fig, jam, penpot, mp4 or webm (the Motion timeline)
     #[arg(long, value_name = "FORMAT", value_parser = format)]
     pub format: Option<String>,
@@ -190,6 +190,25 @@ impl ExportArgs {
     }
 }
 
+/// Exactly one output, either after the input or with `-o`. Both go through the same
+/// format, overwrite and automation-root checks.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub struct OutputPath {
+    /// Output path, as an alternative to -o
+    #[arg(value_name = "OUT")]
+    positional: Option<String>,
+    /// Output path, as an alternative to the second argument
+    #[arg(short = 'o', long = "out", value_name = "OUT")]
+    named: Option<String>,
+}
+
+impl OutputPath {
+    pub fn as_str(&self) -> &str {
+        self.named.as_deref().or(self.positional.as_deref()).unwrap_or_default()
+    }
+}
+
 /// `--scale`, shared by `export` and `render`.
 #[derive(Args)]
 pub struct ScaleArg {
@@ -226,13 +245,13 @@ pub struct ConvertArgs {
 
 /// Render the whole page with its background as png, jpg or webp
 #[derive(Args)]
+#[command(override_usage = "figcraft-cli render [OPTIONS] <FILE> <OUT>\n       figcraft-cli render [OPTIONS] <FILE> --out <OUT>")]
 pub struct RenderArgs {
     /// The document to read
     #[arg(value_name = "FILE")]
     pub file: String,
-    /// The image to write
-    #[arg(short = 'o', long = "out", value_name = "OUT.png")]
-    pub out: String,
+    #[command(flatten)]
+    pub out: OutputPath,
     #[command(flatten)]
     pub scale: ScaleArg,
     /// The page to render (default the first non-divider page)
