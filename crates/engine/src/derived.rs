@@ -155,20 +155,23 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     frames.sort_by_key(|id| std::cmp::Reverse(doc.ancestors(*id).len()));
     // Board shapes fit their text again where the layout changes their width.
     let shape_widths = if frames.is_empty() { Vec::new() } else { board::shape_widths(doc) };
-    for f in frames {
-        // Layers the layout leaves where they were stay untouched.
-        let kept: Vec<(Arc<Node>, bool)> = doc
-            .node(f)
-            .map(|n| std::iter::once(f).chain(n.children.iter().copied()).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i))))
-            .collect();
-        figcraft_layout::layout_frame(doc, f, &m);
-        for (a, was_dirty) in kept {
-            doc.keep_if_unchanged(a, was_dirty);
+    // One allowance for the whole edit: the frames overlap in their subtrees.
+    figcraft_layout::with_layout_budget(|| {
+        for f in frames {
+            // Layers the layout leaves where they were stay untouched.
+            let kept: Vec<(Arc<Node>, bool)> = doc
+                .node(f)
+                .map(|n| std::iter::once(f).chain(n.children.iter().copied()).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i))))
+                .collect();
+            figcraft_layout::layout_frame(doc, f, &m);
+            for (a, was_dirty) in kept {
+                doc.keep_if_unchanged(a, was_dirty);
+            }
         }
-    }
+    });
     board::refit_after_layout(doc, &shape_widths, &m);
     touched.extend(doc.take_dirty());
     // 4b. Table cells are as tall as their rows. Mind maps re-flow from their first nodes; then

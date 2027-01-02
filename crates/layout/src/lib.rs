@@ -27,8 +27,67 @@ use figcraft_geom::{Affine, Point, Rect};
 /// follow a resize, so a deeply nested document can't run the stack out (#210).
 pub const MAX_NESTING: usize = 256;
 
+/// Most units of work one layout operation may do: a frame laid out costs one and each child it
+/// places another, and a grid also pays for the occupancy words its cells take (a span's rows
+/// times its columns in 64s), so a frame with many children or spans costs more than an empty one.
+/// A wrapping or grid parent sizes its fill children, which lays them out twice, and so on down:
+/// nesting such parents multiplies the work, so without a limit a few hundred levels never finish.
+const MAX_LAYOUT_WORK: usize = 4_000_000;
+
 thread_local! {
     static NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Work left in the operation in progress; `None` outside one.
+    static WORK_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether the operation in progress has refused work for want of allowance.
+    static CUT_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The allowance of one layout operation (which may make many [`layout_frame`] calls), released
+/// when the outermost holder drops.
+struct Operation;
+
+impl Operation {
+    /// Start an operation; `None` when one is in progress already (its allowance is shared).
+    fn start() -> Option<Self> {
+        WORK_LEFT.get().is_none().then(|| {
+            WORK_LEFT.set(Some(MAX_LAYOUT_WORK));
+            CUT_SHORT.set(false);
+            Self
+        })
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        WORK_LEFT.set(None);
+    }
+}
+
+/// Take `units` of work from the operation's allowance; `false` (and nothing taken) when it
+/// cannot cover them. Only [`layout_frame`] and the grid layout charge it.
+fn charge(units: usize) -> bool {
+    match WORK_LEFT.get() {
+        Some(left) if left >= units => {
+            WORK_LEFT.set(Some(left - units));
+            true
+        }
+        _ => {
+            CUT_SHORT.set(true);
+            false
+        }
+    }
+}
+
+/// Share one work allowance across the layout calls in `f`. Gives whether the allowance ran out,
+/// so frames were left as they were (always `false` for a nested call, which uses its
+/// outer operation's allowance; that one reports it).
+pub fn with_layout_budget(f: impl FnOnce()) -> bool {
+    let Some(_operation) = Operation::start() else {
+        f();
+        return false;
+    };
+    f();
+    CUT_SHORT.get()
 }
 
 /// One level of nested layout calls, released when dropped.
@@ -169,6 +228,7 @@ pub fn set_size(doc: &mut Document, id: NodeId, w: f64, h: f64) {
 
 /// Lay out every auto layout frame on a page (children before parents).
 pub fn layout_page(doc: &mut Document, page: NodeId, m: &dyn Measure) {
+    let _budget = Operation::start();
     let order = doc.subtree(page);
     for id in order.into_iter().rev() {
         if doc.node(id).is_some_and(|n| n.layout.is_some() && n.kind.is_frame_like()) {
@@ -179,6 +239,7 @@ pub fn layout_page(doc: &mut Document, page: NodeId, m: &dyn Measure) {
 
 /// Lay out the ancestors of `id` that are auto layout frames (innermost first), and `id` itself.
 pub fn layout_up(doc: &mut Document, id: NodeId, m: &dyn Measure) {
+    let _budget = Operation::start();
     let mut chain = vec![id];
     chain.extend(doc.ancestors(id));
     for c in chain {
@@ -694,9 +755,11 @@ fn distribute_flow_lines(items: &mut [Item], lines: &[Vec<usize>], inner_main: f
 
 /// Lay out one auto layout frame's children and size the frame if it hugs.
 pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
+    let _budget = Operation::start();
     let Some(_nested) = Nested::enter() else { return };
     let Some(f) = doc.node(frame) else { return };
-    let Some(al) = f.layout.clone() else { return };
+    let Some(al) = f.layout.as_ref() else { return };
+    let al = al.clone();
     let horizontal = matches!(al.mode, LayoutMode::Horizontal);
     let (hug_w, hug_h) = (f.child_layout.sizing_h == Sizing::Hug, f.child_layout.sizing_v == Sizing::Hug);
     let (ow, oh) = (f.width, f.height);
@@ -705,6 +768,9 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let (pt, pr, pb, pl) = insets(f, &al);
     let (fw, fh) = (frame_axis(ow, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(oh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     let kids = flow_children(doc, frame);
+    if !charge(1 + kids.len()) {
+        return;
+    }
 
     // Text children refresh their natural size, then every child honours its min/max.
     for c in &kids {
@@ -1142,6 +1208,11 @@ pub fn grid_geometry(doc: &Document, frame: NodeId) -> Option<GridGeometry> {
     })
 }
 
+/// The work of one grid geometry pass over `cells`: the occupancy words each takes.
+fn placement_work(cells: &[GridCell]) -> usize {
+    cells.iter().fold(0usize, |sum, c| sum.saturating_add(c.row_span.saturating_mul(c.column_span.div_ceil(64))))
+}
+
 fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measure) {
     let Some(f) = doc.node(frame) else { return };
     let (fw, fh) = (f.width, f.height);
@@ -1152,6 +1223,11 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
     let h = if hug_h { fh } else { clamp_size(fh, fcl.min_h, fcl.max_h) };
     set_size(doc, frame, w, h);
     let Some(g) = grid_geometry(doc, frame) else { return };
+    if !charge(placement_work(&g.cells)) {
+        // The frame has its clamped size already: its absolute children still follow it.
+        apply_constraints(doc, frame, fw, fh);
+        return;
+    }
     // Fill-width children take their column width before the rows are sized, so text that wraps
     // (or a frame hugging it) gives its row its final height.
     let mut widened = false;
@@ -1165,7 +1241,14 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
             widened = true;
         }
     }
-    let g = if widened { grid_geometry(doc, frame).unwrap_or(g) } else { g };
+    let g = if widened {
+        match grid_geometry(doc, frame) {
+            Some(again) if charge(placement_work(&again.cells)) => again,
+            _ => g,
+        }
+    } else {
+        g
+    };
     set_size(doc, frame, g.width, g.height);
     apply_constraints(doc, frame, fw, fh);
     // The frame's alignment in each cell; a child's own alignment wins.

@@ -105,3 +105,80 @@ fn snap_lines_are_bounded_across_a_frames_grids() {
     assert!(xs.len() + ys.len() <= 200_000, "{}", xs.len() + ys.len());
     assert!(xs.len() > 4000 && ys.len() > 4000, "the first grids still give their lines");
 }
+
+#[test]
+fn an_absolute_child_follows_the_last_admitted_frame_resize() {
+    let (mut d, root, frames) = stretching_frames(2);
+    let (child, absolute) = (frames[0], frames[1]);
+    for id in [root, child] {
+        d.get_mut(id).unwrap().layout = Some(AutoLayout { padding: [0.0; 4], ..Default::default() });
+    }
+    d.get_mut(child).unwrap().child_layout.sizing_h = Sizing::Fill;
+    d.get_mut(absolute).unwrap().child_layout.absolute = true;
+    set_size(&mut d, root, 200.0, 100.0);
+    with_layout_budget(|| {
+        WORK_LEFT.set(Some(2));
+        layout_up(&mut d, root, &NoMeasure);
+        assert_eq!(width(&d, child), 200.0);
+        assert_eq!(width(&d, absolute), 200.0);
+        set_size(&mut d, root, 400.0, 100.0);
+        layout_page(&mut d, root, &NoMeasure);
+        assert_eq!(width(&d, child), 200.0);
+    });
+    layout_page(&mut d, root, &NoMeasure);
+    assert_eq!(width(&d, absolute), 400.0);
+}
+
+#[test]
+fn the_allowance_is_work_so_a_frame_with_many_children_costs_more_than_an_empty_one() {
+    let (mut d, root, _) = stretching_frames(0);
+    d.get_mut(root).unwrap().layout = Some(AutoLayout::default());
+    for _ in 0..10 {
+        d.create(root, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    }
+    assert!(!with_layout_budget(|| layout_frame(&mut d, root, &NoMeasure)), "the allowance covers it");
+    assert!(
+        with_layout_budget(|| {
+            WORK_LEFT.set(Some(10));
+            layout_frame(&mut d, root, &NoMeasure);
+        }),
+        "a frame of ten children costs eleven"
+    );
+    assert_eq!(WORK_LEFT.get(), None, "the allowance ends with the operation");
+}
+
+#[test]
+fn a_grid_pays_for_the_cells_its_children_span() {
+    let (mut d, root, _) = stretching_frames(0);
+    d.get_mut(root).unwrap().layout = Some(AutoLayout { mode: LayoutMode::Grid, grid_columns: 128, ..Default::default() });
+    let c = d.create(root, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(c).unwrap().child_layout.grid_column_span = 128;
+    d.get_mut(c).unwrap().child_layout.grid_row_span = 50;
+    let mut run = |left: usize| {
+        with_layout_budget(|| {
+            WORK_LEFT.set(Some(left));
+            layout_frame(&mut d, root, &NoMeasure);
+        })
+    };
+    assert!(run(50), "a span of fifty rows costs more than the frame and its child");
+    assert!(!run(1_000));
+}
+
+#[test]
+fn a_grid_refused_for_its_placement_work_still_moves_its_absolute_children_with_its_new_size() {
+    let (mut d, root, _) = stretching_frames(0);
+    d.get_mut(root).unwrap().layout = Some(AutoLayout { mode: LayoutMode::Grid, grid_columns: 128, ..Default::default() });
+    d.get_mut(root).unwrap().child_layout.min_w = Some(150.0);
+    let c = d.create(root, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(c).unwrap().child_layout.grid_column_span = 128;
+    d.get_mut(c).unwrap().child_layout.grid_row_span = 50;
+    let pinned = d.create(root, NodeKind::Rectangle, "A", 90.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(pinned).unwrap().child_layout.absolute = true;
+    d.get_mut(pinned).unwrap().constraints = Constraints { horizontal: HConstraint::Right, vertical: VConstraint::Top };
+    with_layout_budget(|| {
+        WORK_LEFT.set(Some(50));
+        layout_frame(&mut d, root, &NoMeasure);
+    });
+    assert_eq!(width(&d, root), 150.0);
+    assert_eq!(d.node(pinned).unwrap().transform.translation().x, 140.0, "it keeps its distance from the right edge");
+}
