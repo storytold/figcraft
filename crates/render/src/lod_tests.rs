@@ -177,6 +177,7 @@ fn exports_never_use_lod() {
         skip: &[],
         lod: true,
         preview: false,
+        canvas: false,
         magnified_image_pixels: false,
         under: None,
         time: 0.0,
@@ -184,6 +185,9 @@ fn exports_never_use_lod() {
         casting: false,
         masking: false,
         dark_sections: false,
+        system_drawing: false,
+        system_edges: false,
+        cut: None,
         bounds: &bounds,
     };
     let parent = d.world_transform(p);
