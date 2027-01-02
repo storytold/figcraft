@@ -203,6 +203,15 @@ is the from-source manifest for a Flathub submission (not built in CI; vendor cr
 The `linux-riscv64` job cross-compiles with `CROSS_ARCH`/`CROSS_TARGET`/`CROSS_COMPILE` and
 `EMULATOR=qemu-riscv64` and packages only the tarball (`--formats tar`).
 
+The release workflow signs the Flatpak commit and embeds its public key when `SIGNING_FPR` is set.
+Before the first install, compare the embedded key fingerprint with the release fingerprint from an
+independent trusted source.
+
+A signed stable bundle includes `oci+https://getartcraft.com` as its update origin only when the
+`release` environment variable `LINUX_OCI_SIGNATURES_READY` is `1`. The shared workflow passes this
+value as `OCI_SIGNATURES_READY`. Keep the setting unset until the signature lookup service is live
+and the launcher configures it for this remote. A prerelease bundle has no update origin.
+
 ### FreeBSD
 
 The `freebsd` job runs `packaging/freebsd/package.sh` in a FreeBSD 15.1 VM
