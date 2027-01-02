@@ -83,6 +83,24 @@ impl Source {
         src.create_transform_8bit(layout, &working(target), Layout::Rgba, TransformOptions::default()).ok()?.transform(pixels, &mut out).ok()?;
         Some(out)
     }
+
+    /// Whether [`Self::convert_u16`] converts from this colour space.
+    pub(crate) fn is_rgb(&self) -> bool {
+        self.profile.as_ref().is_some_and(|p| p.color_space == DataColorSpace::Rgb)
+    }
+
+    /// 16-bit `Rgba` samples (native bytes) converted into `target` and then to 8 bits: rounded
+    /// first, a deep picture's colours come out up to a few levels off.
+    pub(crate) fn convert_u16(&self, bytes: &[u8], target: ColorProfile) -> Option<Vec<u8>> {
+        let src = self.profile.as_ref().filter(|_| self.is_rgb())?;
+        let pixels: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_ne_bytes(*b)).collect();
+        let mut out = vec![0u16; pixels.len()];
+        src.create_transform_16bit(Layout::Rgba, &working(target), Layout::Rgba, TransformOptions::default())
+            .ok()?
+            .transform(&pixels, &mut out)
+            .ok()?;
+        Some(out.iter().map(|v| ((u32::from(*v) * 255 + 32767) / 65535) as u8).collect())
+    }
 }
 
 /// The document's colour space as a moxcms profile.

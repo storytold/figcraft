@@ -459,3 +459,17 @@ fn non_finite_f32_and_f16_thumbnails_clamp_like_full_size_decode() {
     let (alpha_thumb, _) = images::decode_within(&alpha_exr, ColorProfile::Srgb, 1, u64::MAX).unwrap();
     assert_eq!(alpha_thumb.data(), &[191, 191, 191, 191]);
 }
+
+/// A 16-bit image's colours are converted at 16 bits: dark parts of a saturated colour are several
+/// levels off when they are rounded to 8 bits first.
+#[test]
+fn deep_images_are_converted_before_they_are_rounded() {
+    // Display P3 samples and what they are in sRGB, worked out in full precision.
+    let cases = [([30463_u16, 65329, 43938], [2.4, 255.0, 162.8]), ([28417, 61031, 52373], [5.8, 241.0, 202.2])];
+    let samples: Vec<u16> = cases.iter().flat_map(|(c, _)| [c[0], c[1], c[2], u16::MAX]).collect();
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let got = pixels(&png16(&samples.repeat(2), ExtendedColorType::Rgba16, Some(p3)), ColorProfile::Srgb);
+    for (px, (_, want)) in got.iter().zip(cases) {
+        assert!(near(*px, want, 1.5), "{px:?} vs {want:?}");
+    }
+}

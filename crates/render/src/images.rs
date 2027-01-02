@@ -270,6 +270,11 @@ fn decode_straight(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes:
     let layout = if is_gray { ChannelLayout::GrayA } else { ChannelLayout::Rgba };
     let original = img.dimensions();
     let (w, h) = thumbnail_size(original.0, original.1, max_side)?;
+    if img.sample_type() == SampleType::U16 && source.is_rgb() && matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba) {
+        let deep = if original == (w, h) { img } else { thumbnail_u16(&img, w, h)? };
+        let rgba = source.convert_u16(&deep.convert(ChannelLayout::Rgba, SampleType::U16).into_data(), target)?;
+        return Some(StraightImage { w, h, rgba, srgb: false });
+    }
     let pixels =
         if original != (w, h) && matches!(img.layout(), ChannelLayout::Gray | ChannelLayout::GrayA | ChannelLayout::Rgb | ChannelLayout::Rgba) {
             match img.sample_type() {
