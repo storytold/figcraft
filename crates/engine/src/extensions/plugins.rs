@@ -248,6 +248,11 @@ pub(crate) fn open_panel(
 }
 
 impl OpenPanel {
+    /// Distinguish a pending dialog's owner from a later run of the same plugin.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
     pub fn has_pending_event(&self, s: &Session) -> bool {
         s.ds().is_ok_and(|ds| self.has_pending_event_in(ds))
     }
@@ -1118,10 +1123,17 @@ pub(crate) fn call_plugin(
     let r = s
         .grouped(label, |s| {
             let mut host = EngineHost { s, manifest: m, saves: 0, requests: 0 };
-            instance.call(input, &mut host).map_err(|e| {
+            let out = instance.call(input, &mut host).map_err(|e| {
                 usable = matches!(e, PluginError::Failed(_));
                 plugin_error(&m.name, e)
-            })
+            })?;
+            if m.api < 17
+                && let Some(UiChange::Show(panel)) = &out.ui
+                && panel.controls.iter().any(|c| c.kind == ParamKind::File)
+            {
+                return Err(bad("plugin.run", "file inputs need plugin API 17"));
+            }
+            Ok(out)
         })
         .map_err(|e| (e, usable));
     // A failed run opens no dialog (a file it offered to save is dropped with it).
@@ -1192,6 +1204,26 @@ fn ui(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(open.map_or(Value::Null, OpenPanel::describe))
 }
 
+/// Leaves room in a 16 MiB callback for base64 expansion, selection and other fields.
+pub const MAX_PANEL_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Accept the same inline payload from a desktop picker and automation. Never resolve a
+/// plugin-supplied path or forward extra properties, or keep the bytes among the fields.
+fn panel_file(c: &Param, p: &Value) -> Result<Value> {
+    use base64::Engine as _;
+    let invalid = || bad("plugin.event", "expected a plain file name matching the filter and up to 8 MiB of base64-encoded file data");
+    let name = p["name"].as_str().and_then(sanitize_save_name).ok_or_else(invalid)?;
+    let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).ok_or_else(invalid)?;
+    let data = p["data"].as_str().ok_or_else(invalid)?;
+    if !c.options.iter().any(|o| o.eq_ignore_ascii_case(ext))
+        || data.len() > MAX_PANEL_FILE_BYTES.div_ceil(3) * 4
+        || base64::engine::general_purpose::STANDARD.decode(data).map_or(true, |v| v.len() > MAX_PANEL_FILE_BYTES)
+    {
+        return Err(invalid());
+    }
+    Ok(json!({"name": name, "data": data}))
+}
+
 /// Deliver a panel control interaction or pending editor changes, with every field's value.
 fn event(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plugin.event";
@@ -1215,14 +1247,20 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
     let c = open
         .panel
         .control(&control)
-        .filter(|c| c.is_field() || c.is_pressable(open.manifest.api))
+        .filter(|c| c.is_field() || c.is_pressable(open.manifest.api) || c.kind == ParamKind::File)
         .ok_or_else(|| bad(cmd, format!("the panel has no control `{control}`")))?;
     // A widget's id is local to its file: a branch's tab can hold a copy with the same one.
     if !open.shows_in(s.ds()?.uid) {
         return Err(bad(cmd, "the panel's widget is in another tab: go back to it first"));
     }
     let field = c.is_field();
-    let value = if field { c.coerce(get(p, "value").unwrap_or(&Value::Null)).map_err(|e| bad(cmd, e))? } else { Value::Null };
+    let value = if c.kind == ParamKind::File {
+        panel_file(c, &p["value"])?
+    } else if field {
+        c.coerce(get(p, "value").unwrap_or(&Value::Null)).map_err(|e| bad(cmd, e))?
+    } else {
+        Value::Null
+    };
     let mut open = s.plugins.panels.remove(at);
     if field {
         open.values.insert(control.clone(), value.clone());

@@ -1119,3 +1119,33 @@ fn closing_or_removing_ends_the_session_and_panels_open_side_by_side() {
     ex(&mut s, "plugin.close", json!({"id": "org.test.a"}));
     assert_eq!(ui(&mut s), Value::Null);
 }
+
+#[test]
+fn file_events_are_one_shot_and_never_resolve_paths() {
+    let mut s = Session::new();
+    let mut m = v2("reader");
+    m["api"] = json!(17);
+    let mut w = Wat::default();
+    let show = w.show(&json!({"controls":[{"type":"file","name":"pick","options":["pdf"]},{"type":"button","name":"go"}]}));
+    let wasm = w.build(&[show]);
+    install(&mut s, v2("legacy"), &wasm);
+    assert!(s.execute("plugin.run", &json!({"id":"legacy"})).unwrap_err().to_string().contains("API 17"));
+    assert!(s.plugins.panel("legacy").is_none());
+    install(&mut s, m, &wasm);
+    ex(&mut s, "plugin.run", json!({"id":"reader"}));
+    let event = |value: Value| json!({"id":"reader","control":"pick","value":value});
+    for invalid in [
+        json!({"path":"local.pdf"}),
+        json!({"name":"dir/file.pdf","data":"AA=="}),
+        json!({"name":"file.png","data":"AA=="}),
+        json!({"name":"file.pdf","data":"**"}),
+    ] {
+        event_err(&mut s, event(invalid));
+    }
+    let file = json!({"name":"input.PDF","data":"AP8="});
+    let out = ex(&mut s, "plugin.event", event(json!({"name":"input.PDF","data":"AP8=","path":"ignored"})));
+    assert_eq!(out["output"]["event"]["value"], file);
+    assert_eq!(out["output"]["values"], json!({}));
+    let later = ex(&mut s, "plugin.event", json!({"id":"reader","control":"go"}));
+    assert_eq!(later["output"]["values"], json!({}));
+}

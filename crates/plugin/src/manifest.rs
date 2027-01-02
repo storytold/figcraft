@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "figcraft-plugin.json";
 /// The plugin API version this build implements (`api` in the manifest).
-pub const API_VERSION: u32 = 16;
+pub const API_VERSION: u32 = 17;
 /// Largest manifest read.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -319,7 +319,7 @@ pub struct Param {
     /// In a panel, the control's current value (`value` there).
     #[serde(default, alias = "value", skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
-    /// The choices of a `select` or `list`.
+    /// The choices of a `select` or `list`, or allowed extensions of a `file`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     /// An `image`'s file (PNG, JPEG…), base64.
@@ -354,6 +354,8 @@ pub enum ParamKind {
     /// Panels only: a picture (`data`); `label` is what screen readers say. With API 10 one with a
     /// `name` is pressed like a button.
     Image,
+    /// Panels only: the user picks a file for a single event. Never a persistent field.
+    File,
 }
 
 impl Param {
@@ -362,9 +364,9 @@ impl Param {
         if self.label.is_empty() { &self.name } else { &self.label }
     }
 
-    /// Whether it holds a value (not a button, a note or an image).
+    /// Whether its value persists between events.
     pub fn is_field(&self) -> bool {
-        !matches!(self.kind, ParamKind::Button | ParamKind::Note | ParamKind::Image)
+        !matches!(self.kind, ParamKind::Button | ParamKind::Note | ParamKind::Image | ParamKind::File)
     }
 
     /// Whether using it calls the plugin back with no value, as a button does: a button, or (for a
@@ -388,7 +390,7 @@ impl Param {
             ParamKind::Boolean => Value::Bool(false),
             ParamKind::Select | ParamKind::List => self.options.first().map_or(Value::Null, |o| Value::String(o.clone())),
             ParamKind::Color => Value::String("#000000".into()),
-            ParamKind::Button | ParamKind::Note | ParamKind::Image => Value::Null,
+            ParamKind::Button | ParamKind::Note | ParamKind::Image | ParamKind::File => Value::Null,
         }
     }
 
@@ -423,7 +425,7 @@ impl Param {
                 .and_then(figcraft_color::Color::from_hex)
                 .map(|c| Value::String(c.to_css_hex()))
                 .ok_or_else(|| format!("`{name}` must be a hex colour like #FF5A5F")),
-            ParamKind::Button | ParamKind::Note | ParamKind::Image => Ok(Value::Null),
+            ParamKind::Button | ParamKind::Note | ParamKind::Image | ParamKind::File => Ok(Value::Null),
         }
     }
 
@@ -441,7 +443,11 @@ impl Param {
         for o in &mut self.options {
             *o = clean("option", o, MAX_LABEL)?;
         }
-        if matches!(self.kind, ParamKind::Select | ParamKind::List) && self.options.is_empty() {
+        if self.kind == ParamKind::File && self.options.iter().any(|o| o.is_empty() || o.len() > 16 || !o.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(format!("file `{}` needs extensions of 1–16 letters or digits without dots", self.name));
+        }
+        if matches!(self.kind, ParamKind::Select | ParamKind::List | ParamKind::File) && self.options.is_empty() {
             return Err(format!("parameter `{}` has no options", self.name));
         }
         if self.min.is_some_and(|v| !v.is_finite())
@@ -667,7 +673,7 @@ impl Manifest {
             for p in &mut c.params {
                 p.check()?;
                 if !p.is_field() {
-                    return Err(format!("parameter `{}`: buttons, notes and images only go in panels", p.name));
+                    return Err(format!("parameter `{}`: buttons, notes, images and file inputs only go in panels", p.name));
                 }
             }
             if let Some(dup) = first_duplicate(c.params.iter().map(|p| p.name.as_str())) {
