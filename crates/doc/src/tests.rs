@@ -1461,4 +1461,31 @@ fn number_calculations_follow_modes_aliases_and_composition() {
     v.variables.push(num_var("loop1", "loop1", &[("compact", calc(NumberCalcOp::Add, nvar("loop2"), nlit(1.0)))]));
     v.variables.push(num_var("loop2", "loop2", &[("compact", calc(NumberCalcOp::Add, nvar("loop1"), nlit(1.0)))]));
     assert_eq!(v.resolve("loop1", &Default::default()), None);
+
+    // Sparse document with many modes and plain strings must not expand missing modes in Flattener.
+    let sparse = Variables {
+        collections: vec![Collection {
+            id: "c-sparse".into(),
+            name: "Sparse".into(),
+            modes: (0..1000).map(|i| Mode { id: format!("m-{i}"), name: format!("M{i}") }).collect(),
+            extends: None,
+        }],
+        variables: (0..100)
+            .map(|i| Variable {
+                id: format!("s-{i}"),
+                name: format!("s-{i}"),
+                collection: "c-sparse".into(),
+                kind: VariableType::String,
+                values: BTreeMap::from([("m-0".into(), VariableValue::String("x".repeat(10_000)))]),
+                description: String::new(),
+                scopes: None,
+                hidden_from_publishing: false,
+                code_syntax: BTreeMap::new(),
+                extends: None,
+                overrides: Default::default(),
+            })
+            .collect(),
+    };
+    let sparse_fl = sparse.flattener();
+    assert_eq!(sparse_fl.override_count(), 0, "sparse plain variables must not materialize fallback modes");
 }

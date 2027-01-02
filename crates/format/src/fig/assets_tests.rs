@@ -641,6 +641,41 @@ fn variable_exports_preserve_multimode_alias_chains_and_flatten_partial_non_calc
     let rest_p = crate::rest::export_variables(pv, &partial_colls);
     assert_eq!(rest_p["meta"]["variables"]["mid"]["valuesByMode"], json!({"m-mid": 10.0}));
     assert_eq!(rest_p["meta"]["variables"]["result"]["valuesByMode"], json!({"m-light": 10.0, "m-dark": 20.0}));
+
+    // 3. Variable declaration order independence: A.copy precedes A.bridge in `variables`,
+    //    where B.calc = A.base + 4, A.bridge -> B.calc, B.mid = (Light: A.bridge, Dark: 99),
+    //    A.copy -> B.mid. A.bridge flattens to 14/24 while B.mid and A.copy stay live aliases.
+    let mut ordered = themed();
+    ordered.variables.collections.push(Collection {
+        id: "c-b".into(),
+        name: "B".into(),
+        modes: vec![Mode { id: "m-b-light".into(), name: "Light".into() }, Mode { id: "m-b-dark".into(), name: "Dark".into() }],
+        extends: None,
+    });
+    let calc2 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "base".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    ordered.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        theme("a_copy", Alias("b_mid".into()), Alias("b_mid".into())),
+        var("b_mid", "b_mid", "c-b", VariableType::Number, &[("m-b-light", Alias("a_bridge".into())), ("m-b-dark", Number(99.0))]),
+        theme("a_bridge", Alias("b_calc".into()), Alias("b_calc".into())),
+        var("b_calc", "b_calc", "c-space", VariableType::Number, &[("m-only", calc2)]),
+    ]);
+    let ov = &ordered.variables;
+    let o_colls = [ov.collection("Theme").unwrap(), ov.collection("B").unwrap(), ov.collection("Spacing").unwrap()];
+    let rest_o = crate::rest::export_variables(ov, &o_colls);
+    assert_eq!(rest_o["meta"]["variables"]["a_bridge"]["valuesByMode"], json!({"m-light": 14.0, "m-dark": 24.0}));
+    assert_eq!(
+        rest_o["meta"]["variables"]["b_mid"]["valuesByMode"],
+        json!({"m-b-light": {"type": "VARIABLE_ALIAS", "id": "a_bridge"}, "m-b-dark": 99.0})
+    );
+    assert_eq!(
+        rest_o["meta"]["variables"]["a_copy"]["valuesByMode"],
+        json!({"m-light": {"type": "VARIABLE_ALIAS", "id": "b_mid"}, "m-dark": {"type": "VARIABLE_ALIAS", "id": "b_mid"}})
+    );
 }
 
 /// A style of each kind linked from a layer, and one that nothing uses.
