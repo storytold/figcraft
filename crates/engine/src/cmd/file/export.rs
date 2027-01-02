@@ -89,11 +89,17 @@ pub fn clipboard_selection_name<'a>(doc: &'a Document, ids: &[NodeId]) -> &'a st
 
 /// The selected layers as clipboard SVG, with their exact names and hidden state.
 pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
+    try_copy_svg(doc, ids).ok().map(|out| out.svg)
+}
+
+/// The clipboard SVG with what it left out past the export's allowances, retaining the reason an
+/// export was refused.
+pub fn try_copy_svg(doc: &Document, ids: &[NodeId]) -> std::result::Result<figcraft_svg::SvgExport, figcraft_svg::SvgError> {
     let setting = ExportSetting::default();
-    let area = export_area(doc, ids, &setting)?;
+    let area = export_area(doc, ids, &setting).ok_or(figcraft_svg::SvgError::Empty)?;
     let name = clipboard_selection_name(doc, ids);
     let opts = figcraft_svg::SvgOptions { bounds: Some(area), clipboard_name: Some(name.to_owned()), ..Default::default() };
-    figcraft_svg::export_svg(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
+    figcraft_svg::try_export_svg_with_warnings(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
 }
 
 /// What Copy as PNG puts on the clipboard: the layers together, at 2x (in the document's colour
@@ -138,8 +144,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => json!({"format": format.ext(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
     };
-    // Android Vector Drawables say what they changed or left out (an empty list when nothing).
-    if format == ExportFormat::VectorDrawable {
+    // Android Vector Drawables say what they changed or left out (an empty list when nothing);
+    // an SVG says so when it left out a backdrop effect or a pattern fill.
+    if format == ExportFormat::VectorDrawable || !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
     Ok(out)
@@ -497,7 +504,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         let scale = export_scale(doc, &[job.id], &setting);
         let (bytes, warnings) = export_file(doc, &[job.id], &setting, scale)?;
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});
-        if setting.format == ExportFormat::VectorDrawable {
+        if setting.format == ExportFormat::VectorDrawable || !warnings.is_empty() {
             f["warnings"] = json!(warnings);
         }
         deliver(dir.as_deref(), zip, &mut members, &job.file, bytes, &mut f)?;

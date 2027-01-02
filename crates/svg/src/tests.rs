@@ -386,6 +386,13 @@ fn unique_id_is_linear_for_repeated_names() {
         used_ids: Default::default(),
         next_suffix: Default::default(),
         images: Default::default(),
+        limits: Limits::default(),
+        backdrop_px: Default::default(),
+        backdrop_left_out: Default::default(),
+        pattern_layers: 0,
+        in_pattern: 0,
+        pattern_raster_work: 0,
+        patterns_left_out: 0,
     };
     assert_eq!(w.unique_id("a"), "a");
     assert_eq!(w.unique_id("a_3"), "a_3");
@@ -739,6 +746,67 @@ fn live_text_drawn_closer_together_is_outlined() {
     let Some((d, id, _)) = stand_in_text(true) else { return };
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
     assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
+}
+
+/// A small pane with a background blur of `radius` (and a shader when `shaded`) over another
+/// layer, exported within `limits`.
+fn blurred_pane(radius: f64, shaded: bool, limits: Limits) -> SvgExport {
+    let mut d = Document::new("t");
+    let p = d.first_page().unwrap();
+    let under = d.create(p, NodeKind::Rectangle, "Under", 0.0, 0.0, 100.0, 80.0).unwrap();
+    d.get_mut(under).unwrap().fills = vec![Paint::solid(Color::from_hex("3366CC").unwrap())];
+    let pane = d.create(p, NodeKind::Rectangle, "Pane", 40.0, 30.0, 10.0, 10.0).unwrap();
+    let n = d.get_mut(pane).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("FFFFFF40").unwrap())];
+    n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(radius)), visible: true }];
+    if shaded {
+        n.effects.push(Effect { kind: EffectKind::Shader(figcraft_doc::Shader::default()), visible: true });
+    }
+    export_within(&d, &[under, pane], &SvgOptions::default(), limits).unwrap()
+}
+
+#[test]
+fn a_backdrop_past_the_export_allowance_is_left_out_and_reported() {
+    let whole = blurred_pane(10.0, false, Limits::default());
+    assert!(whole.svg.contains("<image") && whole.warnings.is_empty(), "{whole:?}");
+    // A 10×10 pane at 2x with a radius-10 blur reads about 86×86 pixels: within the allowance.
+    let fits = blurred_pane(10.0, false, Limits { backdrop_px: 10_000, ..Limits::default() });
+    assert!(fits.svg.contains("<image") && fits.warnings.is_empty(), "{fits:?}");
+    // With a radius of 700 the renderer pads the view by 2048 pixels a side, and that is charged.
+    let padded = blurred_pane(700.0, false, Limits { backdrop_px: 10_000, ..Limits::default() });
+    assert!(!padded.svg.contains("<image"), "{}", padded.svg);
+    assert!(padded.svg.contains("#3366CC") && padded.svg.contains("#FFFFFF"), "the layers themselves stay: {}", padded.svg);
+    assert_eq!(padded.warnings.len(), 1, "{:?}", padded.warnings);
+    assert!(padded.warnings[0].contains("1 layer"), "{:?}", padded.warnings);
+    // A shaded layer is embedded whole, without its backdrop effects past the allowance.
+    let shaded = blurred_pane(10.0, true, Limits { backdrop_px: 0, ..Limits::default() });
+    assert_eq!(shaded.svg.matches("<image").count(), 1, "{}", shaded.svg);
+    assert_eq!(shaded.warnings.len(), 1, "{:?}", shaded.warnings);
+}
+
+/// A frame filled with a pattern of a red source, exported within `limits`.
+fn patterned(limits: Limits) -> SvgExport {
+    let mut d = Document::new("t");
+    let p = d.first_page().unwrap();
+    let sources = d.add_page("Sources");
+    let src = d.create(sources, NodeKind::Rectangle, "Dot", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(src).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(figcraft_color::PatternPaint::new(src.0)), ..Paint::solid(Color::WHITE) }];
+    export_within(&d, &[f], &SvgOptions::default(), limits).unwrap()
+}
+
+#[test]
+fn a_pattern_past_the_vector_allowance_is_an_image_and_past_the_image_allowance_is_left_out() {
+    let vectors = patterned(Limits::default());
+    assert!(vectors.svg.contains("<pattern") && vectors.svg.contains("#FF0000") && !vectors.svg.contains("<image"), "{}", vectors.svg);
+    assert!(vectors.warnings.is_empty(), "{:?}", vectors.warnings);
+    let image = patterned(Limits { pattern_layers: 0, ..Limits::default() });
+    assert!(image.svg.contains("<pattern") && image.svg.contains("<image") && !image.svg.contains("#FF0000"), "{}", image.svg);
+    assert!(image.warnings.is_empty(), "{:?}", image.warnings);
+    let left_out = patterned(Limits { pattern_layers: 0, pattern_raster_work: 0, ..Limits::default() });
+    assert!(!left_out.svg.contains("<pattern") && !left_out.svg.contains("<image"), "{}", left_out.svg);
+    assert_eq!(left_out.warnings.len(), 1, "{:?}", left_out.warnings);
 }
 
 /// Whether text can be laid out at all: craft-fonts is optional, and a machine may have no font.

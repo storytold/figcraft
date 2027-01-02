@@ -60,3 +60,26 @@ fn a_pattern_cell_drawn_as_an_image_goes_on_from_the_layers_depth() {
     assert!(red_image(&export(1, 100, true)));
     assert!(!red_image(&export(200, 100, true)), "the renderer counts from the exporter's depth");
 }
+
+#[test]
+fn three_pattern_fills_share_one_export_allowance() {
+    let mut d = Document::new("Patterns");
+    let page = d.first_page().unwrap();
+    let sources = d.add_page("Sources");
+    let src = d.create(sources, NodeKind::Rectangle, "Dot", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(src).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    let mut ids = Vec::new();
+    for x in [0.0, 20.0, 40.0] {
+        let id = d.create(page, NodeKind::Rectangle, "Tile", x, 0.0, 10.0, 10.0).unwrap();
+        let pattern = Paint { kind: PaintKind::Pattern(PatternPaint::new(src.0)), ..Paint::solid(Color::WHITE) };
+        d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::WHITE), pattern];
+        ids.push(id);
+    }
+    let limits = crate::Limits { pattern_layers: 1, pattern_raster_work: 401, ..Default::default() };
+    let out = crate::export_within(&d, &ids, &SvgOptions::default(), limits).unwrap();
+    assert_eq!(out.svg.matches("<pattern ").count(), 2);
+    assert_eq!(out.svg.matches("<image ").count(), 1);
+    assert_eq!(out.svg.matches("fill=\"#FFFFFF\"").count(), 3);
+    assert_eq!(out.warnings.len(), 1);
+    assert!(out.warnings[0].contains("1 pattern fill"));
+}

@@ -161,9 +161,12 @@ pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut
             let v = figcraft_format::to_json(doc).map_err(|e| CliError::Failed(e.to_string()))?;
             serde_json::to_vec_pretty(&v).map_err(|e| CliError::Failed(e.to_string()))?
         }
-        "svg" => figcraft_svg::try_export_svg(&doc.for_export().in_srgb(), &children(doc, page), &Default::default())
-            .map_err(|e| CliError::Failed(e.to_string()))?
-            .into_bytes(),
+        "svg" => {
+            let svg = figcraft_svg::try_export_svg_with_warnings(&doc.for_export().in_srgb(), &children(doc, page), &Default::default())
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            notes(out, svg.warnings, strict, io)?;
+            svg.svg.into_bytes()
+        }
         "png" | "jpg" | "jpeg" | "webp" => encode(doc, &render_page(&doc.for_export(), page, 1.0)?, &e)?,
         "pdf" => page_pdf(doc, page, &PrintSettings::default())?,
         "fig" => fig_bytes(doc, out, strict, io)?,
@@ -705,7 +708,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (svg, script) = (dir.join("a.svg"), dir.join("s.json"));
         std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#).unwrap();
-        std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
+        std::fs::write(&script, r#"[{"command":"no.such^["}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
         assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);

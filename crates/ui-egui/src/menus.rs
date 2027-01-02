@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::catalog::{MENU, SEP};
-use figcraft_engine::cmd::file::{clipboard_selection_name, copy_svg};
+use figcraft_engine::cmd::file::{clipboard_selection_name, try_copy_svg};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -188,12 +188,21 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "edit.copyAsSvg" => {
             let ids = app.session.selection();
-            if let Ok(doc) = app.session.doc()
-                && let Some(svg) = copy_svg(doc, &ids)
-            {
-                let name = clipboard_selection_name(doc, &ids).to_owned();
-                app.clipboard_set_svg(&svg, &name);
-                app.toast(tr("Copied as SVG"));
+            if let Ok(doc) = app.session.doc() {
+                match try_copy_svg(doc, &ids) {
+                    Ok(out) => {
+                        let name = clipboard_selection_name(doc, &ids).to_owned();
+                        app.clipboard_set_svg(&out.svg, &name);
+                        // What the export left out past its allowances goes with the notice.
+                        let mut notice = tr("Copied as SVG").to_owned();
+                        for w in &out.warnings {
+                            notice.push(' ');
+                            notice.push_str(w);
+                        }
+                        app.toast(notice);
+                    }
+                    Err(e) => app.show_error(e.to_string()),
+                }
             }
         }
         "edit.copyAsPng" => {
@@ -301,12 +310,23 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let rich = doc.filter(|_| !partial).and_then(|d| figcraft_engine::textedit::layers_rich_text(d, &ids));
             let plain = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids));
             let name = doc.map_or("Selection", |d| clipboard_selection_name(d, &ids)).to_owned();
-            let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_svg(d, &ids));
-            let native_cut_only = id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none();
+            let exported = doc.filter(|_| !partial && plain.is_none() && !ids.is_empty()).map(|d| try_copy_svg(d, &ids));
             let ran = app.run(id, json!({}));
-            if native_cut_only && ran.is_some() {
-                app.toast(tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
-            }
+            let svg = match exported {
+                Some(Ok(out)) => {
+                    if !out.warnings.is_empty() && ran.is_some() && !app.control_synthetic {
+                        app.toast(out.warnings.join(" "));
+                    }
+                    Some(out.svg)
+                }
+                Some(Err(e)) if ran.is_some() && !app.control_synthetic => {
+                    let notice =
+                        if id == "edit.cut" { tr("Cut to FigCraft’s clipboard only.") } else { tr("Copied to FigCraft’s clipboard only.") };
+                    app.toast(format!("{notice} {e}"));
+                    None
+                }
+                _ => None,
+            };
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();
             let svg = if partial { ran.and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { svg };

@@ -61,3 +61,21 @@ fn a_groups_background_blur_is_an_image_under_its_layers() {
     }
     assert!(!export(&d, f).contains("<image"));
 }
+
+#[test]
+fn the_second_group_keeps_its_child_when_only_one_backdrop_fits() {
+    let blur = EffectKind::BackgroundBlur(Blur::uniform(8.0));
+    let (mut d, frame) = scene(Some(blur.clone()), true);
+    let second = d.create(frame, NodeKind::Group, "Second", 0.0, 0.0, 200.0, 120.0).unwrap();
+    d.get_mut(second).unwrap().effects = vec![Effect { kind: blur, visible: true }];
+    let child = d.create(second, NodeKind::Rectangle, "Child", 60.0, 30.0, 80.0, 60.0).unwrap();
+    d.get_mut(child).unwrap().fills = vec![Paint::solid(Color::from_hex("11BB66").unwrap())];
+    let pad = 2 * u64::from(backdrop::pad(d.get(second).unwrap(), RASTER_SCALE));
+    let limits = Limits { backdrop_px: (160 + pad) * (120 + pad), ..Default::default() };
+    let out = export_within(&d, &[frame], &SvgOptions::default(), limits).unwrap();
+    assert_eq!(out.svg.matches("<image ").count(), 1);
+    assert!(out.svg.find("<image").unwrap() < out.svg.find(FILL).unwrap());
+    assert!(out.svg.contains("#11BB66"));
+    assert_eq!(out.warnings.len(), 1);
+    assert!(out.warnings[0].contains("1 layer"));
+}
