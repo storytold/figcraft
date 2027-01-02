@@ -1,7 +1,7 @@
 //! FigCraft path operations.
 //!
 //! - [`boolean`]: Union, Subtract, Intersect and Exclude over any number of closed paths (robust
-//!   sweep-line topology from `linesweeper`); results use the even-odd rule.
+//!   sweep-line topology through `craft-pathops` for each pair); results use the even-odd rule.
 //! - [`stroke_outline`]: a stroke as a fill, with Figma's Inside / Center / Outside alignment,
 //!   dashes, caps, joins, arrowheads, variable width profiles ([`width`]), brushes ([`brush`]) and
 //!   hand-drawn wobbles ([`dynamic`]).
@@ -147,12 +147,18 @@ fn binary_contours(
     if a.elements().is_empty() && b.elements().is_empty() {
         return Ok(None);
     }
+    let (a, b) = checked_operands(a, b)?;
+    sweep(|| linesweeper::binary_op(&a, &b, rule, op).map_err(|_| PathOpsError::BadInput)).map(Some)
+}
+
+/// Count the implicit closing edges too, whichever sweep consumes the paths.
+fn checked_operands(a: &BezPath, b: &BezPath) -> Result<(BezPath, BezPath), PathOpsError> {
     if !finite(a) || !finite(b) {
         return Err(PathOpsError::BadInput);
     }
     let (a, b) = (closed(a), closed(b));
     budget::check([&a, &b])?;
-    sweep(|| linesweeper::binary_op(&a, &b, rule, op).map_err(|_| PathOpsError::BadInput)).map(Some)
+    Ok((a, b))
 }
 
 /// The thinnest contour (mean width, document units) kept from a sweep: narrower ones are slivers
@@ -207,13 +213,34 @@ pub fn normalize_with_rule(path: &BezPath, even_odd: bool) -> Result<BezPath, Pa
 
 /// Combine `acc` (the operands so far) with the next operand `p` by `op`.
 pub fn boolean_step(acc: &BezPath, p: &BezPath, op: BoolOp) -> Result<BezPath, PathOpsError> {
+    use craft_geom::{FillRule::NonZero, PathData};
+    use craft_pathops::{BoolOp as SharedOp, PathOpsError as SharedError};
+
+    let (a, b) = checked_operands(acc, p)?;
     let op = match op {
-        BoolOp::Union => linesweeper::BinaryOp::Union,
-        BoolOp::Intersect => linesweeper::BinaryOp::Intersection,
-        BoolOp::Exclude => linesweeper::BinaryOp::Xor,
-        BoolOp::Subtract => linesweeper::BinaryOp::Difference,
+        BoolOp::Union => SharedOp::Union,
+        BoolOp::Intersect => SharedOp::Intersect,
+        BoolOp::Exclude => SharedOp::Xor,
+        BoolOp::Subtract => SharedOp::Difference,
     };
-    binary(acc, p, op)
+    sweep(|| {
+        // Zero refit tolerance keeps cleanup in document units under our own sliver policy.
+        let result =
+            craft_pathops::try_boolean(&PathData::from_bezpath(&a), NonZero, &PathData::from_bezpath(&b), NonZero, op, 0.0).map_err(|e| match e {
+                SharedError::TooComplex => PathOpsError::TooComplex,
+                SharedError::NonFinite | SharedError::OpenPath | SharedError::Degenerate => PathOpsError::BadInput,
+            })?;
+        let mut out = BezPath::new();
+        let mut contour = BezPath::new();
+        for subpath in result.subpaths {
+            contour.truncate(0);
+            subpath.to_bezpath_into(&mut contour);
+            if solid(&contour) {
+                out.extend(contour.elements().iter().copied());
+            }
+        }
+        Ok(out)
+    })
 }
 
 /// Apply a boolean operation to `paths` in order (bottom to top, like a boolean group's children):

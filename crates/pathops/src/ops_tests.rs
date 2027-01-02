@@ -121,3 +121,32 @@ fn a_near_degenerate_boolean_finishes() {
     let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the sweep should finish");
     assert!(r.is_ok_and(|p| !p.elements().is_empty()));
 }
+
+/// Triangle and self-crossing polygon constructed from the coordinates reported in #2083.
+/// Keep the partition of the two areas when passing these through the shared path model.
+#[test]
+fn a_crossing_operand_preserves_the_area_partition() {
+    let a = BezPath::from_svg("M3 1 L3 3 L0 1 Z").unwrap();
+    let b = BezPath::from_svg("M3 0 L0 2 L3 2 L0 0 L0 1 Z").unwrap();
+    let combined = |op| area(&boolean_step(&a, &b, op).unwrap());
+    let union = combined(BoolOp::Union);
+    let common = combined(BoolOp::Intersect);
+    let only_a = combined(BoolOp::Subtract);
+    let exclusive = combined(BoolOp::Exclude);
+    let area_b = area(&simplify_with_rule(&b, false).unwrap());
+    assert!((union + common - area(&a) - area_b).abs() < 1e-4, "{union} + {common}");
+    assert!((common + only_a - area(&a)).abs() < 1e-4, "{common} + {only_a}");
+    assert!((exclusive + common - union).abs() < 1e-4, "{exclusive} + {common}");
+}
+
+#[test]
+fn an_open_quadratic_keeps_its_curved_edge_and_implicit_close() {
+    let arc = BezPath::from_svg("M0 0 Q5 10 10 0").unwrap();
+    let left = sq(-5.0, -5.0, 10.0);
+    let half = boolean_step(&arc, &left, BoolOp::Intersect).unwrap();
+    assert!(half.segments().any(|s| !matches!(s, figcraft_geom::kurbo::PathSeg::Line(_))));
+    assert!((area(&half) * 2.0 - area(&arc)).abs() < 1e-4);
+    let whole = boolean_step(&arc, &BezPath::new(), BoolOp::Union).unwrap();
+    assert!((area(&whole) - area(&arc)).abs() < 1e-4);
+    assert!(boolean_step(&BezPath::new(), &BezPath::new(), BoolOp::Union).unwrap().elements().is_empty());
+}
