@@ -619,6 +619,32 @@ fn authored_in_component(doc: &Document, root: &Node) -> bool {
     false
 }
 
+/// The axes authored by the layers that place a nested instance, closest first. A same-sized
+/// intermediate swap need not have a local override: its source can still own the slot's size.
+/// A layout-driven axis does not itself author a fixed size. Bound the source walk and stop at
+/// its first non-instance, so a damaged source chain cannot loop.
+pub(super) fn authored_slot_axes(doc: &Document, mut source: Option<NodeId>) -> (bool, bool) {
+    let mut seen = BTreeSet::new();
+    let (mut width, mut height) = (false, false);
+    for _ in 0..=MAX_DEPTH {
+        let Some(id) = source.filter(|id| seen.insert(*id)) else { break };
+        let Some(slot) = doc.node(id) else { break };
+        let NodeKind::Instance { component, .. } = &slot.kind else { break };
+        let Some(main) = doc.node(*component) else { break };
+        let sized = slot.overrides.contains("size");
+        let axis = |size: f64, native: f64, sizing: Sizing| {
+            (slot.child_layout.absolute || sizing == Sizing::Fixed) && (sized || (size - native).abs() > 1e-6)
+        };
+        width |= axis(slot.width, main.width, slot.child_layout.sizing_h);
+        height |= axis(slot.height, main.height, slot.child_layout.sizing_v);
+        if width && height {
+            break;
+        }
+        source = slot.source;
+    }
+    (width, height)
+}
+
 /// Keep `root`'s size in `fresh` on each fixed or absolute axis the enclosing component set: one
 /// that differs from the main it was laid out from (the previous variant when the instance switched
 /// variant, else its main before this edit, else its main). Loading a file as a library rebuilds
@@ -635,13 +661,25 @@ fn keep_placed_size(doc: &Document, root: &Node, fresh: &mut Node, new_component
     }
     let previous = previous_variant(doc, root, new_component).and_then(|id| doc.node(id));
     let authored = authored_in_component(doc, root);
-    if previous.is_none() && !authored {
-        return;
-    }
-    let laid_out_from = previous.or_else(|| before.and_then(|b| b.node(new_component))).unwrap_or(comp);
-    let placed = |size: f64, main: f64, sizing: Sizing| (root.child_layout.absolute || sizing == Sizing::Fixed) && (size - main).abs() > 1e-6;
-    let width = placed(root.width, laid_out_from.width, root.child_layout.sizing_h);
-    let height = placed(root.height, laid_out_from.height, root.child_layout.sizing_v);
+    let fixed = |sizing: Sizing| root.child_layout.absolute || sizing == Sizing::Fixed;
+    let placed = |size: f64, main: f64, sizing: Sizing| fixed(sizing) && (size - main).abs() > 1e-6;
+    let (width, height) = if previous.is_none() && !authored {
+        // An unrelated swap inside an instance still occupies the slot in the enclosing main.
+        // Compare that slot (not the last swapped-in icon) with the component it originally
+        // placed, so only an authored size is inherited and a plain icon can follow its new main.
+        let Some(slot) = root.source.and_then(|id| doc.node(id)) else { return };
+        let NodeKind::Instance { component: original, .. } = &slot.kind else { return };
+        if *original == new_component {
+            return;
+        }
+        let (width, height) = authored_slot_axes(doc, root.source);
+        // The outer rebuild already copied and constrained the slot's geometry. Retain that
+        // effective size on authored axes, rather than reapplying a deeper layer's raw size.
+        (fixed(root.child_layout.sizing_h) && width, fixed(root.child_layout.sizing_v) && height)
+    } else {
+        let laid_out_from = previous.or_else(|| before.and_then(|b| b.node(new_component))).unwrap_or(comp);
+        (placed(root.width, laid_out_from.width, root.child_layout.sizing_h), placed(root.height, laid_out_from.height, root.child_layout.sizing_v))
+    };
     // Fixed on a placed axis, so a main that hugs does not replace the kept size.
     if width {
         fresh.width = root.width;

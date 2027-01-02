@@ -3,7 +3,7 @@ use super::diff::{
 };
 use super::guard::{own_slot_content, put_in, relink_copy};
 use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
-use super::sync::insert_linked;
+use super::sync::{authored_slot_axes, insert_linked};
 use super::{
     BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
     owning_component, owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
@@ -82,8 +82,12 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
         }
     }
     // A copy the patch can't follow exactly rebuilds instead (as does any other change).
-    let patched = comps.is_empty()
-        && !full_rebuild()
+    let try_patch = comps.is_empty() && !full_rebuild();
+    // A size patch can discover late that a swapped slot needs rebuilding. Rebuilding over
+    // earlier incremental geometry would make a native resize look like an authored override.
+    // Snapshot the post-command state (node storage is copy-on-write), only for size patches.
+    let unpatched = (try_patch && patches.iter().any(|(_, groups)| groups.contains(&"size"))).then(|| doc.clone());
+    let patched = try_patch
         && (restructured.is_empty() || patch_structure(doc, before, &restructured))
         && (patches.is_empty() || patch_copies(doc, before, &patches));
     #[cfg(test)]
@@ -91,6 +95,9 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
         PATCHED.with(|c| c.set(c.get() + 1));
     }
     if !patched {
+        if let Some(unpatched) = unpatched {
+            *doc = unpatched;
+        }
         comps.extend(patches.iter().map(|(id, _)| *id).chain(restructured.iter().copied()).filter_map(|id| owning_component(doc, id)));
     }
     // 3. Instances of changed components follow; an instance inside another component makes that
@@ -487,6 +494,16 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
             if let (NodeKind::Instance { component: a, .. }, NodeKind::Instance { component: b, .. }) = (&pn.kind, &cn.kind)
                 && a != b
             {
+                // Only a genuinely placed size belongs to the slot, including one inherited
+                // through a same-sized intermediate swap. Check both states so a reset also
+                // updates the swapped copy; plain native-size slots stay on the patch path.
+                let placed = |d: &Document| {
+                    let (w, h) = authored_slot_axes(d, Some(p));
+                    w || h
+                };
+                if groups.contains(&"size") && !cn.overrides.contains("size") && (placed(doc) || placed(before)) {
+                    return false;
+                }
                 continue;
             }
             // An instance keeps its own visibility, place, export settings and interactions; its
@@ -496,9 +513,21 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
             // A copy that wasn't its main's size before the edit (one a component placed) is sized
             // by the rebuild, which tells that size from the main's.
             let placed = || before.node(p).is_some_and(|b| (b.width - cn.width).abs() > 1e-6 || (b.height - cn.height).abs() > 1e-6);
+            // A swapped copy can have the replacement's old native size by coincidence. The
+            // normal size guard cannot spot that case; the authored source slot still owns it.
+            let inherited = || {
+                let Some(src) = cn.source.and_then(|id| doc.node(id)) else { return false };
+                if !matches!(src.kind, NodeKind::Instance { component, .. } if component != p) {
+                    return false;
+                }
+                let (w, h) = authored_slot_axes(doc, cn.source);
+                let (old_w, old_h) = authored_slot_axes(before, before.node(c).and_then(|n| n.source));
+                let fixed = |sizing: Sizing| cn.child_layout.absolute || sizing == Sizing::Fixed;
+                ((w || old_w) && fixed(cn.child_layout.sizing_h)) || ((h || old_h) && fixed(cn.child_layout.sizing_v))
+            };
             if root
                 && ((groups.contains(&"name") && !cn.overrides.contains("name"))
-                    || (groups.contains(&"size") && (cn.overrides.contains("size") || placed())))
+                    || (groups.contains(&"size") && (cn.overrides.contains("size") || placed() || inherited())))
             {
                 return false;
             }
