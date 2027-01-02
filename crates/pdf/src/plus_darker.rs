@@ -164,8 +164,9 @@ impl Exporter<'_> {
             && self.tiling == 0
             && roots.iter().any(|r| doc.subtree(*r).iter().filter_map(|i| doc.node(*i)).any(|n| n.visible && backdrop::has_effects(n)));
         // Blurs and glass near the area's edges read beyond it: drawn over a larger one (within
-        // the page, where the export ends), cut back.
-        let pad = roots
+        // the page, where the export ends), cut back. The outermost scope holds the others, and its mask.
+        let drawn = self.scopes.first().map_or_else(|| roots.clone(), |s| s.start().into_iter().chain(s.layers()).collect());
+        let pad = drawn
             .iter()
             .flat_map(|r| doc.subtree(*r))
             .filter_map(|i| doc.node(i))
