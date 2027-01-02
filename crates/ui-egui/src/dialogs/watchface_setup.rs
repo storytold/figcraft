@@ -325,11 +325,18 @@ impl WatchfaceSetup {
             ui.label(label);
             egui::ScrollArea::horizontal().id_salt(("watchface_raw_h", i)).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new(("watchface_raw", i)).num_columns(5).show(ui, |ui| {
-                    for label in ["Role", "X", "Y", "Width", "Height"] {
+                    for label in [crate::i18n::tr_noop("Role"), "X", "Y", "Width", "Height"] {
                         ui.label(tr(label));
                     }
                     ui.end_row();
-                    for (j, label) in ["Hour tens", "Hour ones", "Colon", "Minute tens", "Minute ones"].into_iter().enumerate() {
+                    let hour_cells = [
+                        crate::i18n::tr_noop("Hour tens"),
+                        crate::i18n::tr_noop("Hour ones"),
+                        crate::i18n::tr_noop("Colon"),
+                        crate::i18n::tr_noop("Minute tens"),
+                        crate::i18n::tr_noop("Minute ones"),
+                    ];
+                    for (j, label) in hour_cells.into_iter().enumerate() {
                         ui.label(tr(label));
                         for (k, raw) in cells[i][j].iter_mut().enumerate() {
                             let column = ["X", "Y", "Width", "Height"][k];

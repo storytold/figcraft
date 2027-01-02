@@ -213,11 +213,12 @@ fn apply(app: &mut FigApp, steps: Vec<Value>) {
     let done = match steps.as_slice() {
         [] => return,
         [one] => app.run(one["command"].as_str().unwrap_or_default(), one["params"].clone()),
-        _ => app.run("command.batch", json!({"label": tr("Apply suggestions"), "commands": steps})),
+        // The undo history keeps the English name of a step, as for the engine's own commands.
+        _ => app.run("command.batch", json!({"label": tr_noop("Apply suggestions"), "commands": steps})),
     };
     if done.is_some() {
         // Said aloud too: the row (and the focus on its Apply) goes.
-        app.toast(trf("Values bound to a variable or style: {n}", &[("n", &n)]));
+        app.toast_tr(|| trf("Values bound to a variable or style: {n}", &[("n", &n)]));
     }
 }
 

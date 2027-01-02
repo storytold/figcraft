@@ -22,7 +22,7 @@ use crate::FigApp;
 use crate::a11y::{self, Tip};
 use crate::home::server_files::{self, ServerFiles};
 use crate::home::{FileRow, file_row};
-use crate::i18n::{tr, trf};
+use crate::i18n::{in_english, tr, trf};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, semibold};
 use crate::widgets;
@@ -40,12 +40,14 @@ pub(super) struct Removal {
     file: String,
     name: String,
     details: Vec<String>,
+    /// The same in English, for `ui.inspect`.
+    english: Vec<String>,
     focus_cancel: bool,
 }
 
 impl Removal {
-    pub(super) fn new(server: String, file: String, name: String, details: Vec<String>) -> Self {
-        Self { server, file, name, details, focus_cancel: true }
+    pub(super) fn new(server: String, file: String, name: String, details: impl Fn() -> Vec<String>) -> Self {
+        Self { server, file, name, details: details(), english: in_english(&details), focus_cancel: true }
     }
 }
 
@@ -265,7 +267,7 @@ fn row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, f: &OnlineFile, busy: bool) {
             ui.close();
         }
         if item(ui, tr("Remove from server…"), !busy) {
-            app.ui.online.remove = Some(Removal::new(f.server.clone(), f.file.clone(), f.name.clone(), Vec::new()));
+            app.ui.online.remove = Some(Removal::new(f.server.clone(), f.file.clone(), f.name.clone(), Vec::new));
             ui.close();
         }
         if item(ui, tr("Forget on this computer"), true) {
@@ -393,7 +395,7 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
     dialog_keys(app, ctx);
     server_files::dialog(app, ctx);
     let t = Tokens::get(ctx);
-    if let Some(Removal { server, file, name, details, focus_cancel }) = app.ui.online.remove.take() {
+    if let Some(Removal { server, file, name, details, english, focus_cancel }) = app.ui.online.remove.take() {
         let (mut open, mut cancel, mut go) = (true, false, false);
         crate::dialogs::window(tr("Remove from server"), ctx).id(egui::Id::unique("Remove online file")).open(&mut open).show(ctx, |ui| {
             ui.set_width(380.0);
@@ -426,7 +428,7 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
             });
             manage(app, ctx, (&server, &file), "remove", json!({}), done);
         } else if open && !cancel {
-            app.ui.online.remove = Some(Removal { server, file, name, details, focus_cancel: false });
+            app.ui.online.remove = Some(Removal { server, file, name, details, english, focus_cancel: false });
         }
     }
     if let Some((server, file, mut name)) = app.ui.online.rename.take() {
@@ -463,12 +465,12 @@ pub fn inspect(app: &FigApp) -> Value {
         .prefs
         .online_files
         .iter()
-        .map(|f| json!({"file": f.file, "name": f.name, "detail": detail(f), "shared": f.shared.is_some(), "state": f.state, "hasOwnerToken": true}))
+        .map(|f| json!({"file": f.file, "name": f.name, "detail": in_english(|| detail(f)), "shared": f.shared.is_some(), "state": f.state, "hasOwnerToken": true}))
         .collect();
     let team = app.session.team().map(|team| match &team.list {
         TeamList::Files { files, .. } => json!({
             "state": "listed",
-            "files": files.iter().map(|f| json!({"file": f.file, "name": f.name, "detail": team_detail(f)})).collect::<Vec<_>>(),
+            "files": files.iter().map(|f| json!({"file": f.file, "name": f.name, "detail": in_english(|| team_detail(f))})).collect::<Vec<_>>(),
         }),
         TeamList::None => json!({"state": "none", "files": []}),
         TeamList::Offline(_) => json!({"state": "offline", "files": []}),
@@ -480,7 +482,7 @@ pub fn inspect(app: &FigApp) -> Value {
         "checking": app.session.waiting_for(FILES),
         "problems": app.session.live.servers.len(),
         "confirmRemove": app.ui.online.remove.as_ref().map(|r| &r.name),
-        "confirmRemoveDetails": app.ui.online.remove.as_ref().map(|r| &r.details),
+        "confirmRemoveDetails": app.ui.online.remove.as_ref().map(|r| &r.english),
         "rename": app.ui.online.rename.as_ref().map(|r| &r.2),
         "serverFiles": server_files::inspect(app),
     })

@@ -125,7 +125,7 @@ impl FigApp {
         for (id, title) in self.host_files.take_asked() {
             if figcraft_engine::file_access::automated() {
                 self.host_files.answer(id, Picked::Cancelled);
-                self.show_error(tr("Agents can't choose this folder: only a person can").to_string());
+                self.show_error_tr(|| tr("Agents can't choose this folder: only a person can"));
                 continue;
             }
             if self.pending_dialog.is_some() {

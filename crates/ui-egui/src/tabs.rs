@@ -1077,7 +1077,7 @@ fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>, tabs_
         inner.min + p.to_vec2() - grab_offset(inner.width(), rtl, tabs_from_start) - frame
     });
     if let Err(e) = crate::windows::open(app, ui.ctx(), Some(i), None, at) {
-        app.toast(e);
+        app.toast_translated(tr(&e).to_string(), e);
     }
 }
 

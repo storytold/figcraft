@@ -83,6 +83,21 @@ fn apply_to_all_binds_every_row_in_one_undo_step() {
     assert!(rows(&u).len() >= 2, "listed again after undo: {:?}", rows(&u));
 }
 
+/// The step's name in the undo history, which `document.inspect` reports, isn't translated.
+#[test]
+fn apply_to_all_names_its_undo_step_in_english() {
+    let _ru = crate::i18n::scoped_test_language("ru");
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "space", "type": "number", "value": 16}));
+    rect(&mut s, json!({"cornerRadius": 16}));
+    rect(&mut s, json!({"cornerRadius": 16}));
+    let mut u = opened(s);
+    assert!(rows(&u).len() >= 2, "two radii: {:?}", rows(&u));
+    press(&mut u, crate::i18n::tr("Apply to all"));
+    assert_eq!(u.app.session.undo_labels(1), ["Apply suggestions"]);
+}
+
 #[test]
 fn apply_to_all_keeps_a_text_layers_variable_over_a_text_style_that_would_drop_it() {
     let mut s = Session::new();

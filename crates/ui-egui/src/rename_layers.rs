@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use serde_json::{Map, Value, json};
 
 use crate::FigApp;
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, tr_noop, trf};
 
 /// Most layers one request to the model describes.
 pub(crate) const CHUNK: usize = 150;
@@ -224,7 +224,7 @@ pub(crate) fn plan(layers: &[Value], budget: Budget) -> Result<Plan, String> {
 
 /// The error for a model whose window can't take what a request must hold.
 fn too_small() -> String {
-    tr("the connected model's context window is too small to rename these layers").to_string()
+    tr_noop("the connected model's context window is too small to rename these layers").to_string()
 }
 
 /// The parts of the layers a naming request lists ([`Plan`]), leaving out those with nothing to
@@ -532,7 +532,7 @@ pub(crate) fn summarize(parts: &[ContextRequest], mut ask: impl FnMut(&str) -> R
             }
         }
         let Some(part) = answered else {
-            return Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string());
+            return Err(tr_noop("the model's answer left out some of the layers; nothing was renamed").to_string());
         };
         for (key, summary) in part {
             for id in request.phrases_for.get(&key).into_iter().flatten() {
@@ -618,7 +618,7 @@ fn join(batch: &[String], ask: &mut impl FnMut(&str) -> Result<String, String>) 
             return Ok(p);
         }
     }
-    Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string())
+    Err(tr_noop("the model's answer left out some of the layers; nothing was renamed").to_string())
 }
 
 /// The shortest a phrase is cut to when [`join_here`] joins many.
@@ -780,7 +780,7 @@ pub(crate) fn ask_all(
             }
         }
         let Some(part) = answered else {
-            return Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string());
+            return Err(tr_noop("the model's answer left out some of the layers; nothing was renamed").to_string());
         };
         names.extend(part);
     }
@@ -812,11 +812,11 @@ fn parse_object(answer: &str, wanted: &BTreeSet<u64>, max: usize) -> BTreeMap<u6
 /// The command found layers to rename and a model is connected: ask the model for their names.
 pub(crate) fn start(app: &mut FigApp, data: &Value) {
     if app.chat.rename_job.is_some() {
-        app.toast(tr("Layers are already being renamed."));
+        app.toast_tr(|| tr("Layers are already being renamed."));
         return;
     }
     let Some(provider) = app.chat.agents.active().filter(|p| p.ready()).cloned() else {
-        app.toast(tr("Connect an AI model in the Agent tab to rename layers from their content."));
+        app.toast_tr(|| tr("Connect an AI model in the Agent tab to rename layers from their content."));
         return;
     };
     let layers: Vec<Value> = data["layers"].as_array().cloned().unwrap_or_default();
@@ -838,12 +838,12 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
         }
     });
     if let Err(e) = spawned {
-        app.toast(trf("Can't rename the layers: {error}", &[("error", &e)]));
+        app.toast_tr(|| trf("Can't rename the layers: {error}", &[("error", &e)]));
         return;
     }
     let n = eligible.len();
     app.chat.rename_job = Some(Job { doc, roots, eligible, result, answer: None, cancel });
-    app.toast(trf("Asking the model to name the layers ({n})…", &[("n", &n)]));
+    app.toast_tr(|| trf("Asking the model to name the layers ({n})…", &[("n", &n)]));
 }
 
 /// Each frame: apply the names once the model has answered and no gesture on the canvas is under
@@ -854,7 +854,7 @@ pub(crate) fn poll(app: &mut FigApp) {
         job.answer = match job.result.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Some(Err(tr("the request stopped unexpectedly").to_string())),
+            Err(TryRecvError::Disconnected) => Some(Err(tr_noop("the request stopped unexpectedly").to_string())),
         };
     }
     if app.session.ds().is_ok_and(|d| d.interaction.is_some()) {
@@ -863,19 +863,19 @@ pub(crate) fn poll(app: &mut FigApp) {
     let Some(mut job) = app.chat.rename_job.take() else { return };
     let Some(result) = job.answer.take() else { return };
     match result {
-        Err(e) => app.toast(trf("Can't rename the layers: {error}", &[("error", &e)])),
+        Err(e) => app.toast_tr(|| trf("Can't rename the layers: {error}", &[("error", &tr(&e))])),
         Ok(names) => apply(app, &job, names),
     }
 }
 
 fn apply(app: &mut FigApp, job: &Job, names: BTreeMap<u64, String>) {
     if app.session.ds().map(|d| d.uid).ok() != Some(job.doc) {
-        app.toast(tr("Another file is in front now: the layers were not renamed."));
+        app.toast_tr(|| tr("Another file is in front now: the layers were not renamed."));
         return;
     }
     // Switched to Inspect while the model was answering: Developer Mode doesn't edit.
     if app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("object.renameFromContent") {
-        app.toast(tr("Developer Mode only inspects: the layers were not renamed."));
+        app.toast_tr(|| tr("Developer Mode only inspects: the layers were not renamed."));
         return;
     }
     // Only the layers asked about: a layer that took one's id meanwhile has another token.
@@ -885,18 +885,18 @@ fn apply(app: &mut FigApp, job: &Job, names: BTreeMap<u64, String>) {
     };
     let names: Map<String, Value> = names.into_iter().filter(|(id, _)| still(*id)).map(|(id, name)| (id.to_string(), Value::String(name))).collect();
     if names.is_empty() {
-        app.toast(tr("The model gave no names for these layers."));
+        app.toast_tr(|| tr("The model gave no names for these layers."));
         return;
     }
     // A layer selected then deleted meanwhile drops out; the others are still renamed.
     let roots: Vec<u64> =
         job.roots.iter().copied().filter(|id| app.session.doc().is_ok_and(|d| d.node(figcraft_doc::NodeId(*id)).is_some())).collect();
     if roots.is_empty() {
-        app.toast(tr("The model gave no names for these layers."));
+        app.toast_tr(|| tr("The model gave no names for these layers."));
         return;
     }
     if let Some(v) = app.run("object.renameFromContent", json!({"ids": roots, "names": names})) {
         let n = v["renamed"].as_array().map_or(0, Vec::len);
-        app.toast(trf("Layers renamed: {n}", &[("n", &n)]));
+        app.toast_tr(|| trf("Layers renamed: {n}", &[("n", &n)]));
     }
 }

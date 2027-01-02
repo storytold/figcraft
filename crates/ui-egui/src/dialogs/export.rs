@@ -87,7 +87,7 @@ fn save_csv(app: &mut FigApp, name: &str, ids: Vec<figcraft_doc::NodeId>) {
 fn csv_exported(app: &mut FigApp, result: &Value) {
     let file = result_file_name(result);
     if result["warnings"].as_array().is_some_and(|w| !w.is_empty()) {
-        app.toast(trf("Exported {name}. The CSV import can't read all of it back: see the export report.", &[("name", &file)]));
+        app.toast_tr(|| trf("Exported {name}. The CSV import can't read all of it back: see the export report.", &[("name", &file)]));
         crate::import_report::capture_export(app, &file, result);
     } else {
         app.toast(trf("Exported {name}", &[("name", &file)]));
@@ -309,7 +309,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             let sel = app.session.selection();
             match figcraft_engine::board_table::csv_rows(&doc, &sel) {
                 Ok(_) => save_csv(app, &doc.name, sel),
-                Err(_) => app.toast(tr("Select one table, or stickies, to export as CSV")),
+                Err(_) => app.toast_tr(|| tr("Select one table, or stickies, to export as CSV")),
             }
         }
         Some(ExportChoice::Motion(format, node)) => crate::menus::export_motion(app, format, node),

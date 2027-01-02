@@ -209,4 +209,56 @@ mod tests {
         assert!(n.list.len() <= KEEP);
         assert!(n.list.iter().all(|x| x.text != "a"), "the oldest went first");
     }
+
+    /// A window in Russian shows its messages in Russian; the notifications and the last error the
+    /// control channel reads keep their English, with counts and names filled in.
+    #[test]
+    fn translated_messages_keep_their_english_for_the_control_channel() {
+        let _ru = crate::i18n::scoped_test_language("ru");
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        app.toast_tr(|| crate::i18n::trn("Folder deleted; its {n} files are kept", 2, &[]));
+        let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert_eq!(shown, "Папка удалена; её 2 файла сохранены");
+        assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Folder deleted; its 2 files are kept");
+
+        assert!(crate::widgets::style_picker::paste_style(&mut app, &format!("{}not a style", crate::widgets::style_picker::STYLE_CLIP)));
+        let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert_eq!(shown, "Не удалось прочитать скопированный стиль.");
+        assert_eq!(app.ui.last_error.as_deref(), Some("Could not read the copied style."));
+        assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Could not read the copied style.");
+
+        // A style that pastes: its step in the undo history, which `document.inspect` reports.
+        let style = json!({"id": "1", "name": "Photo", "type": "effect", "effects": [figcraft_doc::Effect::of_type("layerBlur")]});
+        assert!(crate::widgets::style_picker::paste_style(&mut app, &format!("{}{style}", crate::widgets::style_picker::STYLE_CLIP)));
+        assert_eq!(app.session.undo_labels(1), ["Paste style"]);
+
+        // A readable style whose image isn't: the import's error, not the payload's.
+        let paint = figcraft_color::Paint::image("lost", figcraft_color::ImageScaleMode::Fill);
+        let style = json!({"id": "1", "name": "Photo", "type": "paint", "paints": [paint], "images": {"lost": "not base64!"}});
+        app.ui.last_error = None;
+        app.ui.toast = None;
+        assert!(crate::widgets::style_picker::paste_style(&mut app, &format!("{}{style}", crate::widgets::style_picker::STYLE_CLIP)));
+        let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert_eq!(shown, "Не удалось прочитать скопированный стиль.");
+        assert_eq!(app.ui.last_error.as_deref(), Some("Could not read the copied style."));
+        assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Could not read the copied style.");
+    }
+
+    /// Every toggle that says which way it went, and the count of layers a command left alone.
+    #[test]
+    fn command_notes_keep_their_english_for_the_control_channel() {
+        let _ru = crate::i18n::scoped_test_language("ru");
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        for (id, on, off) in crate::app::TOGGLE_NOTES {
+            for (state, english) in [(true, on), (false, off)] {
+                app.note_toggle(id, &json!({"on": state}));
+                let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+                assert_eq!(shown, crate::i18n::tr(english));
+                assert_ne!(shown, *english, "{id} reads in Russian");
+                assert_eq!(app.ui.notices.inspect()["items"][0]["text"], *english);
+            }
+        }
+        app.note_skipped("text.calculate", &json!({"skipped": [1, 2]}));
+        assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "2 text layers aren't math and stayed as they were");
+    }
 }

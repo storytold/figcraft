@@ -481,6 +481,14 @@ fn engine_refusals_read_in_the_ui_language_with_english_fallback() {
     if let Some(i) = (0..LANGS.len()).find(|&i| untranslated(i)) {
         assert!(super::engine_error_in(i, &refused).contains(NEEDS_BOARD), "{}", LANGS[i].code);
     }
+    // An error the window itself raised keeps its English and reads in the UI language.
+    let ru = LANGS.iter().position(|l| l.code == "ru").unwrap();
+    let style = EngineError::Other("Could not read the copied style.".into());
+    assert_eq!(super::engine_error_in(ru, &style), super::try_tr_in(ru, "Could not read the copied style.").unwrap());
+    let svg = EngineError::Other(fill(crate::menus::SVG_OVER_LIMIT, &[("bytes", &1024)]));
+    assert_eq!(svg.to_string(), "SVG exceeds the 1024-byte import limit");
+    let shown = super::engine_error_in(ru, &svg);
+    assert!(shown.contains("1024") && shown != svg.to_string() && !shown.contains("{bytes}"), "{shown}");
     // Errors that aren't known refusals read as the engine wrote them.
     for e in [EngineError::Disabled("x.y".into(), "not a known reason".into()), EngineError::NoDocument] {
         assert_eq!(super::engine_error_in(es, &e), e.to_string());

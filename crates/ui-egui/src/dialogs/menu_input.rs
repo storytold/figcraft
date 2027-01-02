@@ -86,12 +86,13 @@ fn states_keyed(app: &mut FigApp, out: &serde_json::Value) {
         app.run("select.set", json!({"ids": out["keyedLayers"]}));
     }
     crate::motion::set_open(app, true);
-    let keyed = i18n::trf("Layers keyed: {count}", &[("count", &count("layers"))]);
-    let toast = match count("unmatched") {
-        0 => keyed,
-        n => format!("{keyed} · {}", i18n::trf("Without a match: {count}", &[("count", &n)])),
-    };
-    app.toast(toast);
+    app.toast_tr(|| {
+        let keyed = i18n::trf("Layers keyed: {count}", &[("count", &count("layers"))]);
+        match count("unmatched") {
+            0 => keyed,
+            n => format!("{keyed} · {}", i18n::trf("Without a match: {count}", &[("count", &n)])),
+        }
+    });
 }
 
 /// Menus and Actions cannot pass a value themselves. Gather it here, then run the regular
@@ -346,15 +347,16 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
         // A refused name (too long, a built-in's) stays in the dialog to change.
         if let (Some(out), MenuInput::SaveTemplate { name, .. }) = (&saved, &input) {
             // An image left out is said, not hidden behind "Saved".
-            let warnings = out.get("warnings").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
+            let warnings = || out.get("warnings").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
             // Where the preferences aren't kept (the browser), it lasts only while this runs.
-            let session = (out["kept"] == "session").then(|| tr("It lasts until FigCraft closes: preferences aren't kept here").to_string());
-            let msg = std::iter::once(crate::i18n::trf("Saved “{name}” as a template", &[("name", &name.trim())]))
-                .chain(session)
-                .chain(warnings.map(str::to_string))
-                .collect::<Vec<_>>()
-                .join(". ");
-            app.toast(msg);
+            let session = || (out["kept"] == "session").then(|| tr("It lasts until FigCraft closes: preferences aren't kept here").to_string());
+            app.toast_tr(|| {
+                std::iter::once(crate::i18n::trf("Saved “{name}” as a template", &[("name", &name.trim())]))
+                    .chain(session())
+                    .chain(warnings().map(str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(". ")
+            });
         } else if saved.is_none() && matches!(input, MenuInput::SaveTemplate { .. }) {
             if let MenuInput::SaveTemplate { name, confirm } = &mut input {
                 // A name another window saved since this one read its templates is asked about too.

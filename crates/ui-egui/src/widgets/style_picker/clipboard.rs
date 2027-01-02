@@ -9,7 +9,7 @@ use figcraft_engine::cmd::edit::design_images as image_limits;
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_noop};
 
 /// What Copy style puts on the system clipboard before the style's JSON. It starts as our clipboard
 /// marker does, so a paste never makes a text layer of it.
@@ -28,13 +28,13 @@ pub(super) fn copy_style(app: &mut FigApp, s: &Style, doc: &Document) {
     figcraft_doc::paint_images(style_paints(&def.kind), &mut keys);
     let mut remaining = image_limits::MAX_TOTAL;
     if keys.len() > image_limits::MAX_COUNT {
-        app.show_error(tr("Could not copy the style's image data.").into());
+        app.show_error_tr(|| tr("Could not copy the style's image data."));
         return;
     }
     for key in keys {
         let limit = remaining.min(image_limits::MAX_BYTES);
         let Some(data) = doc.images.get(&key).filter(|d| d.byte_len() <= limit as u64).and_then(|d| d.bytes()).filter(|b| b.len() <= limit) else {
-            app.show_error(tr("Could not copy the style's image data.").into());
+            app.show_error_tr(|| tr("Could not copy the style's image data."));
             return;
         };
         remaining -= data.len();
@@ -71,10 +71,11 @@ pub(crate) fn paste_style(app: &mut FigApp, text: &str) -> bool {
     }
     let clip = (payload.len() <= 2 * image_limits::MAX_TOTAL).then(|| serde_json::from_str(payload).ok()).flatten();
     let Some(StyleClip { mut def, images }) = clip else {
-        app.show_error(tr("Could not read the copied style.").into());
+        app.show_error_tr(|| tr("Could not read the copied style."));
         return true;
     };
-    let result = app.session.grouped(tr("Paste style"), |session| {
+    // The undo history keeps the English name of a step, as for the engine's own commands.
+    let result = app.session.grouped(tr_noop("Paste style"), |session| {
         import_images(session.doc_mut()?, &mut def.kind, images)?;
         session.execute("style.create", &create_params(&def))
     });
@@ -99,7 +100,7 @@ fn import_images(doc: &mut Document, kind: &mut StyleKind, mut images: BTreeMap<
     };
     let mut hashes = BTreeMap::<String, String>::new();
     let mut remaining = image_limits::MAX_TOTAL;
-    let invalid = || figcraft_engine::EngineError::Other(tr("Could not read the copied style.").into());
+    let invalid = || figcraft_engine::EngineError::Other(tr_noop("Could not read the copied style.").into());
     if images.len() > image_limits::MAX_COUNT {
         return Err(invalid());
     }

@@ -23,12 +23,12 @@ pub(crate) fn paste_from_menu(app: &mut FigApp, at: Option<(f64, f64)>) {
         return paste(app, None, at);
     }
     let page = app.session.page().ok();
-    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was pasted."), move |app, read| {
+    read_for_paste(app, crate::i18n::tr_noop("Couldn't read the clipboard, so nothing was pasted."), move |app, read| {
         let text = match read {
             Ok(text) => text,
             Err(why) => match app.ui.last_copy.clone().filter(|_| app.ui.last_copy_generation == app.session.clipboard.layers_generation) {
                 Some(ours) => ours,
-                None => return app.toast(why),
+                None => return app.toast_tr(|| crate::i18n::tr(&why).to_owned()),
             },
         };
         if app.session.page().ok() == page || text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
@@ -220,10 +220,10 @@ pub fn paste_replace(app: &mut FigApp) {
         return;
     }
     let ids = app.session.selection().to_vec();
-    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced."), move |app, read| {
+    read_for_paste(app, crate::i18n::tr_noop("Couldn't read the clipboard, so nothing was replaced."), move |app, read| {
         let text = match read {
             Ok(text) => text,
-            Err(why) => return app.toast(why),
+            Err(why) => return app.toast_tr(|| crate::i18n::tr(&why).to_owned()),
         };
         if text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
             return;
@@ -238,7 +238,7 @@ pub fn paste_replace(app: &mut FigApp) {
 }
 
 /// Read the system clipboard's text without holding the window, then `done` with it or, when the
-/// read fails, with `error`.
+/// read fails, with `error` (a [`tr_noop`](crate::i18n::tr_noop) key).
 fn read_for_paste(app: &mut FigApp, error: &str, done: impl FnOnce(&mut FigApp, Result<String, String>) + 'static) {
     use crate::services::Picked;
     app.start_pick(
@@ -360,13 +360,16 @@ fn svg_fragment<'a>(html: &'a str, prefix: Option<&str>) -> Option<&'a str> {
     }
 }
 
+/// The paste of an SVG over the size limit, as the English error says it ([`crate::i18n::engine_error`]).
+pub(crate) const SVG_OVER_LIMIT: &str = crate::i18n::tr_noop("SVG exceeds the {bytes}-byte import limit");
+
 /// Import SVG markup at `(cx, cy)` (`center`: centred there). An error leaves nothing added and
 /// isn't shown, for the caller to fall back on what else the clipboard holds.
 fn import_svg_text(app: &mut FigApp, svg: &str, (cx, cy): (f64, f64), center: bool) -> figcraft_engine::Result<Value> {
     use base64::Engine as _;
     let limit = figcraft_engine::svg_input_byte_limit();
     if svg.len() > limit {
-        return Err(figcraft_engine::EngineError::Other(trf("SVG exceeds the {bytes}-byte import limit", &[("bytes", &limit.to_string())])));
+        return Err(figcraft_engine::EngineError::Other(crate::i18n::in_english(|| trf(SVG_OVER_LIMIT, &[("bytes", &limit)]))));
     }
     let b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
     app.try_run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}))

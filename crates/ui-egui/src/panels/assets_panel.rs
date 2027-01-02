@@ -1452,7 +1452,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             }
             ui.data_mut(|d| d.insert_temp(collapsed_id, c));
         }
-        Some(Act::Changed) => app.toast(tr("The components changed while the preview was open. Open it again to see them.")),
+        Some(Act::Changed) => app.toast_tr(|| tr("The components changed while the preview was open. Open it again to see them.")),
         Some(Act::Preview(..)) | None => {}
     }
     let libs: HashMap<String, Arc<Document>> = listing.libraries.iter().filter_map(|l| l.doc.clone().map(|d| (l.id.clone(), d))).collect();

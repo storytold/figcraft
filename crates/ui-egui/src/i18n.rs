@@ -139,34 +139,37 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 /// Index into [`LANGS`] of the language the UI shows (0: English).
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(test)]
 thread_local! {
-    static TEST_LANG: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The [`LANGS`] index lookups on this thread use instead of [`CURRENT`], while [`in_english`]
+    /// builds a text or a test runs in a language of its own.
+    static INSTEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// The [`LANGS`] index lookups use: the UI language's, or the one this thread asked for.
 fn active() -> usize {
-    #[cfg(test)]
-    if let Some(lang) = TEST_LANG.with(std::cell::Cell::get) {
-        return lang;
-    }
-    CURRENT.load(Ordering::Relaxed)
+    INSTEAD.get().unwrap_or_else(|| CURRENT.load(Ordering::Relaxed))
 }
 
-#[cfg(test)]
-pub(crate) struct TestLanguageGuard(Option<usize>);
+/// Puts back the language this thread used before.
+pub(crate) struct LanguageGuard(Option<usize>);
 
-#[cfg(test)]
-impl Drop for TestLanguageGuard {
+impl Drop for LanguageGuard {
     fn drop(&mut self) {
-        TEST_LANG.with(|cell| cell.set(self.0));
+        INSTEAD.set(self.0);
     }
+}
+
+/// `text` built with every lookup on this thread in English: what the control channel reports for
+/// a message the window shows translated.
+pub(crate) fn in_english<T>(text: impl FnOnce() -> T) -> T {
+    let _guard = LanguageGuard(INSTEAD.replace(Some(0)));
+    text()
 }
 
 /// Override the UI language on the current test thread only so parallel tests stay on English.
 #[cfg(test)]
-pub(crate) fn scoped_test_language(pref: &str) -> TestLanguageGuard {
-    let prev = TEST_LANG.with(|cell| cell.replace(Some(resolve(pref, None))));
-    TestLanguageGuard(prev)
+pub(crate) fn scoped_test_language(pref: &str) -> LanguageGuard {
+    LanguageGuard(INSTEAD.replace(Some(resolve(pref, None))))
 }
 
 /// The languages the UI can show, English first.
@@ -506,7 +509,7 @@ pub fn engine_error(e: &figcraft_engine::EngineError) -> String {
 
 /// [`engine_error`] in language `lang`.
 fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
-    let Some(r) = e.refusal() else { return e.to_string() };
+    let Some(r) = e.refusal() else { return own_error_in(lang, e.to_string()) };
     let tr = |key| try_tr_in(lang, key).unwrap_or(key);
     let why = reason_in(lang, r.key).unwrap_or(r.english);
     let [refused, at_step] = ENGINE_FRAMES;
@@ -515,6 +518,16 @@ fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
         None => why.to_string(),
     };
     fill(tr(refused), &[("command", &r.command), ("why", &why)])
+}
+
+/// `english`, an error that is no refusal, in language `lang` when it is one of the UI's own texts.
+fn own_error_in(lang: usize, english: String) -> String {
+    use crate::menus::SVG_OVER_LIMIT;
+    let bytes = SVG_OVER_LIMIT.split_once("{bytes}").and_then(|(before, after)| english.strip_prefix(before)?.strip_suffix(after));
+    if let Some(bytes) = bytes {
+        return fill(try_tr_in(lang, SVG_OVER_LIMIT).unwrap_or(SVG_OVER_LIMIT), &[("bytes", &bytes)]);
+    }
+    try_tr_in(lang, &english).map(str::to_string).unwrap_or(english)
 }
 
 /// A refusal's reason on its own (the engine's English `english`, a read-only file's reason say)

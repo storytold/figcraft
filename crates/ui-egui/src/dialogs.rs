@@ -222,7 +222,7 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
             if crate::channel::is_nightly() {
                 let build = crate::channel::describe();
                 ui.caption(RichText::new(build).color(t.text_secondary).font(regular(11.0)));
-                ui.web_link("Report a problem", "https://github.com/storytold/figcraft/issues/new/choose");
+                ui.web_link(tr("Report a problem"), "https://github.com/storytold/figcraft/issues/new/choose");
             }
         });
     });

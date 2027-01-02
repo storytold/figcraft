@@ -203,6 +203,12 @@ impl FigApp {
         self.toast_as(msg.into(), None);
     }
 
+    /// Toast the UI text `text` builds with [`i18n::tr`] and its kin; the notifications the control
+    /// channel reads keep its English.
+    pub fn toast_tr<S: Into<String>>(&mut self, text: impl Fn() -> S) {
+        self.toast_translated(text().into(), i18n::in_english(|| text().into()));
+    }
+
     /// Toast engine error `e` in the UI language ([`i18n::engine_error`]); the notifications the
     /// control channel reads keep the engine's English.
     pub fn toast_engine(&mut self, e: &figcraft_engine::EngineError) {
@@ -215,7 +221,8 @@ impl FigApp {
         self.toast_translated(i18n::engine_reason(why).to_owned(), why.to_owned());
     }
 
-    fn toast_translated(&mut self, shown: String, english: String) {
+    /// Toast `shown`; the notifications the control channel reads keep `english`.
+    pub(crate) fn toast_translated(&mut self, shown: String, english: String) {
         let english = (shown != english).then_some(english);
         self.toast_as(shown, english);
     }

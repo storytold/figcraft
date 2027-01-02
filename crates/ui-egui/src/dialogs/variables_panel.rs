@@ -516,7 +516,7 @@ fn paste_from_menu(app: &mut FigApp, collection: String) {
             Box::pin(async move {
                 Some(match read.await {
                     Ok(text) => Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
-                    Err(()) => Picked::Unreadable(tr("Couldn't read the clipboard.").to_string()),
+                    Err(()) => Picked::Unreadable(crate::i18n::tr_noop("Couldn't read the clipboard.").to_string()),
                 })
             })
         },
@@ -527,7 +527,7 @@ fn paste_from_menu(app: &mut FigApp, collection: String) {
                     paste_variables(app, &collection, text);
                 }
             }
-            Picked::Unreadable(why) => app.toast(why),
+            Picked::Unreadable(why) => app.toast_tr(|| tr(&why).to_owned()),
             _ => {}
         },
     );
@@ -2611,7 +2611,7 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
             }
         });
     if no_source {
-        app.show_error(tr("Alpha reads another colour variable, and there is none").to_string());
+        app.show_error_tr(|| tr("Alpha reads another colour variable, and there is none"));
     }
     match change {
         Some((value, None)) => set(app, v, &edit.mode, value),

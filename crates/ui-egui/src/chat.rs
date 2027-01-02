@@ -5583,9 +5583,9 @@ const VECTOR_SUGGESTION: &str = crate::i18n::tr_noop("Draw a settings gear icon 
 pub fn describe_vector(app: &mut FigApp) {
     ask(app, None);
     if app.chat.ready() {
-        app.toast(tr("Describe the icon or vector, then choose Make an editable icon."));
+        app.toast_tr(|| tr("Describe the icon or vector, then choose Make an editable icon."));
     } else {
-        app.toast(tr("Connect an AI model in the Agent tab to generate vectors."));
+        app.toast_tr(|| tr("Connect an AI model in the Agent tab to generate vectors."));
     }
 }
 
