@@ -3054,7 +3054,7 @@ fn layer_kind(
                 NodeKind::Frame
             }
         },
-        "text" => NodeKind::Text(text_node(v).into()),
+        "text" => NodeKind::Text(text_node(v, warnings).into()),
         other => {
             warn(warnings, format!("Unsupported Penpot layer type '{other}': imported as frame"));
             NodeKind::Frame
@@ -3711,9 +3711,15 @@ fn style_key(style: &TextStyle) -> String {
 
 /// Penpot nests paragraphs, lines and character runs. Keep runs at Unicode character offsets;
 /// bytes would truncate multibyte characters when the user edits the resulting FigCraft text.
-fn text_node(v: &Value) -> TextData {
+fn text_node(v: &Value, warnings: &mut Vec<String>) -> TextData {
     let mut fragments: Vec<(String, Value)> = Vec::new();
-    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) -> serde_json::Map<String, Value> {
+    // Container styles share their payload. A nested paragraph must not keep
+    // a separate copy of every inherited fill at each level of the walk.
+    type Style = BTreeMap<String, std::sync::Arc<Value>>;
+    fn materialize(style: &Style) -> Value {
+        Value::Object(style.iter().map(|(key, value)| (key.clone(), (**value).clone())).collect())
+    }
+    fn own_style(v: &Value, inherited: &Style, paragraph_sets_align: bool) -> Style {
         // Text formatting can be declared on root, paragraph, span, or leaf.
         // Inherit explicit properties down the tree rather than losing them if
         // the actual text run only contains the `text` field.
@@ -3732,48 +3738,96 @@ fn text_node(v: &Value) -> TextData {
             "fills",
         ] {
             if let Some(value) = v.get(key) {
-                style.insert(key.into(), value.clone());
+                style.insert(key.into(), std::sync::Arc::new(value.clone()));
             }
         }
         // Penpot stores paragraph horizontal alignment on `paragraph` while child spans/leaves
         // often carry a stale `"textAlign": "left"`. Block child `textAlign` only when the
         // enclosing paragraph explicitly set its own `textAlign` (not merely inherited from root).
         if !paragraph_sets_align && let Some(value) = v.get("textAlign") {
-            style.insert("textAlign".into(), value.clone());
+            style.insert("textAlign".into(), std::sync::Arc::new(value.clone()));
         }
         if v.get("fills").is_none() && (v.get("fillColor").is_some() || v.get("fillColorGradient").is_some()) {
             let legacy: serde_json::Map<String, Value> =
                 ["fillColor", "fillOpacity", "fillColorGradient"].iter().filter_map(|k| Some(((*k).to_owned(), v.get(*k)?.clone()))).collect();
-            style.insert("fills".into(), Value::Array(vec![Value::Object(legacy)]));
+            style.insert("fills".into(), std::sync::Arc::new(Value::Array(vec![Value::Object(legacy)])));
         }
         style
     }
-    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) {
-        if depth >= 64 || result.len() >= 10_000 {
+    /// Count the formatting payload without allocating. Reject containers we cannot measure
+    /// within the traversal bound, since cloning one would also copy every descendant.
+    fn map_storage(entries: usize) -> usize {
+        if entries == 0 {
+            return 0;
+        }
+        // Account for owned keys, spare tree slots and child pointers, including a
+        // sparse root. The value slots and string contents are charged separately.
+        let slot = std::mem::size_of::<(String, Value, usize)>();
+        entries.saturating_mul(4 * slot).saturating_add(12 * slot)
+    }
+    fn weigh(v: &Value, depth: usize) -> usize {
+        let payload = match v {
+            Value::String(s) => s.len(),
+            Value::Array(_) | Value::Object(_) if depth >= 32 => return MAX_FRAGMENT_STYLE_BYTES + 1,
+            Value::Array(a) => a.iter().map(|c| weigh(c, depth + 1)).fold(0, usize::saturating_add),
+            Value::Object(o) => o.iter().map(|(k, c)| k.len().saturating_add(weigh(c, depth + 1))).fold(map_storage(o.len()), usize::saturating_add),
+            _ => 0,
+        };
+        payload.saturating_add(std::mem::size_of::<Value>())
+    }
+    fn style_cost(style: &Style) -> usize {
+        style.iter().map(|(k, c)| k.len().saturating_add(weigh(c, 0))).fold(map_storage(style.len()), usize::saturating_add)
+    }
+    /// The storage a resolved style's paints own. A fragment without fills of its own keeps a copy
+    /// of the inherited ones, which its formatting JSON (charged in `walk`) does not hold.
+    fn paint_storage(style: &TextStyle) -> usize {
+        style.fills.as_deref().map_or(0, |paints| {
+            paints.iter().fold(std::mem::size_of_val(paints), |n, p| match &p.kind {
+                PaintKind::Gradient(g) => n.saturating_add(std::mem::size_of_val(g.stops.as_slice())),
+                _ => n,
+            })
+        })
+    }
+    /// The formatting copies the fragments of one text keep, together (inherited formatting is
+    /// copied into each fragment: a large value shared by many leaves would be many large copies).
+    const MAX_FRAGMENT_STYLE_BYTES: usize = 64 << 20;
+    fn walk(v: &Value, result: &mut Vec<(String, Value)>, spent: &mut usize, depth: usize, inherited: &Style, paragraph_sets_align: bool) {
+        if depth >= 64 || result.len() >= 10_000 || *spent > MAX_FRAGMENT_STYLE_BYTES {
             return;
         }
         let is_para = string(v, "type") == Some("paragraph");
         let style = own_style(v, inherited, paragraph_sets_align);
         let child_paragraph_sets_align = paragraph_sets_align || (is_para && v.get("textAlign").is_some());
         if let Some(t) = string(v, "text") {
-            result.push((t.chars().take(100_000).collect(), Value::Object(style.clone())));
+            *spent = spent.saturating_add(style_cost(&style));
+            if *spent > MAX_FRAGMENT_STYLE_BYTES {
+                return;
+            }
+            result.push((t.chars().take(100_000).collect(), materialize(&style)));
         }
         if string(v, "type") == Some("paragraph-set") {
-            let mut previous = None;
+            let mut previous: Option<Style> = None;
             for child in list(v, "children") {
                 if let Some(ended) = previous.take() {
-                    result.push(("\n".into(), Value::Object(ended)));
+                    *spent = spent.saturating_add(style_cost(&ended));
+                    if *spent > MAX_FRAGMENT_STYLE_BYTES {
+                        return;
+                    }
+                    result.push(("\n".into(), materialize(&ended)));
                 }
-                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
+                walk(child, result, spent, depth + 1, &style, child_paragraph_sets_align);
+                if *spent > MAX_FRAGMENT_STYLE_BYTES {
+                    return;
+                }
                 previous = Some(own_style(child, &style, paragraph_sets_align));
             }
         } else {
             for child in list(v, "children") {
-                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
+                walk(child, result, spent, depth + 1, &style, child_paragraph_sets_align);
             }
         }
     }
-    let mut initial = serde_json::Map::new();
+    let mut initial = Style::new();
     if let Some(root) = v.get("content") {
         for key in [
             "fontFamily",
@@ -3790,7 +3844,7 @@ fn text_node(v: &Value) -> TextData {
             "textAlign",
         ] {
             if let Some(value) = v.get(key) {
-                initial.insert(key.into(), value.clone());
+                initial.insert(key.into(), std::sync::Arc::new(value.clone()));
             }
         }
         for key in [
@@ -3808,14 +3862,18 @@ fn text_node(v: &Value) -> TextData {
             "textAlign",
         ] {
             if let Some(value) = root.get(key) {
-                initial.insert(key.into(), value.clone());
+                initial.insert(key.into(), std::sync::Arc::new(value.clone()));
             }
         }
-        walk(root, &mut fragments, 0, &initial, false);
+        let mut spent = 0usize;
+        walk(root, &mut fragments, &mut spent, 0, &initial, false);
+        if spent > MAX_FRAGMENT_STYLE_BYTES {
+            warn(warnings, "Penpot text was truncated because its formatting exceeded the import limits".into());
+        }
     }
     let mut result = TextData::new(String::new());
-    let initial_style = text_style(&Value::Object(initial), &result.style);
-    let root_style = fragments.first().map(|(_, s)| s.clone()).unwrap_or_else(|| v.clone());
+    let initial_style = text_style(&materialize(&initial), &result.style);
+    let root_align = string(fragments.first().map_or(v, |(_, s)| s), "textAlign").map(str::to_owned);
 
     // Resolve each fragment once, then promote the dominant (longest character count) style to
     // `result.style` so Penpot texts whose `root` omits font/size/lineHeight do not leave
@@ -3825,12 +3883,18 @@ fn text_node(v: &Value) -> TextData {
     // Keyed by `style_key` (TextStyle has no Hash), so counting stays linear in the fragments
     // however many distinct styles a file has: (first fragment, characters).
     let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    let mut retained = 0usize;
     for (piece, props) in fragments {
         let size = piece.chars().count();
         if size == 0 || current.saturating_add(size) > 100_000 {
             continue;
         }
         let st = text_style(&props, &initial_style);
+        retained = retained.saturating_add(paint_storage(&st));
+        if retained > MAX_FRAGMENT_STYLE_BYTES {
+            warn(warnings, "Penpot text was truncated because its formatting exceeded the import limits".into());
+            break;
+        }
         counts.entry(style_key(&st)).or_insert((resolved.len(), 0)).1 += size;
         resolved.push((piece, size, st));
         current += size;
@@ -3854,7 +3918,7 @@ fn text_node(v: &Value) -> TextData {
         result.characters.push_str(&piece);
         pos += size;
     }
-    result.align_h = match string(&root_style, "textAlign") {
+    result.align_h = match root_align.as_deref() {
         Some("center") => TextAlignH::Center,
         Some("right") => TextAlignH::Right,
         Some("justify") => TextAlignH::Justified,
@@ -4384,7 +4448,7 @@ mod google_font_ref_tests {
         let source = serde_json::json!({"content":{"type":"root", "children":[
             {"text":"Example", "fontId":"gfont-open-sans", "fontFamily":"Open Sans", "fontVariantId":"700italic"}
         ]}});
-        let text = text_node(&source);
+        let text = text_node(&source, &mut Vec::new());
         assert_eq!(text.style_at(0).font_family, "Open Sans");
         assert_eq!(text.style_at(0).font_style, "Bold Italic");
     }
@@ -4711,6 +4775,83 @@ mod tests {
         assert_eq!(text.style_at(7).font_size, 28.0);
         assert_eq!(text.runs.len(), 1);
         assert_eq!((text.runs[0].start, text.runs[0].end), (7, 13));
+    }
+
+    #[test]
+    fn nested_containers_share_their_inherited_formatting() {
+        let mut content = serde_json::json!({"text": "kept"});
+        for _ in 0..40 {
+            content = serde_json::json!({"children": [content]});
+        }
+        content["fills"] = Value::String("x".repeat(2 << 20));
+        let mut warnings = Vec::new();
+        let text = text_node(&serde_json::json!({"content": content}), &mut warnings);
+        assert_eq!(text.characters, "kept");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn unmeasured_formatting_is_reported_and_truncates_the_text() {
+        let mut fills = Value::String("nested".into());
+        for _ in 0..33 {
+            fills = Value::Array(vec![fills]);
+        }
+        let node = serde_json::json!({"content": {"children": [{"text": "kept"}, {"text": "omitted", "fills": fills}]}});
+        let mut warnings = Vec::new();
+        let text = text_node(&node, &mut warnings);
+        assert_eq!(text.characters, "kept");
+        assert!(warnings.iter().any(|w| w.contains("truncated")));
+    }
+
+    #[test]
+    fn numeric_array_slots_count_toward_the_fragment_budget() {
+        let leaves: Vec<_> = (0..80).map(|_| serde_json::json!({"text": "t"})).collect();
+        let node = serde_json::json!({"content": {"fills": vec![0; 65_536], "children": leaves}});
+        let mut warnings = Vec::new();
+        let t = text_node(&node, &mut warnings);
+        assert!(warnings.iter().any(|w| w.contains("truncated")));
+        assert!(!t.characters.is_empty());
+        assert!(t.characters.len() <= (64 << 20) / (65_536 * std::mem::size_of::<Value>()));
+    }
+
+    #[test]
+    fn a_large_formatting_value_shared_by_many_leaves_is_not_copied_without_bound() {
+        // One 1 MiB value inherited by 80 leaves would be 80 MiB of copies.
+        let big = "x".repeat(1 << 20);
+        let leaves: Vec<_> = (0..80).map(|i| serde_json::json!({"text": format!("t{i}")})).collect();
+        let node = serde_json::json!({
+            "type": "text",
+            "content": {"type": "root", "fills": [{"fillColor": big}], "children": [{"type": "paragraph-set", "children": [
+                {"type": "paragraph", "children": leaves}
+            ]}]}
+        });
+        let mut warnings = Vec::new();
+        let t = text_node(&node, &mut warnings);
+        assert!(warnings.iter().any(|w| w.contains("truncated")));
+        assert!(!t.characters.is_empty(), "the text before the limit is kept");
+        assert!(t.characters.chars().filter(|c| *c == 't').count() < 80, "the fragments past the allowance are left out");
+    }
+
+    #[test]
+    fn inherited_paints_count_toward_the_formatting_allowance_through_import() {
+        // Root gradients are copied into every fragment without fills of its own: 32 gradients of
+        // 128 stops are about 80 KiB a fragment, while the fragments' own JSON is tiny.
+        let id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let stops: Vec<Value> = (0..128).map(|i| serde_json::json!({"offset": f64::from(i) / 127.0, "color": "#ff0000"})).collect();
+        let fills: Vec<Value> = (0..32).map(|_| serde_json::json!({"fillColorGradient": {"type": "linear", "stops": stops}})).collect();
+        let leaves: Vec<Value> = (0..1_000).map(|_| serde_json::json!({"text": "t", "fills": []})).collect();
+        let text = serde_json::json!({
+            "id": id, "name": "Gradients", "type": "text",
+            "content": {"type": "root", "fills": fills, "children": [{"type": "paragraph-set", "children": [
+                {"type": "paragraph", "children": leaves}
+            ]}]}
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id, text)])).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("truncated")), "{warnings:?}");
+        let n = doc.nodes().find(|n| n.name == "Gradients").unwrap();
+        let NodeKind::Text(t) = &n.kind else { panic!("expected text") };
+        assert!(!t.characters.is_empty(), "the text before the limit is kept");
+        assert!(t.characters.len() < 1_000, "the fragments past the allowance are left out: {}", t.characters.len());
     }
 
     #[test]

@@ -106,11 +106,13 @@ fn from_native_manifest(m: native::Manifest) -> LibraryManifest {
 /// The published library in an archive (`None` when the file was never published), and how many of
 /// the images kept with it are left out: they couldn't be read. `own` are the images already read
 /// from `images/`; what it unpacks comes out of `unpacked` (beyond the
-/// per-part caps).
+/// per-part caps). With `refuse_unread`, an image that is in the archive but couldn't be read is
+/// an error: a caller that has nowhere to report the count gets no incomplete snapshot.
 pub(crate) fn read(
     z: &mut impl craft_figcraft_format::NativeArchive,
     own: &BTreeMap<String, ImageData>,
     unpacked: &mut Unpacked,
+    refuse_unread: bool,
 ) -> Result<Option<(PublishedLibrary, usize)>, FormatError> {
     if !z.contains(native::MANIFEST) {
         return Ok(None);
@@ -123,7 +125,18 @@ pub(crate) fn read(
     let text = String::from_utf8(unpacked.read(z, native::DOCUMENT, MAX_MEMBER)?).map_err(corrupt)?;
     let (mut doc, _) = from_json(&text)?;
     let available: BTreeSet<String> = own.keys().cloned().collect();
-    let images = native::read_image_resources(z, used_images(&doc), &available, unpacked);
+    let requested = used_images(&doc);
+    let images = native::read_image_resources(z, requested.iter().cloned(), &available, unpacked);
+    // The native reader skips both absent members and failed reads. Keep placeholders for
+    // missing files, but never silently publish an incomplete snapshot after a read limit.
+    for hash in requested.difference(&available).filter(|_| refuse_unread) {
+        if images.contains_key(hash) {
+            continue;
+        }
+        if z.contains(&format!("{}{hash}", native::IMAGES_PREFIX)) || z.contains(&format!("images/{hash}")) {
+            return Err(corrupt(format!("library image {hash} is damaged or exceeds the read limit")));
+        }
+    }
     for (hash, data) in images {
         // A key that claims to be a content hash holds only the bytes that hash to it (as a file's
         // own images are checked): a library can't pass other bytes off under a known key.
@@ -154,15 +167,16 @@ pub(crate) fn read(
 /// Read the published library of a `.figcraft` file (only its library entries are read): `None`
 /// when the file was never published, an error when it isn't a FigCraft archive or is damaged.
 pub fn read_library<R: Read + Seek>(r: R) -> Result<Option<PublishedLibrary>, FormatError> {
-    read_library_within(r, u64::MAX)
+    // The same total a document may unpack on opening: a library file is no more trusted.
+    read_library_within(r, crate::MAX_UNPACKED)
 }
 
 /// [`read_library`] unpacking at most `max_bytes` in all (manifest, snapshot and images: an
-/// archive that would unpack to more is refused, or loses the images past it), for libraries from
+/// archive that would unpack to more is refused), for libraries from
 /// people the reader doesn't trust (a server).
 pub fn read_library_within<R: Read + Seek>(r: R, max_bytes: u64) -> Result<Option<PublishedLibrary>, FormatError> {
     let mut z = craft_figcraft_format::SeekArchive::open(r, u64::MAX).map_err(corrupt)?;
-    Ok(read(&mut z, &BTreeMap::new(), &mut Unpacked::new(max_bytes))?.map(|(library, _)| library))
+    Ok(read(&mut z, &BTreeMap::new(), &mut Unpacked::new(max_bytes), true)?.map(|(library, _)| library))
 }
 
 #[cfg(test)]

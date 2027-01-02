@@ -250,3 +250,36 @@ fn shape_group_operands_lose_their_borders() {
         assert!(node(&doc, name).strokes.is_empty(), "{name}: {:?}", node(&doc, name).strokes);
     }
 }
+
+#[test]
+fn a_shape_group_that_keeps_changing_its_operation_nests_only_so_deep() {
+    let kids: Vec<Value> = (0..300).map(|i| with_op(rect(&format!("R{i}"), 0.0, 0.0, 10.0, 10.0), i64::from(i % 2))).collect();
+    let z = sketch_zip(
+        "50.2",
+        103,
+        document(&["P"]),
+        &[page("P", "Page", vec![artboard("A", "Board", 0.0, 0.0, 400.0, 400.0, vec![shape_group("Many", 0.0, 0.0, 10.0, 10.0, kids)])])],
+        &[],
+    );
+    let (doc, warnings) = import(&z, "f").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+    let deepest = doc.nodes().map(|n| doc.ancestors(n.id).len()).max().unwrap();
+    assert!(deepest < 100, "{deepest} levels");
+}
+
+#[test]
+fn nested_shape_groups_that_change_their_operations_stay_within_the_layer_limit() {
+    // Each group nests a boolean layer per operation change around the group inside it, so the
+    // levels add up across groups: 40 groups of 6 wraps each would be 280 levels deep.
+    let mut inner = rect("R", 0.0, 0.0, 10.0, 10.0);
+    for g in 0..40 {
+        let mut kids = vec![with_op(inner, 0)];
+        kids.extend((1..8).map(|i| with_op(rect(&format!("R{g}-{i}"), 0.0, 0.0, 10.0, 10.0), i % 2)));
+        inner = shape_group(&format!("G{g}"), 0.0, 0.0, 10.0, 10.0, kids);
+    }
+    let z = sketch_zip("50.2", 103, document(&["P"]), &[page("P", "Page", vec![artboard("A", "Board", 0.0, 0.0, 400.0, 400.0, vec![inner])])], &[]);
+    let (doc, warnings) = import(&z, "f").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("deeper than 200 levels")), "{warnings:?}");
+    let deepest = doc.nodes().map(|n| doc.ancestors(n.id).len()).max().unwrap();
+    assert!(deepest <= 200, "{deepest} levels");
+}

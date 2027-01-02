@@ -710,7 +710,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         ..LeftOut::default()
     };
     let images_past_budget = past_budget.len();
-    doc.published = library_read(library::read(z, &images, &mut unpacked), &mut issues, &mut left_out);
+    doc.published = library_read(library::read(z, &images, &mut unpacked, false), &mut issues, &mut left_out);
     let mut budget = MAX_VERSION_BYTES;
     let (mut lost_versions, mut lost_branches) = (Vec::new(), Vec::new());
     let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut lost_versions, &mut budget, &mut unpacked);
@@ -1047,10 +1047,20 @@ pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
         let mut name = path.as_os_str().to_os_string();
         name.push(format!(".tmp-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
         let tmp = std::path::PathBuf::from(name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        // The replacement is created with the destination's permissions (the process's mask only
+        // takes bits away), so a private file's content is never readable under default ones, not
+        // even before the exact permissions are set below.
+        #[cfg(unix)]
+        if let Ok(old) = std::fs::metadata(path) {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            open.mode(old.permissions().mode() & 0o777);
+        }
+        match open.open(&tmp) {
             Ok(mut file) => {
-                // The replacement keeps the destination's permissions from the start, so a private
-                // file's content is never readable under default ones (the open handle still writes).
+                // Looked up again now that the staging file exists: a destination that appeared
+                // in between keeps its permissions too.
                 if let Ok(old) = std::fs::metadata(path) {
                     let _ = file.set_permissions(old.permissions());
                 }
@@ -1294,7 +1304,7 @@ fn load_archive_lazy(
     let placeholder_keys: BTreeMap<String, ImageData> =
         member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
     let mut left_out = LeftOut { layers: removed, ..LeftOut::default() };
-    doc.published = library_read(library::read(&mut z, &placeholder_keys, &mut unpacked), &mut issues, &mut left_out);
+    doc.published = library_read(library::read(&mut z, &placeholder_keys, &mut unpacked, false), &mut issues, &mut left_out);
 
     let mut ver_budget = MAX_VERSION_BYTES;
     let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);

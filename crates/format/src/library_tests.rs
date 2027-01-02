@@ -122,6 +122,18 @@ fn damaged_libraries_are_errors_never_crashes() {
 }
 
 #[test]
+fn a_library_image_that_exceeds_the_remaining_budget_is_reported() {
+    let (doc, _, hash) = published();
+    let bytes = save_bytes(&doc, None).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let image = format!("{}{hash}", native::IMAGES_PREFIX);
+    let total: u64 = [MANIFEST, native::DOCUMENT, &image].iter().map(|name| z.by_name(name).unwrap().size()).sum();
+    let lib = read_library_within(std::io::Cursor::new(&bytes), total).unwrap().unwrap();
+    assert!(lib.doc.images.contains_key(&hash));
+    assert!(read_library_within(std::io::Cursor::new(&bytes), total - 1).is_err_and(|e| e.to_string().contains(&hash)));
+}
+
+#[test]
 fn oversized_members_are_refused() {
     let (d, _, _) = published();
     let good = save_bytes(&d, None).unwrap();

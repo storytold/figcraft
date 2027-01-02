@@ -215,6 +215,9 @@ fn single(cx: &mut Cx, l: &Value, only: &Value, parent: Affine, world: Affine, d
     Some(node)
 }
 
+/// Most boolean layers one shape group's operations nest.
+const MAX_BOOLEAN_WRAPS: usize = 64;
+
 /// A shape group of several shapes: one compound path, or boolean operations over runs.
 fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affine, (w, h): (f64, f64), depth: usize, root: bool) -> Option<Value> {
     // Runs: a child with an operation starts one, children without (−1) join it.
@@ -240,9 +243,24 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
     }
     let mut chain: Vec<Value> = Vec::new();
     let mut op = "UNION";
+    // Each change of operation wraps what came before in a boolean layer of its own, so the layers
+    // nest as deep as the operations change: a flat list that alternates for hundreds of shapes
+    // would be hundreds of levels deep, to clone, convert and drop. Past the limit the rest is
+    // left out, and said.
+    let mut wraps = 0usize;
+    // The operands sink one level per wrap, the first run's under all of them. Convert them at
+    // that depth, so the layer limit holds across nested groups too.
+    let mut changes = 0usize;
+    let mut prev = "UNION";
+    for run in runs.iter().skip(1) {
+        let this = run.first().map_or("UNION", |c| boolean_op(c));
+        changes += usize::from(this != prev);
+        prev = this;
+    }
+    let sunk = depth + 2 + changes.min(MAX_BOOLEAN_WRAPS);
     for (i, run) in runs.iter().enumerate() {
         let operands: Vec<Value> = match run.as_slice() {
-            [one] => layer(cx, one, world, depth + 2, false).into_iter().collect(),
+            [one] => layer(cx, one, world, sunk, false).into_iter().collect(),
             more => match compound(cx, more, winding) {
                 Some(net) => {
                     let mut node = base(more.first().copied().unwrap_or(l), "VECTOR", world, world, w, h, false);
@@ -252,7 +270,7 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
                     vec![Value::Object(node)]
                 }
                 // Not all paths: each one an operand of its own.
-                None => more.iter().filter_map(|c| layer(cx, c, world, depth + 2, false)).collect(),
+                None => more.iter().filter_map(|c| layer(cx, c, world, sunk, false)).collect(),
             },
         };
         if operands.is_empty() {
@@ -266,6 +284,13 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
         }
         let this = run.first().map_or("UNION", |c| boolean_op(c));
         if i > 0 && this != op && chain.len() > 1 {
+            wraps += 1;
+            if wraps > MAX_BOOLEAN_WRAPS {
+                cx.warn(format!(
+                    "a shape group changes its boolean operation more than {MAX_BOOLEAN_WRAPS} times: the shapes after that were left out"
+                ));
+                break;
+            }
             let inner = synthetic(l, op, parent, world, w, h, std::mem::take(&mut chain));
             chain.push(inner);
         }

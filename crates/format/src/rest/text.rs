@@ -14,6 +14,8 @@ use super::props::{flag, len, num, paints, text};
 
 /// Most characters read from one text node.
 const MAX_CHARS: usize = 1 << 20;
+/// The most bytes the styles of one text's runs hold together (each run owns its style).
+const MAX_RUN_STYLE_BYTES: usize = 64 << 20;
 
 /// The text content of a TEXT node.
 pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
@@ -282,8 +284,14 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
         per_char.push(ids.get(unit).copied().unwrap_or(0));
         unit += ch.len_utf16();
     }
-    let mut styles: BTreeMap<u64, TextStyle> = BTreeMap::new();
+    // Cache an index into the output, never a second owned style. An override
+    // identical to the base has no run and needs only a skip marker.
+    let mut styles: BTreeMap<u64, Option<(usize, usize)>> = BTreeMap::new();
     let mut out: Vec<StyleRun> = Vec::new();
+    // Every run owns a copy of its style (a long link included): the copies together stay within
+    // `MAX_RUN_STYLE_BYTES`, so a few large styles can't be multiplied by a million alternating
+    // runs.
+    let mut kept = 0usize;
     let mut i = 0;
     while i < per_char.len() {
         let Some(&id) = per_char.get(i) else { break };
@@ -292,13 +300,40 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
             j += 1;
         }
         if id != 0 {
+            // A cached style the allowance can't take is not copied for a run that is left out anyway.
+            if let Some(Some((_, weight))) = styles.get(&id)
+                && kept.saturating_add(*weight) > MAX_RUN_STYLE_BYTES
+            {
+                cx.warn("text style overrides past what one text may keep were left out");
+                break;
+            }
             let style = match styles.get(&id) {
-                Some(s) => Some(s.clone()),
+                Some(None) => None,
+                Some(Some((index, weight))) => out.get(*index).map(|run| (run.style.clone(), *weight)),
                 None => match table.get(&id.to_string()) {
                     Some(o) => {
                         let s = type_style(cx, o, &td.style);
-                        styles.insert(id, s.clone());
-                        Some(s)
+                        if s == td.style {
+                            styles.insert(id, None);
+                            i = j;
+                            continue;
+                        }
+                        // Even a small solid fill takes a full Paint slot in each cloned vector.
+                        let paint_bytes = s.fills.as_deref().map_or(0, std::mem::size_of_val);
+                        // A four-byte axis tag owns its allocation and a B-tree entry.
+                        // Reserve spare slots and child pointers too, including a sparse root.
+                        let axes = if s.variations.is_empty() {
+                            0
+                        } else {
+                            let slot = std::mem::size_of::<(String, f64, usize)>();
+                            s.variations.len().saturating_mul(4 * slot + 16).saturating_add(12 * slot)
+                        };
+                        let weight = std::mem::size_of::<TextStyle>()
+                            .saturating_add(axes)
+                            .saturating_add(paint_bytes)
+                            .saturating_add(serde_json::to_vec(&s).map_or(MAX_RUN_STYLE_BYTES, |v| v.len()));
+                        styles.insert(id, Some((out.len(), weight)));
+                        Some((s, weight))
                     }
                     None => {
                         cx.warn("text style overrides refer to missing table entries");
@@ -306,7 +341,12 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
                     }
                 },
             };
-            if let Some(style) = style.filter(|s| *s != td.style) {
+            if let Some((style, weight)) = style {
+                kept = kept.saturating_add(weight);
+                if kept > MAX_RUN_STYLE_BYTES {
+                    cx.warn("text style overrides past what one text may keep were left out");
+                    break;
+                }
                 out.push(StyleRun { start: i, end: j, style });
             }
         }
