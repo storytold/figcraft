@@ -173,8 +173,17 @@ page 1 "Screens": 380 nodes, 4 top-level
 Compares what two files hold, counted by kind: layers (and layers by type), fills, strokes,
 effects, layout grids, auto layout frames, export settings, prototype interactions and flows,
 variable bindings, style links, styles (and styles by kind), variables, collections, modes, images
-and comments. Prints the counts that differ (`interactions: 120 → 98 (-22)`), or `same counts`;
-exits 1 when a count differs, so a CI job can check a round trip:
+and comments. It also checks for losses inside those items.
+
+| Count | What it includes |
+|---|---|
+| `prototypeActions` | Each action, including conditional actions and the actions in every branch |
+| `imageAdjustments` | Each non-neutral adjustment on image paints in layers, vector regions, text and shared styles |
+| `openTypeFeatures` | Explicit feature settings on text layers and shared text styles, including features switched off |
+| `textRangeStyleLinks` | Links to text styles stored on the base text and its individual runs, separate from the layer's style links |
+
+The command prints the counts that differ (`interactions: 120 → 98 (-22)`), or `same counts`.
+It exits 1 when a count differs, so a CI job can check a round trip.
 
 ```text
 $ figcraft-cli convert design.fig roundtrip.fig
