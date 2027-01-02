@@ -2,7 +2,7 @@
 //! deleting, cutting and joining. Pure functions on a [`VectorNetwork`]; the session wrappers in
 //! `vectoredit.rs` re-fit the node afterwards.
 
-use figcraft_doc::{HandleMirroring, Region, Segment, VectorNetwork, Vertex, WindingRule};
+use figcraft_doc::{HandleMirroring, Region, Segment, StrokeCap, VectorNetwork, Vertex, WindingRule};
 use figcraft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveNearest};
 use figcraft_geom::{Affine, Point, Rect, Vec2};
 
@@ -373,14 +373,25 @@ fn remove_vertex_index(net: &mut VectorNetwork, vi: usize) {
 
 /// Remove segments (fixing region loops); points left without any segment go too.
 pub fn remove_segments(net: &mut VectorNetwork, segs: &[usize]) {
+    remove_with_cap(net, segs, None);
+}
+
+fn remove_with_cap(net: &mut VectorNetwork, segs: &[usize], cap: Option<StrokeCap>) {
     let before = net.segments.len();
     let mut touched: Vec<usize> = segs.iter().filter_map(|s| net.segments.get(*s)).flat_map(|s| [s.a, s.b]).collect();
     remove_segments_only(net, segs);
     touched.sort_unstable();
     touched.dedup();
     for &vi in touched.iter().rev() {
-        if net.incident(vi).is_empty() {
+        let incident = net.incident(vi);
+        if incident.is_empty() {
             remove_vertex_index(net, vi);
+        } else if let (Some(cap), [(si, _)]) = (cap, incident.as_slice())
+            && net.segments.get(*si).is_some_and(|s| s.a != s.b)
+            && let Some(v) = net.vertices.get_mut(vi)
+        {
+            // Only a newly exposed end, never a junction or a loop.
+            v.cap = Some(cap);
         }
     }
     reopen_loops(net);
@@ -955,6 +966,10 @@ fn inside_ranges(net: &VectorNetwork, seg: usize, c: Point, r: f64) -> Vec<(f64,
 /// The Eraser: remove every part of the network inside the circle at `c` with radius `r`,
 /// splitting segments where the circle crosses them. Returns whether anything changed.
 pub fn erase(net: &mut VectorNetwork, c: Point, r: f64) -> bool {
+    erase_with_cap(net, c, r, None)
+}
+
+pub(super) fn erase_with_cap(net: &mut VectorNetwork, c: Point, r: f64, cap: Option<StrokeCap>) -> bool {
     if !(c.x.is_finite() && c.y.is_finite() && r.is_finite() && r > 0.0) {
         return false;
     }
@@ -967,20 +982,20 @@ pub fn erase(net: &mut VectorNetwork, c: Point, r: f64) -> bool {
         let Some((si, (t0, t1))) = hit else { break };
         changed = true;
         if t0 <= EPS && t1 >= 1.0 - EPS {
-            remove_segments(net, &[si]);
+            remove_with_cap(net, &[si], cap);
         } else if t0 <= EPS {
             // The start is inside: cut where the circle ends and drop the first piece.
             if split_segment(net, si, t1).is_none() {
                 break;
             }
-            remove_segments(net, &[si]);
+            remove_with_cap(net, &[si], cap);
         } else if t1 >= 1.0 - EPS {
             // The end is inside: cut where the circle starts and drop the second piece.
             if split_segment(net, si, t0).is_none() {
                 break;
             }
             let last = net.segments.len() - 1;
-            remove_segments(net, &[last]);
+            remove_with_cap(net, &[last], cap);
         } else if split_segment(net, si, t0).is_none() {
             // The middle is inside: cut where it starts; the second piece then starts inside.
             break;

@@ -14,6 +14,20 @@ use crate::icons::Icon;
 use crate::right::{CAP_ART_W, cap_art, join_label, menu_item, menu_item_with, menu_popup, row};
 use crate::widgets::{self, Edit, FieldEdit, Lead, Rel};
 
+pub fn eraser_caps(app: &mut FigApp, ui: &mut Ui, ve: &VectorEdit) {
+    widgets::section_header(ui, tr("Eraser end caps"), &[], false);
+    row(ui, 32.0, |ui| {
+        let caps = [None, Some(StrokeCap::Round), Some(StrokeCap::Square)];
+        let active = caps.iter().position(|c| *c == ve.eraser_cap).unwrap_or_default();
+        let labels = [tr("Layer"), tr("Round"), tr("Square")];
+        if let Some(i) = widgets::segmented_text(ui, &labels, active)
+            && let Some(cap) = caps.get(i)
+        {
+            app.run("vector.edit.eraserCap", json!({"cap": cap}));
+        }
+    });
+}
+
 /// Run a point command from a field: typed values are one step, scrubs one step when released.
 fn point_field(app: &mut FigApp, cmd: &str, edit: Option<FieldEdit>, params: impl Fn(f64) -> Value) {
     match edit {

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use figcraft_doc::{Document, HandleMirroring, NodeId, NodeKind, VectorNetwork, Vertex};
+use figcraft_doc::{Document, HandleMirroring, NodeId, NodeKind, StrokeCap, VectorNetwork, Vertex};
 use figcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::point_snap;
@@ -193,8 +193,8 @@ pub(crate) fn point_distances(doc: &Document, ve: &VectorEdit, on: NodeId, h: VH
     }
 }
 
-fn erase_all(net: &mut VectorNetwork, stamps: &[Point], radius: f64) -> bool {
-    stamps.iter().fold(false, |acc, c| ops::erase(net, *c, radius) | acc)
+fn erase_all(net: &mut VectorNetwork, stamps: &[Point], radius: f64, cap: Option<StrokeCap>) -> bool {
+    stamps.iter().fold(false, |acc, c| ops::erase_with_cap(net, *c, radius, cap) | acc)
 }
 
 /// The layer `id` with the network the eraser left (the gesture's preview).
@@ -1049,7 +1049,7 @@ impl Session {
                 let last = w.inverse() * ev.p();
                 let Some(mut erased) = network(&doc, id).cloned() else { return Ok(true) };
                 self.begin_interaction("Eraser")?;
-                ops::erase(&mut erased, last, radius);
+                ops::erase_with_cap(&mut erased, last, radius, ve.eraser_cap);
                 show_erased(self, id, &erased)?;
                 set_state(self, |e| {
                     e.vertices.clear();
@@ -1252,7 +1252,7 @@ impl Session {
                     return Ok(());
                 }
                 let stamps: Vec<Point> = (1..=n).map(|k| last.lerp(lp, k as f64 / n as f64)).collect();
-                if erase_all(Arc::make_mut(&mut erased), &stamps, radius) {
+                if erase_all(Arc::make_mut(&mut erased), &stamps, radius, ve.eraser_cap) {
                     show_erased(self, id, &erased)?;
                 }
                 self.vgesture(VGesture::Erase { erased, last: lp, radius });

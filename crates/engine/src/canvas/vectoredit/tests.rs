@@ -881,3 +881,25 @@ fn fill_traces_stroke(s: &Session, id: NodeId, why: &str) {
     }
     assert!((length(&fill) - length(&stroke)).abs() < 1e-3, "{why}: fill {} and stroke {} trace the same outline", length(&fill), length(&stroke));
 }
+
+#[test]
+fn eraser_caps_only_the_new_ends_for_pointer_and_script_cuts() {
+    let mut s = Session::new();
+    let id = rect(&mut s);
+    ex(&mut s, "vector.edit.tool", json!({"tool":"eraser"}));
+    ex(&mut s, "vector.edit.eraserCap", json!({"cap":"round"}));
+    assert!(s.execute("vector.edit.eraserCap", &json!({"cap":"triangleArrow"})).is_err());
+    drag(&mut s, (40.0, -20.0), (40.0, 20.0));
+    let caps = |s: &Session| net(s, id).vertices.iter().filter_map(|v| v.cap).collect::<Vec<_>>();
+    assert_eq!(caps(&s), [StrokeCap::Round; 2]);
+    ex(&mut s, "vector.edit.eraserCap", json!({"cap":"square"}));
+    ex(&mut s, "vector.edit.erase", json!({"points":[[100,50]]}));
+    let ends = caps(&s);
+    assert_eq!(ends.iter().filter(|&&c| c == StrokeCap::Round).count(), 2);
+    assert_eq!(ends.iter().filter(|&&c| c == StrokeCap::Square).count(), 2);
+    s.undo().unwrap();
+    assert_eq!(caps(&s), [StrokeCap::Round; 2]);
+    ex(&mut s, "vector.edit.eraserCap", json!({"cap":null}));
+    ex(&mut s, "vector.edit.erase", json!({"points":[[100,50]]}));
+    assert_eq!(caps(&s), [StrokeCap::Round; 2]);
+}
