@@ -135,6 +135,12 @@ fn a_binding_on_what_the_copy_doesnt_carry_stays() {
 
 #[test]
 fn text_being_edited_takes_the_copy_on_the_selected_chars_or_the_run_at_the_caret() {
+    for agent in [None, Some("designer")] {
+        check_paste_undo(agent);
+    }
+}
+
+fn check_paste_undo(agent: Option<&str>) {
     let mut s = Session::new();
     let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
     s.execute("node.set", &json!({"ids": [label], "props": {"fontStyle": "Bold", "fontSize": 24}})).unwrap();
@@ -150,18 +156,20 @@ fn text_being_edited_takes_the_copy_on_the_selected_chars_or_the_run_at_the_care
 
     s.execute("text.edit.begin", &json!({"id": t, "caret": 0})).unwrap();
     s.execute("text.edit.selectWord", &json!({"index": 5})).unwrap();
-    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    let depth = s.undo_depth().0;
+    s.execute_as(agent, "edit.pasteProperties", &json!({})).unwrap();
     assert_eq!((look(&s, 3), look(&s, 4), look(&s, 6), look(&s, 7)), (plain.clone(), bold.clone(), bold.clone(), plain.clone()), "only the word");
     assert_eq!(look(&s, 10), big);
 
     s.execute("text.edit.caret", &json!({"index": 10})).unwrap();
-    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    s.execute_as(agent, "edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(s.undo_depth().0, depth + 2, "one undo step per paste");
     assert_eq!((look(&s, 7), look(&s, 8), look(&s, 12)), (plain.clone(), bold.clone(), bold.clone()), "only the run at the caret");
 
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!((look(&s, 5), look(&s, 10)), (bold, big), "each paste is its own step");
+    assert_eq!((look(&s, 5), look(&s, 10)), (bold, big.clone()), "each paste is its own step");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(look(&s, 5), plain);
+    assert_eq!((look(&s, 5), look(&s, 10)), (plain, big));
 }
 
 /// A text layer reading `chars`, being edited with chars `a..b` selected (a collapsed caret when
@@ -535,9 +543,18 @@ fn laid_out(s: &Session, t: NodeId) -> bool {
     figcraft_text::layout_node(s.doc().unwrap().node(t).unwrap()).is_some_and(|(l, _)| !l.glyphs.is_empty())
 }
 
+fn repeat_test_font() -> &'static str {
+    const FAMILY: &str = "FigCraft Repeat Mono";
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| assert_eq!(figcraft_text::load_font_bytes(crate::text_behaviour_tests::synthetic_mono_font(FAMILY)), [FAMILY]));
+    FAMILY
+}
+
 /// Text "a" with `line_height`, in a group repeated 1000 times down a column.
 fn repeated_text(s: &mut Session, line_height: f64) -> NodeId {
-    let t = id(s.execute("text.create", &json!({"text": "a", "x": 0, "y": 0, "props": {"lineHeight": line_height}})).unwrap());
+    let t = id(s
+        .execute("text.create", &json!({"text": "a", "x": 0, "y": 0, "props": {"fontFamily": repeat_test_font(), "lineHeight": line_height}}))
+        .unwrap());
     let g = id(s.execute("object.group", &json!({"ids": [t]})).unwrap());
     s.execute("node.set", &json!({"ids": [g], "props": {"repeat": {"kind": "vertical", "count": 1000}}})).unwrap();
     t
@@ -583,10 +600,6 @@ fn typing_that_takes_a_repeat_past_the_range_refuses_the_paste_that_would_bring_
     // One tall line keeps the copies in range, two take them past it, and the pasted line height
     // would bring them back: undoing the paste would bring back what the typing did.
     let t = repeated_text(&mut s, 1e305);
-    if !laid_out(&s, t) {
-        eprintln!("skipped: no fonts on this machine");
-        return;
-    }
     typed_with_redo(&mut s, t, "\nx", json!({"lineHeight": 10}));
     assert_refused(&mut s, t, "a\nx");
 }
@@ -595,16 +608,12 @@ fn typing_that_takes_a_repeat_past_the_range_refuses_the_paste_that_would_bring_
 fn typing_that_would_overflow_a_repeated_counterpart_refuses_the_paste() {
     let mut s = Session::new();
     let texts = variant_labels(&mut s);
-    if !laid_out(&s, texts[0]) {
-        eprintln!("skipped: no fonts on this machine");
-        return;
-    }
     // Each label in a group of the same name, the other variant's repeated down in a column: one
     // line keeps its copies in the number range, two lines would take them past it.
     s.execute("component.multiEditVariants", &json!({"on": false})).unwrap();
     let mut groups = Vec::new();
     for t in &texts {
-        s.execute("node.set", &json!({"ids": [t], "props": {"lineHeight": 1e305}})).unwrap();
+        s.execute("node.set", &json!({"ids": [t], "props": {"fontFamily": repeat_test_font(), "lineHeight": 1e305}})).unwrap();
         let g = id(s.execute("object.group", &json!({"ids": [t]})).unwrap());
         s.execute("node.set", &json!({"ids": [g], "props": {"name": "Box"}})).unwrap();
         groups.push(g);

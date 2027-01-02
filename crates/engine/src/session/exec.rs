@@ -332,6 +332,14 @@ impl Session {
             ds.end_preview();
         }
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
+        // A paste onto the edited text handles its own undo and variant mirroring, including the
+        // typing before it. A paste targeting other layers goes through normal command bookkeeping.
+        let (effective, args) = match (&self.last_command, id) {
+            (Some((last, args)), "edit.repeat") => (last.as_str(), args),
+            _ => (id, params),
+        };
+        let range_paste =
+            effective == "edit.pasteProperties" && crate::textedit::selected_range(self).is_some_and(|(t, _, _)| params::targets(self, args) == [t]);
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
         // A failed command must not count a document selection made by a nested batch.
@@ -344,7 +352,9 @@ impl Session {
             // Before the checks, so the variants the edit reached are checked too.
             .and_then(|v| {
                 guard::run(id, || {
-                    self.mirror_variant_edits(spec, params, &v, &before)?;
+                    if !range_paste {
+                        self.mirror_variant_edits(spec, params, &v, &before)?;
+                    }
                     Ok(v)
                 })
             })
@@ -364,7 +374,7 @@ impl Session {
         match &result {
             Ok(_) => {
                 let tab_before = before.as_ref().map(|b| b.3);
-                self.after_command(spec, before);
+                self.after_command(spec, before, range_paste);
                 self.apply_view_prefs();
                 // A deleted widget or a closed file takes its timers with it.
                 crate::widgets::prune_timers(self);
@@ -621,15 +631,6 @@ impl Session {
             _ if bind.is_some() || !links.is_empty() || props.is_some() => super::params::req_targets(id, self, &params).unwrap_or_default(),
             _ => Vec::new(),
         };
-        // Paste properties on the chars of the text being edited styles chars, no edit of the layer:
-        // it stays in its variant with what it moved or resized (centred text growing about its
-        // middle). The typing before it went over as the paste ended the edit.
-        if id == "edit.pasteProperties"
-            && crate::textedit::selected_range(self)
-                .is_some_and(|(t, _, _)| super::params::req_targets(id, self, &params).is_ok_and(|ids| ids == [t]))
-        {
-            return Ok(());
-        }
         // Styling a text's chars or paragraphs: a range given, the selected chars of the text being
         // edited (even all of them), or, while editing, the paragraphs a list, direction or wrap
         // command acts on.
@@ -690,7 +691,7 @@ impl Session {
     }
 
     /// Bookkeeping after a successful command (normalised already): push undo, bump revision.
-    fn after_command(&mut self, spec: &CommandSpec, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+    fn after_command(&mut self, spec: &CommandSpec, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>, range_paste: bool) {
         // A tape drag in a document this command took away from the screen ends there.
         self.tape_follow_document();
         // Count executed commands, including nested ones; scanning input JSON cannot account for failures.
@@ -720,7 +721,7 @@ impl Session {
         }
         if edit {
             self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);
-        } else if beside {
+        } else if beside && !range_paste {
             self.record_beside_typing(uid, Some(spec.label), &bdoc, bpage);
         }
     }
