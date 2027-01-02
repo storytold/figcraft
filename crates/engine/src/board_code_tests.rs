@@ -350,7 +350,7 @@ fn the_next_block_is_128_to_the_right_as_wide_and_in_the_same_language() {
 fn a_block_is_in_one_of_sixteen_languages() {
     let mut s = board();
     let (f, _) = block(&mut s, json!({"x": 0, "y": 0}));
-    let lang = |s: &Session| node(s, f).board;
+    let lang = |s: &Session| node(s, f).board.clone();
     s.execute("board.setLanguage", &json!({"id": f, "language": "python"})).unwrap();
     assert_eq!(lang(&s), Some(BoardItem::CodeBlock { language: CodeLanguage::Python }));
     for name in ["C++", "CPP"] {
@@ -630,7 +630,7 @@ fn the_pass_restores_padding_and_the_minimums() {
     assert_eq!(bx(&s, f).height(), 176.0);
     s.execute("node.set", &json!({"id": f, "props": {"padding": 0}})).unwrap();
     s.execute("text.set", &json!({"id": t, "characters": ten(6)})).unwrap();
-    assert_eq!(node(&s, f).layout.unwrap().padding, [16.0, 16.0, 16.0, 64.0]);
+    assert_eq!(node(&s, f).layout.clone().unwrap().padding, [16.0, 16.0, 16.0, 64.0]);
     assert_eq!(bx(&s, f).height(), 176.0);
 
     let (f, t) = block(&mut s, json!({"x": 0, "y": 500}));

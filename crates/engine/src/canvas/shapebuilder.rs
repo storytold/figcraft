@@ -390,10 +390,10 @@ fn create_merged(doc: &mut Document, style: Part, area: &BezPath) -> Result<Node
     let id = doc.alloc_id();
     let mut v = Node::new(id, NodeKind::Vector { network: net.into() }, src.name.clone(), bb.width(), bb.height());
     v.transform = Affine::translate((bb.x0, bb.y0));
-    v.fills = src.fills;
-    v.strokes = src.strokes;
-    v.stroke = src.stroke;
-    v.effects = src.effects;
+    v.fills = src.fills.clone();
+    v.strokes = src.strokes.clone();
+    v.stroke = src.stroke.clone();
+    v.effects = src.effects.clone();
     v.opacity = src.opacity;
     v.blend = src.blend;
     // In an auto layout frame the new shape stays over its region instead of joining the flow.

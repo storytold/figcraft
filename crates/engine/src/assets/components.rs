@@ -43,6 +43,34 @@ use figcraft_doc::{
 use figcraft_geom::Affine;
 use serde_json::Value;
 
+// A copy shares most of its fields with the layer it was made from until one of them is written, even
+// with the value it already had (`figcraft_doc::Node`). A rebuild sets many fields that rarely differ,
+// so it goes through these two. None of the fields they are used on hold paints, whose `==` leaves
+// out part of the value.
+
+/// `copy_changed!(to, from, a, b)`: give `to` the fields `a` and `b` of `from`, writing those that
+/// differ only.
+macro_rules! copy_changed {
+    ($to:expr, $from:expr, $($field:ident),+) => {{
+        $(
+            if $to.$field != $from.$field {
+                $to.$field.clone_from(&$from.$field);
+            }
+        )+
+    }};
+}
+
+/// `clear_set!(n, a, b)`: empty the lists `a` and `b` of `n`, writing those that hold something only.
+macro_rules! clear_set {
+    ($n:expr, $($field:ident),+) => {{
+        $(
+            if !$n.$field.is_empty() {
+                $n.$field.clear();
+            }
+        )+
+    }};
+}
+
 mod cycles;
 mod diff;
 mod guard;
@@ -427,6 +455,8 @@ pub fn prop_default_value(d: &PropDef) -> Value {
 mod nested_binding_tests;
 #[cfg(test)]
 mod rebase_source_tests;
+#[cfg(test)]
+mod sharing_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;

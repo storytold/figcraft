@@ -13,8 +13,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Repeat, Segment,
-    Shared, StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
+    ExportSetting, Guide, LAYER_BYTES, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeFields, NodeGuid, NodeKind,
+    Region, Repeat, Segment, Shared, StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
 use serde::de::MapAccess;
@@ -22,34 +22,46 @@ use serde::ser::SerializeMap;
 
 /// Defines `MirrorPatch` plus mirror diff-serialization, streaming field deserialization, and
 /// patch application from one field table so adding or editing a field keeps all paths in lockstep.
+///
+/// Every mirror of a file is held as a patch until its source is known, and most differ from it in a
+/// few fields: a field few mirrors carry is `boxed` (a pointer each). Fields are written in the
+/// table's order, so the boxed ones are two lists.
 macro_rules! compact_mirror_fields {
     (
         boxed: [ $( $bkey:literal => $bfield:ident : $bty:ty => $beq:ident ),* $(,)? ],
-        value: [ $( $vkey:literal => $vfield:ident : $vty:ty => $veq:ident ),* $(,)? ]
+        value: [ $( $vkey:literal => $vfield:ident : $vty:ty => $veq:ident ),* $(,)? ],
+        boxed_too: [ $( $ckey:literal => $cfield:ident : $cty:ty => $ceq:ident ),* $(,)? ]
     ) => {
         #[derive(Default)]
         pub(super) struct MirrorPatch {
             pub(super) guides: Option<Vec<Guide>>,
             $( pub(super) $bfield: Option<Box<$bty>>, )*
             $( pub(super) $vfield: Option<$vty>, )*
+            $( pub(super) $cfield: Option<Box<$cty>>, )*
         }
 
+        /// Write the fields that differ. One at the same address in both is in a part the two layers share.
         pub(super) fn serialize_mirror_diff_fields<S: SerializeMap>(
             map: &mut S,
             src: &Node,
             node: &Node,
         ) -> Result<(), S::Error> {
-            if !eq_vec_exact(&node.guides, &src.guides) {
+            if !std::ptr::eq(&node.guides, &src.guides) && !eq_vec_exact(&node.guides, &src.guides) {
                 map.serialize_entry("guides", &node.guides)?;
             }
             $(
-                if !$beq(&node.$bfield, &src.$bfield) {
+                if !std::ptr::eq(&node.$bfield, &src.$bfield) && !$beq(&node.$bfield, &src.$bfield) {
                     map.serialize_entry($bkey, &node.$bfield)?;
                 }
             )*
             $(
-                if !$veq(&node.$vfield, &src.$vfield) {
+                if !std::ptr::eq(&node.$vfield, &src.$vfield) && !$veq(&node.$vfield, &src.$vfield) {
                     map.serialize_entry($vkey, &node.$vfield)?;
+                }
+            )*
+            $(
+                if !std::ptr::eq(&node.$cfield, &src.$cfield) && !$ceq(&node.$cfield, &src.$cfield) {
+                    map.serialize_entry($ckey, &node.$cfield)?;
                 }
             )*
             Ok(())
@@ -73,6 +85,12 @@ macro_rules! compact_mirror_fields {
                     }
                 )*
                 $(
+                    $ckey => {
+                        patch.$cfield = Some(Box::new(map.next_value::<$cty>()?));
+                        Ok(true)
+                    }
+                )*
+                $(
                     $vkey => {
                         patch.$vfield = Some(map.next_value::<$vty>()?);
                         Ok(true)
@@ -89,6 +107,11 @@ macro_rules! compact_mirror_fields {
             $(
                 if let Some(v) = patch.$bfield {
                     node.$bfield = *v;
+                }
+            )*
+            $(
+                if let Some(v) = patch.$cfield {
+                    node.$cfield = *v;
                 }
             )*
             $(
@@ -120,6 +143,8 @@ compact_mirror_fields! {
         "transform" => transform: Affine => eq_affine,
         "width" => width: f64 => eq_f64,
         "height" => height: f64 => eq_f64,
+    ],
+    boxed_too: [
         "fills" => fills: Vec<Paint> => eq_paint_vec,
         "strokes" => strokes: Vec<Paint> => eq_paint_vec,
         "effects" => effects: Vec<Effect> => eq_vec_exact,
@@ -163,7 +188,7 @@ compact_mirror_fields! {
 /// `compact_mirror_fields!`.
 #[allow(dead_code)]
 fn every_node_field_visited(n: &Node) {
-    let Node {
+    let NodeFields {
         id: _,
         guid: _,
         name: _,
@@ -218,7 +243,7 @@ fn every_node_field_visited(n: &Node) {
         measurements: _,
         board: _,
         markdown: _,
-    } = n;
+    } = n.fields();
 }
 
 use sha2::Digest;
@@ -344,7 +369,7 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
         .sum();
     let resources_bytes: usize =
         node.dev_resources.iter().map(|r| r.url.len().saturating_add(r.name.len()).saturating_add(std::mem::size_of::<DevResource>())).sum();
-    std::mem::size_of::<Node>()
+    LAYER_BYTES
         .saturating_add(node.name.len())
         .saturating_add(node.dev_note.len())
         .saturating_add(node.docs_url().len())

@@ -14,8 +14,8 @@ use figcraft_doc::anim::motion::TimelineSettings;
 use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
-    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, Libraries, Node,
-    NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
+    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, LAYER_BYTES, LayerPool,
+    Libraries, Node, NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
 };
 use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -113,7 +113,7 @@ struct CompactMirror {
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     vector_ref: Option<u32>,
-    explicit_kind: Option<NodeKind>,
+    explicit_kind: Option<Box<NodeKind>>,
     patch: MirrorPatch,
 }
 
@@ -276,7 +276,7 @@ impl<'de> Visitor<'de> for NodesMapVisitor {
             let entry = map.next_value::<CompactNodeEntry>()?;
             let charge = match &entry {
                 CompactNodeEntry::Full { node, .. } => est_node_bytes(node),
-                CompactNodeEntry::Mirror(_) => std::mem::size_of::<Node>(),
+                CompactNodeEntry::Mirror(_) => LAYER_BYTES,
             };
             charged = charged.saturating_add(charge);
             if charged > self.budget {
@@ -367,7 +367,7 @@ impl NodeAccumulator {
                 parent: self.parent.flatten(),
                 children: self.children.unwrap_or_default(),
                 vector_ref: self.vector_ref,
-                explicit_kind: self.explicit_kind,
+                explicit_kind: self.explicit_kind.map(Box::new),
                 patch: self.patch,
             })));
         }
@@ -394,7 +394,6 @@ impl NodeAccumulator {
         node.transform = Affine::IDENTITY;
         node.visible = true;
         node.opacity = 1.0;
-        node.scale_factor = 1.0;
         apply_full_patch(&mut node, self.patch);
         Ok(CompactNodeEntry::Full { node: Box::new(node), vector_ref })
     }
@@ -462,13 +461,15 @@ fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatEr
     let mut resolved: HashMap<NodeId, Arc<Node>> = HashMap::with_capacity(ids.len());
     let mut resolving: Vec<NodeId> = Vec::new();
     let mut in_stack: HashMap<NodeId, bool> = HashMap::new();
+    let mut pool = LayerPool::default();
 
     for root_id in ids {
         if resolved.contains_key(&root_id) {
             continue;
         }
-        resolve_chain(root_id, &mut raw, &vectors, &mut resolved, &mut resolving, &mut in_stack, &mut charged, budget)?;
+        resolve_chain(root_id, &mut raw, &vectors, &mut resolved, &mut resolving, &mut in_stack, &mut pool, &mut charged, budget)?;
     }
+    drop(pool);
 
     let mut doc = Document::without_pages(wire.name);
     doc.kind = wire.kind;
@@ -505,6 +506,7 @@ fn resolve_chain(
     resolved: &mut HashMap<NodeId, Arc<Node>>,
     stack: &mut Vec<NodeId>,
     in_stack: &mut HashMap<NodeId, bool>,
+    pool: &mut LayerPool,
     charged: &mut usize,
     budget: usize,
 ) -> Result<(), FormatError> {
@@ -541,7 +543,7 @@ fn resolve_chain(
     while let Some(id) = stack.pop() {
         in_stack.remove(&id);
         let Some(entry) = raw.remove(&id) else { continue };
-        let node = match entry {
+        let mut node = match entry {
             CompactNodeEntry::Full { mut node, vector_ref } => {
                 // `est_node_bytes(&node)` was already charged in `NodesMapVisitor`.
                 if let Some(idx) = vector_ref {
@@ -558,10 +560,10 @@ fn resolve_chain(
                     Some(idx) => Some(lookup_vector(vectors, idx)?),
                     None => None,
                 };
-                // `size_of::<Node>()` was already charged in `NodesMapVisitor`; charge the
+                // `LAYER_BYTES` was already charged in `NodesMapVisitor`; charge the
                 // incremental pre-clone cost before cloning to prevent OOM spikes.
                 let pre_charge = est_node_bytes(src).saturating_add(vref_net.map_or(0, |v| est_vector_bytes(v)));
-                let raw_mirror_charge = std::mem::size_of::<Node>();
+                let raw_mirror_charge = LAYER_BYTES;
                 charge_budget(charged, pre_charge.saturating_sub(raw_mirror_charge), budget)?;
                 let mut node = (**src).clone();
                 node.id = m.id;
@@ -569,7 +571,7 @@ fn resolve_chain(
                 node.parent = m.parent;
                 node.children = m.children;
                 if let Some(kind) = m.explicit_kind {
-                    node.kind = kind;
+                    node.kind = *kind;
                 } else if let Some(net) = vref_net {
                     node.kind = NodeKind::Vector { network: net.clone() };
                 }
@@ -580,6 +582,8 @@ fn resolve_chain(
                 node
             }
         };
+        // Copies changed alike each came with their own: they share the first one's.
+        pool.share(&mut node);
         resolved.insert(id, Arc::new(node));
     }
     Ok(())
@@ -595,4 +599,13 @@ fn charge_budget(charged: &mut usize, amount: usize, budget: usize) -> Result<()
         return Err(FormatError::Corrupt("document exceeds materialized memory budget".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_waiting_for_its_source_stays_small() {
+    // A file has one per copied layer, all held until it is read: 1248 B each before their rarer
+    // fields were boxed.
+    let size = std::mem::size_of::<CompactMirror>();
+    assert!(size <= 616, "CompactMirror grew unexpectedly: {size} bytes");
 }

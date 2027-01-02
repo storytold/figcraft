@@ -25,7 +25,7 @@ fn stroke_hex(s: &Session, id: NodeId) -> Option<String> {
 fn a_colour_style_on_strokes_links_follows_edits_and_detaches() {
     let mut s = Session::new();
     let r = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"]).unwrap();
-    let fill = node(&s, r).fills;
+    let fill = node(&s, r).fills.clone();
     let st = ex(&mut s, "style.create", json!({"type": "paint", "name": "Brand/Line", "value": ["#ff0000"]}));
     let st = st["id"].as_str().unwrap().to_string();
     ex(&mut s, "style.apply", json!({"ids": [r], "style": "Brand/Line", "target": "stroke"}));

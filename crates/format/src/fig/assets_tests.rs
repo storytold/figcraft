@@ -198,7 +198,8 @@ fn by_name(doc: &mut Document) {
             *v = name(v);
         }
         n.var_modes = std::mem::take(&mut n.var_modes).into_iter().map(|(c, m)| (name(&c), name(&m))).collect();
-        for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
+        let refs = &mut n.styles;
+        for r in [&mut refs.fill, &mut refs.stroke, &mut refs.effect, &mut refs.grid, &mut refs.text] {
             *r = r.as_ref().map(name);
         }
     }
@@ -223,7 +224,7 @@ fn same_after_round_trip(doc: &Document, what: &str) -> Vec<String> {
                 StyleKind::Paint { paints } => {
                     n.fills = std::mem::take(paints);
                     normalize(&mut n, &|i| i);
-                    *paints = n.fills;
+                    *paints = n.fills.clone();
                 }
                 StyleKind::Text { style, .. } => {
                     if let NodeKind::Text(td) = &mut n.kind {

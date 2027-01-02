@@ -395,7 +395,7 @@ fn rebound(doc: &Document, old: &Node, new: &Node, binds: &[(&str, bool)], links
             let (was, now) = (var(&out, fills, i), var(new, fills, i));
             if was != now {
                 let field = format!("{}/{i}/color", if fills { "fills" } else { "strokes" });
-                styles::rebind_paint_alpha(&mut out.fills, &mut out.strokes, &field, now.is_some());
+                styles::rebind_layer_paint_alpha(&mut out, &field, now.is_some());
             }
         }
     }

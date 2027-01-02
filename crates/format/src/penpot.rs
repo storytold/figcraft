@@ -1260,12 +1260,10 @@ fn apply_child_layout(v: &Value, cell: Option<&Value>, node: &mut figcraft_doc::
     {
         node.plugin_data.insert("penpot.unsupported.itemLayout".into(), "true".into());
     }
-    for (key, target) in [
-        ("layoutItemMinW", &mut node.child_layout.min_w),
-        ("layoutItemMaxW", &mut node.child_layout.max_w),
-        ("layoutItemMinH", &mut node.child_layout.min_h),
-        ("layoutItemMaxH", &mut node.child_layout.max_h),
-    ] {
+    let cl = &mut node.child_layout;
+    for (key, target) in
+        [("layoutItemMinW", &mut cl.min_w), ("layoutItemMaxW", &mut cl.max_w), ("layoutItemMinH", &mut cl.min_h), ("layoutItemMaxH", &mut cl.max_h)]
+    {
         if v.get(key).is_some() {
             *target = Some(number(v, key, 0.0).max(0.0));
         }
@@ -3255,12 +3253,12 @@ fn settle_text_fills(node: &mut figcraft_doc::Node, typ: &str) {
         && let Some(paints) = uniform_text_fills(text)
     {
         let text: &mut TextData = text;
-        node.fills = paints;
         text.style.fills = None;
         for run in &mut text.runs {
             run.style.fills = None;
         }
         text.runs.retain(|r| r.style != text.style);
+        node.fills = paints;
     }
     if typ == "text" && node.fills.is_empty() {
         node.fills.push(Paint::solid(Color::BLACK));

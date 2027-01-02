@@ -208,7 +208,7 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
         // an outer boolean group it also combines the way the layer did.
         (n.opacity, n.blend, n.bool_op) = (look.opacity, look.blend, look.bool_op);
         // It also stands in for the layer among its siblings: as their mask and in the layout.
-        (n.is_mask, n.mask_type, n.constraints, n.child_layout) = (look.is_mask, look.mask_type, look.constraints, look.child_layout);
+        (n.is_mask, n.mask_type, n.constraints, n.child_layout) = (look.is_mask, look.mask_type, look.constraints, look.child_layout.clone());
         for c in [item, tool] {
             let c = doc.get_mut(c)?;
             (c.bool_op, c.is_mask) = (None, false);

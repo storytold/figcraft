@@ -685,8 +685,9 @@ pub(crate) fn forget_variables(doc: &mut Document, gone: &BTreeSet<VariableId>) 
     let users: Vec<NodeId> = doc.nodes().filter(|n| n.bound_variables().any(|v| gone.contains(v))).map(|n| n.id).collect();
     for id in users {
         let n = doc.get_mut(id)?;
-        for (field, _) in n.bound.iter().filter(|(_, v)| gone.contains(*v)) {
-            super::styles::rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false);
+        let unbound: Vec<String> = n.bound.iter().filter(|(_, v)| gone.contains(*v)).map(|(field, _)| field.clone()).collect();
+        for field in &unbound {
+            super::styles::rebind_layer_paint_alpha(n, field, false);
         }
         n.bound.retain(|_, v| !gone.contains(v));
         // Interactions keep the timing the variables gave them.

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cmd::lists::{BoundList, list_binding, rebind_edited_paint};
-use crate::cmd::styles::{rebind_paint_alpha, unbind_slot};
+use crate::cmd::styles::{rebind_layer_paint_alpha, unbind_slot};
 use crate::params::{get, paint_of, parse, req_string, string, targets};
 use crate::{CommandSpec, EngineError, Result, Session, bad, spec};
 
@@ -438,7 +438,7 @@ fn bind_variable(s: &mut Session, p: &Value) -> Result<Value> {
                 n.styles.stroke = None;
             }
             if !unbind_slot(n, target.fills, target.index) {
-                rebind_paint_alpha(&mut n.fills, &mut n.strokes, &field, true);
+                rebind_layer_paint_alpha(n, &field, true);
             }
             n.bound.insert(field, vid.clone());
             continue;
@@ -558,7 +558,7 @@ fn detach(s: &mut Session, p: &Value) -> Result<Value> {
             n.styles.stroke = None;
         }
         if unbind_slot(n, target.fills, target.index) {
-            rebind_paint_alpha(&mut n.fills, &mut n.strokes, &field, false);
+            rebind_layer_paint_alpha(n, &field, false);
         }
     }
     Ok(json!({"ok": true}))

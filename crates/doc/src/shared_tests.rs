@@ -5,17 +5,42 @@ use figcraft_geom::Point;
 use crate::*;
 
 #[test]
-fn node_kind_stays_compact_with_shared_text_and_vector_payloads() {
+fn a_layer_that_shares_its_look_stays_small() {
     use std::mem::size_of;
-    // Before wrapping TextData (352 B) and VectorNetwork (72 B) in Shared<T>, NodeKind was 352 B
-    // and Node was 1608 B. Node then sat at 1400 B; keyframe animation added `motion` (two empty
-    // `Vec`s, 48 B, kept inline so a layer without animation allocates nothing). A page's audio
-    // tracks then added one pointer (8 B) to the page kind, the largest variant, a document's
-    // Markdown source another shared pointer (8 B), and a component's documentation link another
-    // (8 B). A stroke's dynamic (hand-drawn) settings then added one boxed pointer (8 B), a
-    // layer's generation token (`guid`, 16 B), and a group's repeat a boxed one (8 B).
+    // What each layer holds for itself. NodeLook and NodeRare are only paid for once by a main's
+    // layer and its copies, but a field that varies from copy to copy belongs in Node, and a big one
+    // few layers set belongs in NodeRare: the three together were one struct of 1504 B.
     assert!(size_of::<NodeKind>() <= 144, "NodeKind grew unexpectedly: {} bytes", size_of::<NodeKind>());
-    assert!(size_of::<Node>() <= 1512, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+    assert!(size_of::<Node>() <= 368, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+    assert!(size_of::<NodeLook>() <= 704, "NodeLook grew unexpectedly: {} bytes", size_of::<NodeLook>());
+    assert!(size_of::<NodeRare>() <= 488, "NodeRare grew unexpectedly: {} bytes", size_of::<NodeRare>());
+}
+
+#[test]
+fn a_copy_of_a_layer_shares_its_look_and_rare_fields_until_either_is_written_to() {
+    let mut main = Node::new(NodeId(1), NodeKind::Rectangle, "Main", 10.0, 10.0);
+    main.dev_note = "main".into();
+    let mut copy = main.clone();
+    // The layer's own fields leave the rest shared.
+    (copy.id, copy.name, copy.width, copy.visible) = (NodeId(2), "Copy".into(), 20.0, false);
+    assert!(copy.look.ptr_eq(&main.look));
+    assert_eq!((main.name.as_str(), main.width, main.visible), ("Main", 10.0, true));
+
+    // A look field takes the look, and leaves the rare fields shared.
+    copy.fills.clear();
+    assert!(!copy.look.ptr_eq(&main.look) && copy.look.rare.ptr_eq(&main.look.rare));
+    assert_eq!((copy.fills.len(), main.fills.len()), (0, 1));
+
+    // A rare field takes both.
+    let mut other = main.clone();
+    other.dev_note.push_str(" copied");
+    assert!(!other.look.ptr_eq(&main.look) && !other.look.rare.ptr_eq(&main.look.rare));
+    assert_eq!((other.dev_note.as_str(), main.dev_note.as_str()), ("main copied", "main"));
+
+    // And writing to the layer copied leaves its copies as they were.
+    let before = other.clone();
+    (main.clip, main.show_mask) = (true, true);
+    assert_eq!(other, before);
 }
 
 #[test]

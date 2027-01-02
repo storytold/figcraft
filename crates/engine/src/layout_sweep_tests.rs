@@ -47,7 +47,7 @@ fn fix_sweep_rounds_spacing_and_reflows_the_stray_layer_once() {
     let before = steps(&s);
     let r = ex(&mut s, "layout.fixSweep", json!({"ids": [f]}));
     assert_eq!((ids(&r["rounded"]), ids(&r["detached"])), (vec![f], vec![stray]));
-    let l = node(&s, f).layout.unwrap();
+    let l = node(&s, f).layout.clone().unwrap();
     assert!([l.gap, l.cross_gap].iter().chain(&l.padding).all(|v| v.fract() == 0.0), "spacing is whole: {l:?}");
     assert!(!node(&s, stray).child_layout.absolute);
     let c = node(&s, stray).transform.as_coeffs();
@@ -62,7 +62,7 @@ fn fix_sweep_rounds_spacing_and_reflows_the_stray_layer_once() {
     // One undo brings back the whole sweep.
     s.undo().unwrap();
     assert!(node(&s, stray).child_layout.absolute);
-    assert_eq!(node(&s, f).layout.unwrap().gap, 9.6);
+    assert_eq!(node(&s, f).layout.clone().unwrap().gap, 9.6);
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn detach_absolutes_leaves_spacing_alone() {
     ex(&mut s, "node.set", json!({"id": f, "props": {"padding": 10}}));
     let r = ex(&mut s, "layout.detachAbsolutes", json!({"ids": [f]}));
     assert_eq!((ids(&r["rounded"]), ids(&r["detached"])), (vec![], vec![stray]));
-    assert_eq!(node(&s, f).layout.unwrap().gap, 9.6);
+    assert_eq!(node(&s, f).layout.clone().unwrap().gap, 9.6);
     assert!(node(&s, badge).child_layout.absolute);
 }
 

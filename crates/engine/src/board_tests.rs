@@ -27,7 +27,7 @@ pub(crate) fn node(s: &Session, id: NodeId) -> Node {
 }
 
 pub(crate) fn connector(s: &Session, id: NodeId) -> Connector {
-    match node(s, id).board {
+    match node(s, id).board.clone() {
         Some(BoardItem::Connector(c)) => c,
         other => panic!("not a connector: {other:?}"),
     }
@@ -371,7 +371,7 @@ fn stamps_stick_to_what_they_land_on() {
     let mut s = board();
     let a = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap(), "id");
     let b = id(&s.execute("board.sticky", &json!({"x": 400, "y": 0})).unwrap(), "id");
-    let on = |s: &Session, st: NodeId| match node(s, st).board {
+    let on = |s: &Session, st: NodeId| match node(s, st).board.clone() {
         Some(BoardItem::Stamp { on, .. }) => on,
         other => panic!("not a stamp: {other:?}"),
     };
@@ -592,7 +592,7 @@ fn a_copy_of_joined_objects_joins_the_copies() {
     s.execute("edit.duplicate", &json!({"ids": [a, b, c, label]})).unwrap();
     let copies = s.selection();
     assert_eq!(copies.len(), 4, "{copies:?}");
-    let k = copies.iter().find_map(|i| match node(&s, *i).board {
+    let k = copies.iter().find_map(|i| match node(&s, *i).board.clone() {
         Some(BoardItem::Connector(k)) => Some(k),
         _ => None,
     });
@@ -603,7 +603,7 @@ fn a_copy_of_joined_objects_joins_the_copies() {
     s.execute("edit.copy", &json!({})).unwrap();
     s.execute("edit.paste", &json!({})).unwrap();
     let pasted = s.selection();
-    let k = pasted.iter().find_map(|i| match node(&s, *i).board {
+    let k = pasted.iter().find_map(|i| match node(&s, *i).board.clone() {
         Some(BoardItem::Connector(k)) => Some(k),
         _ => None,
     });

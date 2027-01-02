@@ -2,7 +2,7 @@
 
 use figcraft_doc::color::{Color, Paint};
 use figcraft_doc::geom::{Affine, Point};
-use figcraft_doc::{Document, Guide, NodeGuid, NodeKind, TextData, VectorNetwork};
+use figcraft_doc::{Document, Guide, Node, NodeGuid, NodeKind, NodeLook, NodeRare, TextData, VectorNetwork};
 
 use super::*;
 
@@ -129,6 +129,10 @@ fn mirrored_layers_are_elided_and_roundtrip_deterministically() {
     let (back, issues) = from_json(text).unwrap();
     assert!(issues.is_empty(), "{issues:?}");
     assert_docs_exact(&doc, &back);
+    // A copy that looks like its source shares the look instead of holding one of its own.
+    for n in back.nodes().filter(|n| matches!(n.kind, NodeKind::Rectangle)) {
+        assert!(n.source.is_none_or(|s| back.node(s).unwrap().look.ptr_eq(&n.look)), "`{}` of {:?}", n.name, n.parent);
+    }
 
     // Resaving produces byte-identical document.json.
     let mut second_json = Vec::new();
@@ -337,6 +341,27 @@ fn invalid_vector_refs_and_amplification_bombs_are_rejected() {
     }}"#;
     let (esc_doc, _) = from_json(escaped).unwrap();
     assert!(matches!(esc_doc.node(figcraft_doc::NodeId(2)).unwrap().kind, NodeKind::Vector { ref network } if network.vertices.len() == 1));
+}
+
+#[test]
+fn a_layer_is_charged_for_the_parts_it_may_not_share() {
+    let layer = size_of::<Node>() + size_of::<NodeLook>() + size_of::<NodeRare>();
+    let n = 500;
+    let full = |id: usize| format!(r#""{id}":{{"id":{id},"name":"","type":"group","parent":1,"width":1.0,"height":1.0}}"#);
+    let mirror = |id: usize| format!(r#""{id}":{{"mirror":true,"id":{id},"source":2,"parent":1}}"#);
+    for of in [&full as &dyn Fn(usize) -> String, &mirror] {
+        let layers: Vec<String> = std::iter::once(full(2)).chain((3..n + 2).map(of)).collect();
+        let ids: Vec<String> = (2..n + 2).map(|i| i.to_string()).collect();
+        let text = format!(
+            r#"{{"format":"figcraft","version":1,"imageIndex":[],"name":"L","pages":[1],"next_id":{},"nodes":{{
+                "1":{{"id":1,"name":"Page","type":"page","width":0.0,"height":0.0,"children":[{}]}},{}}}}}"#,
+            n + 2,
+            ids.join(","),
+            layers.join(",")
+        );
+        assert!(matches!(compact::parse_compact_document_with_budget(&text, n * layer), Err(FormatError::Corrupt(_))));
+        assert_eq!(compact::parse_compact_document_with_budget(&text, 2 * n * layer).unwrap().0.node_count(), n + 1);
+    }
 }
 
 #[test]

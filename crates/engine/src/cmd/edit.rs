@@ -429,7 +429,8 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("object.swapFillStroke", "Swap fill and stroke", "{ids?}", true, |s, p| {
             for i in req_targets("object.swapFillStroke", s, p)? {
                 let n = s.doc_mut()?.get_mut(i)?;
-                std::mem::swap(&mut n.fills, &mut n.strokes);
+                let (fills, strokes) = n.paint_lists_mut();
+                std::mem::swap(fills, strokes);
             }
             ok()
         }),

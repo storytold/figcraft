@@ -15,6 +15,8 @@ use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_geom::Affine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::LazyLock;
 
 /// Boolean operation of a boolean group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -628,262 +630,203 @@ impl<'de> Deserialize<'de> for NodeGuid {
 }
 
 /// One node of the scene graph.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// A copy inside an instance mostly repeats its main's layer, so a layer keeps only what tends to be
+/// its own, and points at the rest: how it looks ([`NodeLook`]), and under it what few layers set
+/// ([`NodeRare`]). Copies share both until one is written to. The fields read and write as if they
+/// were all here (`n.fills`, `n.interactions`…), through `Deref`: writing one, even with the value it
+/// had, gives the layer its own copy. A file holds them all side by side (see `node_json`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: NodeId,
     /// Generation token (see [`NodeGuid`]): fresh for every layer made or copied, kept by undo.
-    #[serde(default, skip_serializing_if = "NodeGuid::is_zero")]
     pub guid: NodeGuid,
     pub name: String,
-    #[serde(flatten)]
     pub kind: NodeKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<NodeId>,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub children: Vec<NodeId>,
-    #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub visible: bool,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub locked: bool,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    /// This node masks the siblings above it. Few do, but every layer is asked after an edit
+    /// ([`crate::Document::has_masks`]), as for [`markdown`](Self::markdown): both are here, not in
+    /// [`NodeRare`], so that asking fetches the layer alone.
+    pub is_mask: bool,
     pub opacity: f32,
-    #[serde(default = "pass", skip_serializing_if = "is_pass")]
     pub blend: BlendMode,
     /// Transform relative to the parent (the page for top-level nodes).
-    #[serde(default = "identity", skip_serializing_if = "is_identity")]
     pub transform: Affine,
     pub width: f64,
     pub height: f64,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub fills: Vec<Paint>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub strokes: Vec<Paint>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub stroke: StrokeProps,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub effects: Vec<Effect>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub corners: Corners,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub constraints: Constraints,
-    /// Auto layout (frame-like nodes only).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub layout: Option<AutoLayout>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub child_layout: ChildLayout,
-    /// Clip content (frames).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub clip: bool,
-    /// This node masks the siblings above it.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub is_mask: bool,
-    /// How a mask masks: by its alpha, its outline, or its luminance.
-    #[serde(default, skip_serializing_if = "MaskType::is_alpha")]
-    pub mask_type: MaskType,
-    /// A mask that also draws as a layer, under what it masks, instead of only masking.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub show_mask: bool,
-    /// A group's repeat: its layers drawn again around a circle or along a line ([`crate::Repeat`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repeat: Option<Box<crate::Repeat>>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub grids: Vec<LayoutGrid>,
-    /// A page's or frame's ruler guides, in its own coordinates (see [`guides_key`]).
-    #[serde(flatten, with = "guides_key")]
-    pub guides: Vec<Guide>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub exports: Vec<ExportSetting>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub interactions: Vec<Interaction>,
-    /// Motion (keyframe) animation: property tracks and clips. Empty for most nodes.
-    #[serde(default, skip_serializing_if = "NodeMotion::is_empty")]
-    pub motion: NodeMotion,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub overflow: Overflow,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub scroll_position: ScrollPosition,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub styles: StyleRefs,
-    /// Variable bindings: field name ("fills/0/color", "width", "cornerRadius", "characters", …) → id.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub bound: BTreeMap<String, VariableId>,
-    /// Explicit variable modes (collection → mode) set on this container.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub var_modes: BTreeMap<CollectionId, ModeId>,
-    /// An instance's scale factor (the Scale tool): the variables bound on its layers draw at their
-    /// value times this, and times the factors of the instances around it. 1 on everything else.
-    #[serde(default = "one64", skip_serializing_if = "is_one64")]
-    pub scale_factor: f64,
-    /// In a boolean group: how this operand combines with the operands below it (`None`: the
-    /// group's operation). Ignored for the bottom operand and outside boolean groups.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bool_op: Option<BoolOp>,
-    /// Lock aspect ratio when resizing from the panel.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub constrain_proportions: bool,
     /// Inside an instance: the node of the main component this one mirrors.
-    #[serde(default, skip_serializing_if = "is_default")]
     pub source: Option<NodeId>,
-    /// A nested instance inside a main component whose properties show on the main's instances.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub exposed: bool,
-
-    /// Handoff status of a frame or section (shown as a badge next to its name).
-    #[serde(default, skip_serializing_if = "DevStatus::is_none")]
-    pub dev_status: DevStatus,
-    /// Ready for dev or completed, but its contents changed since it was marked (shown as changed
-    /// until the change is resolved or the layer is marked again).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub dev_changed: bool,
-    /// Why the last change to a ready-for-dev layer was made (entered when resolving it).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub dev_note: String,
     /// Inside an instance: property groups overridden locally ("fills", "characters", …; "slot":
     /// this slot holds the instance's own content).
-    #[serde(default, skip_serializing_if = "is_default")]
     pub overrides: BTreeSet<String>,
+    /// A document (a frame): its Markdown source, which its layers are built from
+    /// ([`crate::md_blocks`]). Shared so undo snapshots don't copy a long source.
+    pub markdown: Option<Shared<String>>,
+    /// How the layer looks and lays out, shared with its copies.
+    pub look: Shared<NodeLook>,
+}
+
+/// How a layer looks and lays out: the part of a [`Node`] a copy in an instance usually has in
+/// common with its main's layer.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct NodeLook {
+    pub fills: Vec<Paint>,
+    pub strokes: Vec<Paint>,
+    pub stroke: StrokeProps,
+    pub effects: Vec<Effect>,
+    pub corners: Corners,
+    pub constraints: Constraints,
+    /// Auto layout (frame-like nodes only).
+    pub layout: Option<AutoLayout>,
+    pub child_layout: ChildLayout,
+    /// Clip content (frames).
+    pub clip: bool,
+    pub styles: StyleRefs,
+    /// Variable bindings: field name ("fills/0/color", "width", "cornerRadius", "characters", …) → id.
+    pub bound: BTreeMap<String, VariableId>,
     /// Component property references: which property controls this node's
     /// "visible" (boolean), "characters" (text) or "mainComponent" (instance swap), or which slot
     /// property this frame is ("slot").
-    #[serde(default, skip_serializing_if = "is_default")]
     pub prop_refs: BTreeMap<String, String>,
+    /// What few layers set, shared by every layer that sets none of it.
+    pub rare: Shared<NodeRare>,
+}
+
+/// The part of a [`Node`] few layers set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeRare {
+    /// How a mask masks: by its alpha, its outline, or its luminance.
+    pub mask_type: MaskType,
+    /// A mask that also draws as a layer, under what it masks, instead of only masking.
+    pub show_mask: bool,
+    /// A group's repeat: its layers drawn again around a circle or along a line ([`crate::Repeat`]).
+    pub repeat: Option<Box<crate::Repeat>>,
+    pub grids: Vec<LayoutGrid>,
+    /// A page's or frame's ruler guides, in its own coordinates (see [`guides_key`]).
+    pub guides: Vec<Guide>,
+    pub exports: Vec<ExportSetting>,
+    pub interactions: Vec<Interaction>,
+    /// Motion (keyframe) animation: property tracks and clips. Empty for most nodes.
+    pub motion: NodeMotion,
+    pub overflow: Overflow,
+    pub scroll_position: ScrollPosition,
+    /// Explicit variable modes (collection → mode) set on this container.
+    pub var_modes: BTreeMap<CollectionId, ModeId>,
+    /// An instance's scale factor (the Scale tool): the variables bound on its layers draw at their
+    /// value times this, and times the factors of the instances around it. 1 on everything else.
+    pub scale_factor: f64,
+    /// In a boolean group: how this operand combines with the operands below it (`None`: the
+    /// group's operation). Ignored for the bottom operand and outside boolean groups.
+    pub bool_op: Option<BoolOp>,
+    /// Lock aspect ratio when resizing from the panel.
+    pub constrain_proportions: bool,
+    /// A nested instance inside a main component whose properties show on the main's instances.
+    pub exposed: bool,
+    /// Handoff status of a frame or section (shown as a badge next to its name).
+    pub dev_status: DevStatus,
+    /// Ready for dev or completed, but its contents changed since it was marked (shown as changed
+    /// until the change is resolved or the layer is marked again).
+    pub dev_changed: bool,
+    /// Why the last change to a ready-for-dev layer was made (entered when resolving it).
+    pub dev_note: String,
     /// Free-form plugin / agent data.
-    #[serde(default, skip_serializing_if = "is_default")]
     pub plugin_data: BTreeMap<String, String>,
     /// Dev Mode annotations, in the order they were added.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<Annotation>,
     /// Main components and component sets: the code components they are linked to, one per
     /// language.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code_links: Vec<CodeLink>,
     /// Main components and component sets: a link to their documentation (an http or https URL),
     /// read through [`Node::docs_url`]. Shared, so the field costs a layer without one a pointer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs_url: Option<Shared<String>>,
     /// Dev resources: links for developers (docs, code, tickets…), in the order they were added.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dev_resources: Vec<DevResource>,
     /// Dev Mode measurements that start from this layer, in the order they were added.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measurements: Vec<Measurement>,
     /// On a board: what this object is (a sticky note, a connector, a stamp…).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<crate::BoardItem>,
-    /// A document (a frame): its Markdown source, which its layers are built from
-    /// ([`crate::md_blocks`]). Shared so undo snapshots don't copy a long source.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub markdown: Option<Shared<String>>,
+}
+
+/// Memory of a layer that shares nothing, without what its fields point to: what limits on the
+/// size of a file being opened count per layer.
+pub const LAYER_BYTES: usize = size_of::<Node>() + size_of::<NodeLook>() + size_of::<NodeRare>();
+
+impl Deref for Node {
+    type Target = NodeLook;
+    fn deref(&self) -> &NodeLook {
+        &self.look
+    }
+}
+
+impl DerefMut for Node {
+    fn deref_mut(&mut self) -> &mut NodeLook {
+        &mut self.look
+    }
+}
+
+impl Deref for NodeLook {
+    type Target = NodeRare;
+    fn deref(&self) -> &NodeRare {
+        &self.rare
+    }
+}
+
+impl DerefMut for NodeLook {
+    fn deref_mut(&mut self) -> &mut NodeRare {
+        &mut self.rare
+    }
+}
+
+impl Default for NodeRare {
+    fn default() -> Self {
+        Self {
+            mask_type: MaskType::Alpha,
+            show_mask: false,
+            repeat: None,
+            grids: Vec::new(),
+            guides: Vec::new(),
+            exports: Vec::new(),
+            interactions: Vec::new(),
+            motion: NodeMotion::default(),
+            overflow: Default::default(),
+            scroll_position: Default::default(),
+            var_modes: BTreeMap::new(),
+            scale_factor: 1.0,
+            bool_op: None,
+            constrain_proportions: false,
+            exposed: false,
+            dev_status: DevStatus::None,
+            dev_changed: false,
+            dev_note: String::new(),
+            plugin_data: BTreeMap::new(),
+            annotations: Vec::new(),
+            code_links: Vec::new(),
+            docs_url: None,
+            dev_resources: Vec::new(),
+            measurements: Vec::new(),
+            board: None,
+        }
+    }
+}
+
+impl NodeRare {
+    /// The one copy every layer without rare fields points at.
+    pub fn none() -> Shared<NodeRare> {
+        static NONE: LazyLock<Shared<NodeRare>> = LazyLock::new(Shared::default);
+        NONE.clone()
+    }
 }
 
 pub(crate) fn yes() -> bool {
     true
 }
-fn one() -> f32 {
-    1.0
-}
-fn one64() -> f64 {
-    1.0
-}
-fn pass() -> BlendMode {
-    BlendMode::PassThrough
-}
-fn identity() -> Affine {
-    Affine::IDENTITY
-}
-
-// Fields at their default value are left out of the JSON (the file is several times smaller and
-// faster to write and read); reading fills them back in from the same defaults.
 
 /// Whether `v` is its type's default (what `#[serde(default)]` reads back for a missing field).
 pub(crate) fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
-}
-fn is_yes(v: &bool) -> bool {
-    *v == yes()
-}
-fn is_one64(v: &f64) -> bool {
-    *v == 1.0
-}
-fn is_one(v: &f32) -> bool {
-    *v == one()
-}
-fn is_pass(v: &BlendMode) -> bool {
-    *v == pass()
-}
-fn is_identity(v: &Affine) -> bool {
-    *v == identity()
-}
-
-/// A layer's `guides` key: left out when there are none, and every `guides` list the layer has is
-/// read. Pages used to keep their guides in [`NodeKind::Page`] while the layer field took the
-/// `guides` key on reading, so a reopened page lost its guides, and saving it then wrote two
-/// `guides` keys, which a plain field refuses (#1476). Both lists are kept, in file order.
-mod guides_key {
-    use super::Guide;
-    use serde::de::{IgnoredAny, MapAccess, Visitor};
-    use serde::ser::SerializeMap;
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::fmt;
-
-    const KEY: &str = "guides";
-
-    /// Write `guides` as the layer's `guides` key, or nothing when there are none.
-    pub fn serialize<S: Serializer>(guides: &[Guide], s: S) -> Result<S::Ok, S::Error> {
-        let mut map = s.serialize_map(None)?;
-        if !guides.is_empty() {
-            map.serialize_entry(KEY, guides)?;
-        }
-        map.end()
-    }
-
-    /// Read every `guides` list among the layer's fields, joined in file order.
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Guide>, D::Error> {
-        d.deserialize_map(Lists)
-    }
-
-    /// Reads the `guides` lists of a layer's fields and skips the other fields.
-    struct Lists;
-
-    impl<'de> Visitor<'de> for Lists {
-        type Value = Vec<Guide>;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a layer's fields")
-        }
-        /// Every `guides` value joined, in order; a malformed one is an error.
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<Guide>, A::Error> {
-            let mut guides = Vec::new();
-            while let Some(key) = map.next_key::<Key>()? {
-                if key.0 {
-                    guides.extend(map.next_value::<Vec<Guide>>()?);
-                } else {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok(guides)
-        }
-    }
-
-    /// Whether a field name is `guides` (without copying the name).
-    struct Key(bool);
-
-    impl<'de> Deserialize<'de> for Key {
-        /// Compare a field name with `guides` as it is read.
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct Name;
-            impl Visitor<'_> for Name {
-                type Value = Key;
-                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                    f.write_str("a field name")
-                }
-                /// `guides` or another field.
-                fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Key, E> {
-                    Ok(Key(s == KEY))
-                }
-            }
-            d.deserialize_identifier(Name)
-        }
-    }
 }
 
 /// The plugin-data keys that tie a main to the file it was pasted from (`fig.guid`, `fig.key`,
@@ -929,6 +872,12 @@ impl Node {
         self.fills.iter().chain(&self.strokes).chain(self.own_paints())
     }
 
+    /// The layer's fills and strokes, both to write (in that order).
+    pub fn paint_lists_mut(&mut self) -> (&mut Vec<Paint>, &mut Vec<Paint>) {
+        let look = &mut *self.look;
+        (&mut look.fills, &mut look.strokes)
+    }
+
     /// This main component's or set's documentation link (empty when it has none).
     pub fn docs_url(&self) -> &str {
         self.docs_url.as_deref().map_or("", String::as_str)
@@ -937,6 +886,10 @@ impl Node {
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
     pub fn drop_figma_identity(&mut self) {
+        // Most layers have none, and then keep sharing their rare fields.
+        if !self.has_figma_identity() {
+            return;
+        }
         if self.plugin_data.contains_key("fig.main")
             && let Some(file) = self.plugin_data.remove("fig.file")
         {
@@ -990,53 +943,30 @@ impl Node {
             children: Vec::new(),
             visible: true,
             locked: false,
+            is_mask: false,
             opacity: 1.0,
             blend,
             transform: Affine::IDENTITY,
             width: width.max(0.0),
             height: height.max(0.0),
-            fills,
-            strokes,
-            stroke,
-            effects: Vec::new(),
-            corners,
-            constraints: Constraints::default(),
-            layout: None,
-            child_layout: ChildLayout::default(),
-            clip,
-            is_mask: false,
-            mask_type: MaskType::Alpha,
-            show_mask: false,
-            repeat: None,
-            grids: Vec::new(),
-            guides: Vec::new(),
-            exports: Vec::new(),
-            interactions: Vec::new(),
-            motion: NodeMotion::default(),
-            overflow: Default::default(),
-            scroll_position: Default::default(),
-            styles: StyleRefs::default(),
-            bound: BTreeMap::new(),
-            var_modes: BTreeMap::new(),
-            scale_factor: 1.0,
-            bool_op: None,
-            constrain_proportions: false,
             source: None,
-            exposed: false,
-
-            dev_status: DevStatus::None,
-            dev_changed: false,
-            dev_note: String::new(),
             overrides: BTreeSet::new(),
-            prop_refs: BTreeMap::new(),
-            plugin_data: BTreeMap::new(),
-            annotations: Vec::new(),
-            code_links: Vec::new(),
-            docs_url: None,
-            dev_resources: Vec::new(),
-            measurements: Vec::new(),
-            board: None,
             markdown: None,
+            look: Shared::new(NodeLook {
+                fills,
+                strokes,
+                stroke,
+                effects: Vec::new(),
+                corners,
+                constraints: Constraints::default(),
+                layout: None,
+                child_layout: ChildLayout::default(),
+                clip,
+                styles: StyleRefs::default(),
+                bound: BTreeMap::new(),
+                prop_refs: BTreeMap::new(),
+                rare: NodeRare::none(),
+            }),
         }
     }
 

@@ -224,3 +224,33 @@ fn open_and_import_rest_json() {
     assert!(crate::components::mirror_issues(doc).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An import makes each layer by itself: two copies that changed alike share what they look like once
+/// it is done, apart from the main's layer.
+#[test]
+fn imported_copies_changed_alike_share_their_look() {
+    let at = |x: f64, y: f64| json!([[1, 0, x], [0, 1, y]]);
+    let layer = |id: &str, kind: &str, y: f64, red: f64| {
+        json!({"id": id, "name": id, "type": kind, "relativeTransform": at(0.0, y), "size": {"x": 40, "y": 20},
+               "fills": [{"type": "SOLID", "color": {"r": red, "g": 0, "b": 0, "a": 1}}]})
+    };
+    let with = |mut n: Value, child: Value| {
+        n["children"] = json!([child]);
+        n["componentId"] = json!("1:1");
+        n
+    };
+    let file = json!({"name": "Alike", "document": {"id": "0:0", "type": "DOCUMENT", "children": [{"id": "0:1", "name": "Main", "type": "CANVAS", "children": [
+        with(layer("1:1", "COMPONENT", 0.0, 0.0), layer("1:2", "RECTANGLE", 0.0, 0.0)),
+        with(layer("2:1", "INSTANCE", 100.0, 0.0), layer("I2:1;1:2", "RECTANGLE", 0.0, 1.0)),
+        with(layer("3:1", "INSTANCE", 200.0, 0.0), layer("I3:1;1:2", "RECTANGLE", 0.0, 1.0))
+    ]}]}, "components": {"1:1": {"key": "k", "name": "Card", "description": ""}}, "styles": {}});
+    let (doc, _) = load_bytes(file.to_string().as_bytes(), "alike.json").unwrap();
+    let looks = |red: f32| -> Vec<_> {
+        let is = |n: &&Node| {
+            matches!(n.kind, NodeKind::Rectangle) && n.fills[0] == figcraft_color::Paint::solid(figcraft_color::Color::new(red, 0.0, 0.0, 1.0))
+        };
+        doc.nodes().filter(is).map(|n| &n.look).collect()
+    };
+    let (main, copies) = (looks(0.0), looks(1.0));
+    assert!(matches!((&main[..], &copies[..]), ([m], [a, b]) if a.ptr_eq(b) && !a.ptr_eq(m)));
+}

@@ -984,7 +984,7 @@ fn a_code_shader_in_an_effect_style_carries_through_a_library() {
     ex(&mut s, "library.add", json!({"path": lib_path}));
     let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
     ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Moving", "ids": [r]}));
-    let applied = node(&s, r).effects;
+    let applied = node(&s, r).effects.clone();
     let Some(figcraft_doc::EffectKind::Shader(sh)) = applied.first().map(|e| &e.kind) else { panic!("no shader: {applied:?}") };
     assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(x + speed * time)", 1));
     assert!(matches!(sh.code(), Some(Ok(p)) if p.reads(figcraft_doc::ShaderInput::Time)), "it still plays");
@@ -1100,4 +1100,32 @@ fn a_snapshot_tag_changes_with_an_images_bytes() {
     let mut swapped = with.clone();
     swapped.images.insert("a1b2".into(), image(vec![3, 2, 1]));
     assert_ne!(tag(&with), tag(&swapped), "other bytes under the same key, size and length");
+}
+
+/// The layers of a library's components that look alike, or hold the same text, hold it once in the
+/// document they are imported into.
+#[test]
+fn imported_layers_that_are_equal_share_what_they_hold() {
+    let mut lib = Session::new();
+    for x in [0, 200] {
+        let f = idv(&ex(&mut lib, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 40, "name": format!("Button {x}")})));
+        ex(&mut lib, "text.create", json!({"text": "OK", "x": 10, "y": 10, "parent": f, "props": {"name": "Label"}}));
+        ex(&mut lib, "component.create", json!({"ids": [f]}));
+    }
+    ex(&mut lib, "library.publish", json!({}));
+    let lib = lib.doc().unwrap().published.clone().unwrap();
+    let keys: Vec<NodeId> = lib.manifest.components.iter().map(|c| c.id).collect();
+
+    let mut doc = Document::new("App");
+    let map = import(&mut doc, &lib, &keys, false).unwrap();
+    let labels: Vec<&Node> = doc.nodes().filter(|n| n.name == "Label").collect();
+    let [a, b] = labels[..] else { panic!("{} labels", labels.len()) };
+    assert!(a.look.ptr_eq(&b.look), "their looks");
+    assert!(matches!((&a.kind, &b.kind), (NodeKind::Text(a), NodeKind::Text(b)) if a.ptr_eq(b)), "their texts");
+    // Each is still what its layer in the library is.
+    for (theirs, ours) in &map {
+        let (theirs, ours) = (lib.doc.node(*theirs).unwrap(), doc.node(*ours).unwrap());
+        assert!(figcraft_doc::same_look(&theirs.look, &ours.look), "{}", ours.name);
+    }
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
 }

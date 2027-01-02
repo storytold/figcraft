@@ -147,7 +147,7 @@ fn board_sort_lets_a_stamp_dragged_into_another_group_stick_there() {
 }
 
 fn on(s: &crate::Session, stamp: figcraft_doc::NodeId) -> Option<figcraft_doc::NodeId> {
-    node(s, stamp).board.and_then(|b| b.stuck_on()).flatten()
+    node(s, stamp).board.clone().and_then(|b| b.stuck_on()).flatten()
 }
 
 #[test]

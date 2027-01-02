@@ -967,7 +967,8 @@ impl<'a> Ctx<'a> {
                 && let [Some(start), Some(end)] = [0, 1].map(|i| b.get("reversedCaps").and_then(|r| r.get(i)).and_then(Value::as_bool))
                 && let Some(n) = self.doc.node_mut(id)
             {
-                for (reversed, cap) in [(start, &mut n.stroke.cap_start), (end, &mut n.stroke.cap_end)] {
+                let st = &mut n.stroke;
+                for (reversed, cap) in [(start, &mut st.cap_start), (end, &mut st.cap_end)] {
                     if reversed && *cap == figcraft_doc::StrokeCap::TriangleArrow {
                         *cap = figcraft_doc::StrokeCap::ReversedTriangle;
                     }

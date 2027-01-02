@@ -11,8 +11,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Repeat, Segment, Shared, StrokeProps,
-    StyleRefs, VariableId, VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeFields, NodeGuid, NodeKind, Region, Repeat, Segment, Shared,
+    StrokeProps, StyleRefs, VariableId, VectorNetwork, Vertex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,14 +38,15 @@ macro_rules! delta_fields {
             $( $vvar($vty), )*
         }
 
+        /// The table's fields that differ. One at the same address in both is in a part the two layers share.
         fn diff_table_fields(src: &Node, node: &Node, out: &mut Vec<FieldDelta>) {
             $(
-                if !$beq(&node.$bfield, &src.$bfield) {
+                if !std::ptr::eq(&node.$bfield, &src.$bfield) && !$beq(&node.$bfield, &src.$bfield) {
                     out.push(FieldDelta::$bvar(Box::new(node.$bfield.clone())));
                 }
             )*
             $(
-                if !$veq(&node.$vfield, &src.$vfield) {
+                if !std::ptr::eq(&node.$vfield, &src.$vfield) && !$veq(&node.$vfield, &src.$vfield) {
                     out.push(FieldDelta::$vvar(node.$vfield.clone()));
                 }
             )*
@@ -130,7 +131,7 @@ delta_fields! {
 /// Fails to compile if a new field is added to `figcraft_doc::Node` without updating `delta_fields!`.
 #[allow(dead_code)]
 fn every_node_field_visited(n: &Node) {
-    let Node {
+    let NodeFields {
         id: _,
         guid: _,
         name: _,
@@ -186,7 +187,7 @@ fn every_node_field_visited(n: &Node) {
         markdown: _,
         // Not a delta: `encode_one_node` sends a node whose motion differs from its source in full.
         motion: _,
-    } = n;
+    } = n.fields();
 }
 
 pub(super) fn diff_mirror_fields(src: &Node, node: &Node, interner: &mut VectorInterner) -> Result<Vec<FieldDelta>, Error> {

@@ -32,19 +32,19 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     root.source = Some(component);
     root.overrides.clear();
     root.transform = Affine::translate((x, y));
-    root.prop_refs.clear();
-    root.annotations.clear();
-    root.code_links.clear();
+    clear_set!(root, prop_refs, annotations, code_links);
     // The main's documentation link shows on its instances without being copied.
-    root.docs_url = None;
+    if root.docs_url.is_some() {
+        root.docs_url = None;
+    }
     // The main's dev resources show on its instances without being copied.
-    root.dev_resources.clear();
+    clear_set!(root, dev_resources);
     // Measurements belong to the layer they were placed on.
-    root.measurements.clear();
+    clear_set!(root, measurements);
     // The main's interactions play on its instances in prototypes; the instance's own start empty.
-    root.interactions.clear();
+    clear_set!(root, interactions);
     // So do the variable modes the main sets (see `Document::inherited_modes`).
-    root.var_modes.clear();
+    clear_set!(root, var_modes);
     // The instance is not the main the file's pasted layers were matched to.
     root.drop_figma_identity();
     doc.insert(root, parent, index)?;
@@ -232,10 +232,13 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         "name" => {
             to.name = from.name.clone();
             // Whether the name was given by hand goes with it.
-            match from.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY) {
-                Some(v) => to.plugin_data.insert(figcraft_doc::NAMED_BY_HAND_KEY.into(), v.clone()),
-                None => to.plugin_data.remove(figcraft_doc::NAMED_BY_HAND_KEY),
-            };
+            let by_hand = from.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY);
+            if by_hand != to.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY) {
+                match by_hand {
+                    Some(v) => to.plugin_data.insert(figcraft_doc::NAMED_BY_HAND_KEY.into(), v.clone()),
+                    None => to.plugin_data.remove(figcraft_doc::NAMED_BY_HAND_KEY),
+                };
+            }
         }
         "corners" => to.corners = from.corners,
         "characters" => {
@@ -288,10 +291,10 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
             let (keep_w, keep_h) = (keep(from.width, to.width), keep(from.height, to.height));
             to.width = from.width;
             to.height = from.height;
-            if keep_w && from.child_layout.sizing_h == Sizing::Fixed {
+            if keep_w && from.child_layout.sizing_h == Sizing::Fixed && to.child_layout.sizing_h != Sizing::Fixed {
                 to.child_layout.sizing_h = Sizing::Fixed;
             }
-            if keep_h && from.child_layout.sizing_v == Sizing::Fixed {
+            if keep_h && from.child_layout.sizing_v == Sizing::Fixed && to.child_layout.sizing_v != Sizing::Fixed {
                 to.child_layout.sizing_v = Sizing::Fixed;
             }
             if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {
@@ -359,6 +362,9 @@ pub const PROP_BINDING: &str = "componentProperties/";
 /// Give `to` the component property bindings of instance `from` (they go with its property
 /// values, which an instance keeps across rebuilds).
 pub(super) fn carry_prop_bindings(from: &Node, to: &mut Node) {
+    if !from.bound.keys().chain(to.bound.keys()).any(|k| k.starts_with(PROP_BINDING)) {
+        return;
+    }
     to.bound.retain(|k, _| !k.starts_with(PROP_BINDING));
     to.bound.extend(from.bound.iter().filter(|(k, _)| k.starts_with(PROP_BINDING)).map(|(k, v)| (k.clone(), v.clone())));
 }
