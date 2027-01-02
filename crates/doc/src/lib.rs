@@ -88,8 +88,17 @@ use std::sync::Arc;
 /// measures each.
 struct Walk<'a> {
     left: std::cell::Cell<usize>,
+    /// The boxes round the node measured that cut off what is in them without counting themselves.
+    cut: std::cell::Cell<Option<Rect>>,
     own: &'a dyn Fn(&Node, Affine) -> Option<Rect>,
     grow: &'a dyn Fn(&Node, Rect) -> Rect,
+}
+
+impl Walk<'_> {
+    /// What of `r` isn't cut off.
+    fn inside(&self, r: Rect) -> Option<Rect> {
+        self.cut.get().map_or(Some(r), |b| Some(r.intersect(b)).filter(|r| r.width() > 0.0 && r.height() > 0.0))
+    }
 }
 
 /// Deepest descendant [`Document::world_render_bounds`] follows: as deep as the renderer draws
@@ -599,6 +608,7 @@ impl Document {
                 prototype: Default::default(),
                 opening: false,
                 audio: Default::default(),
+                system_drawing: false,
             },
             name,
             0.0,
@@ -621,6 +631,12 @@ impl Document {
             cur = n.parent?;
         }
         None
+    }
+
+    /// Whether the page `id` is on is drawn as the system's own graphics draw it: exports start and
+    /// end on whole page pixels and an unpainted frame inside one adds nothing to its size.
+    pub fn system_drawing(&self, id: NodeId) -> bool {
+        self.page_of(id).and_then(|p| self.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Page { system_drawing: true, .. }))
     }
 
     pub fn first_page(&self) -> Option<NodeId> {
@@ -952,7 +968,7 @@ impl Document {
         // A tree visits each node once; a child list deserialized with repeats (a graph) is cut off
         // after twice the document's node count rather than walked in full.
         let left = std::cell::Cell::new(self.nodes.len().saturating_mul(2).saturating_add(8));
-        self.render_bounds_at(id, 0, &Walk { left, own, grow }, Affine::IDENTITY)
+        self.render_bounds_at(id, 0, &Walk { left, cut: std::cell::Cell::new(None), own, grow }, Affine::IDENTITY)
     }
 
     /// `pre`: the page map of the repeat copy being measured (identity outside repeats).
@@ -960,10 +976,19 @@ impl Document {
         let n = self.node(id)?;
         let world = self.world_transform(id);
         let own = (walk.own)(n, pre * world);
+        let counts = own.is_some();
+        let own = own.and_then(|r| walk.inside(r));
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
-        if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
+        let clips = n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children();
+        // One that counts for nothing itself still cuts its children off at its box.
+        let within = (clips && !counts).then(|| figcraft_geom::transform_rect_bbox(pre * world, n.local_rect()));
+        if (clips && counts) || depth >= MAX_RENDER_DEPTH || visit == 0 {
             return own;
+        }
+        let cut = walk.cut.get();
+        if let Some(b) = within {
+            walk.cut.set(Some(cut.map_or(b, |c| c.intersect(b))));
         }
         // Each copy of a repeated group's layers is measured where it is drawn.
         let (start, mut kids) = (walk.left.get(), None::<Rect>);
@@ -975,7 +1000,8 @@ impl Document {
                 kids = Some(kids.map_or(r, |k| k.union(r)));
             }
         });
-        match (kids, &n.kind) {
+        walk.cut.set(cut);
+        let all = match (kids, &n.kind) {
             (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
             // An unclipped frame's effects apply to its children too, past its box included.
             (Some(kids), _) => {
@@ -983,7 +1009,8 @@ impl Document {
                 Some(own.map_or(kids, |o| o.union(kids)))
             }
             (None, _) => own,
-        }
+        };
+        all.and_then(|r| walk.inside(r))
     }
 
     /// What `n`'s visible children show, together: each mask's run within the mask's bounds.
