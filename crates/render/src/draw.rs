@@ -1545,10 +1545,29 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
     }
 }
 
-/// Most COLR layer outlines one text layer keeps for painting (each glyph has at most 256): a font
-/// whose layers are all large, in a long text, can't multiply into unbounded paths. Glyphs past it
-/// draw as their plain outline.
-const MAX_TEXT_COLOR_LAYERS: usize = 100_000;
+/// Most path elements of COLR layer outlines one text layer keeps for painting: a font whose
+/// layers are large (a glyph can have 256 of them, each with thousands of points), in a long text,
+/// can't multiply into unbounded paths. Glyphs past it draw as their plain outline.
+const MAX_TEXT_COLOR_ELEMENTS: usize = 2_000_000;
+
+/// Collects one glyph's layer outlines (built one at a time from `layers`) when their elements fit
+/// `budget` together with the `used` elements of the glyphs before it, and counts them into
+/// `used`. `None` (leaving `used` as it was) when they don't: it stops building at the first
+/// layer that doesn't fit, so no more than one glyph's layers are ever held past the budget.
+pub(crate) fn layer_ink_within(
+    layers: impl IntoIterator<Item = (BezPath, [u8; 4])>,
+    used: &mut usize,
+    budget: usize,
+) -> Option<Vec<(BezPath, [u8; 4])>> {
+    let mut total = *used;
+    let mut kept = Vec::new();
+    for (path, rgba) in layers {
+        total = total.checked_add(path.elements().len()).filter(|t| *t <= budget)?;
+        kept.push((path, rgba));
+    }
+    *used = total;
+    Some(kept)
+}
 
 /// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
 fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
@@ -1572,22 +1591,30 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             // bitmap the font ships, or COLR layers with a colour each.
             let gs = gxf.determinant().abs().sqrt();
             let mut ink: Vec<(usize, Ink)> = Vec::new();
-            let mut layer_ink = 0usize;
+            let mut layer_elements = 0usize;
             // Group glyphs by style so runs with their own fills paint with them.
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
             for g in &layout.glyphs {
-                match g.color(gs) {
-                    Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),
-                    Some(figcraft_text::ColorInk::Layers(layers))
-                        if layer_ink.checked_add(layers.len()).is_some_and(|n| n <= MAX_TEXT_COLOR_LAYERS) =>
-                    {
-                        layer_ink += layers.len();
-                        for layer in layers.iter() {
-                            ink.push((g.style, Ink::Layer(g.layer_path(layer.gid), layer.rgba)));
+                let painted = match g.color(gs) {
+                    Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => {
+                        ink.push((g.style, Ink::Bitmap(bitmap, place)));
+                        true
+                    }
+                    Some(figcraft_text::ColorInk::Layers(layers)) => {
+                        let built = layers.iter().map(|layer| (g.layer_path(layer.gid), layer.rgba));
+                        match layer_ink_within(built, &mut layer_elements, MAX_TEXT_COLOR_ELEMENTS) {
+                            Some(kept) => {
+                                ink.extend(kept.into_iter().map(|(path, rgba)| (g.style, Ink::Layer(path, rgba))));
+                                true
+                            }
+                            None => false,
                         }
                     }
-                    // No ink, or past the layer budget: the glyph's own outline in the run's fills.
-                    _ => by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied()),
+                    None => false,
+                };
+                // No ink, or past the element budget: the glyph's own outline in the run's fills.
+                if !painted {
+                    by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
                 }
             }
             for d in &layout.decorations {

@@ -801,3 +801,47 @@ fn export_display_p3_roundtrips_icc_through_decode() {
         assert!(px.red() >= 250 && px.green() <= 5 && px.blue() <= 5, "{format:?}: {px:?}");
     }
 }
+
+/// A COLR layer outline of `n` elements: a move and `n - 1` lines.
+fn layer_of(n: usize) -> (figcraft_geom::BezPath, [u8; 4]) {
+    let mut p = figcraft_geom::BezPath::new();
+    p.move_to((0.0, 0.0));
+    for i in 1..n {
+        p.line_to((i as f64, 1.0));
+    }
+    (p, [1, 2, 3, 255])
+}
+
+#[test]
+fn a_glyph_whose_layers_fit_the_element_budget_is_kept_and_counted() {
+    let mut used = 4;
+    let kept = crate::draw::layer_ink_within([layer_of(3), layer_of(3)], &mut used, 10).expect("10 elements fit a budget of 10");
+    assert_eq!(kept.len(), 2);
+    assert_eq!(used, 10);
+}
+
+#[test]
+fn a_glyph_one_element_past_the_budget_is_refused_and_leaves_the_count() {
+    let mut used = 4;
+    assert!(crate::draw::layer_ink_within([layer_of(3), layer_of(4)], &mut used, 10).is_none());
+    assert_eq!(used, 4);
+}
+
+#[test]
+fn color_layers_past_the_budget_are_not_built() {
+    let mut used = 0;
+    let mut built = 0;
+    let layers = (0..256).map(|_| {
+        built += 1;
+        layer_of(5)
+    });
+    assert!(crate::draw::layer_ink_within(layers, &mut used, 12).is_none());
+    assert_eq!(built, 3, "stops at the first layer that doesn't fit");
+}
+
+#[test]
+fn a_glyph_without_color_layers_costs_nothing() {
+    let mut used = 7;
+    assert_eq!(crate::draw::layer_ink_within([], &mut used, 7).map(|k| k.len()), Some(0));
+    assert_eq!(used, 7);
+}
