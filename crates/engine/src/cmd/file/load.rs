@@ -510,8 +510,8 @@ fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result
             link_instances(&mut imported.doc, true);
             crate::board::settle_imported(&mut imported.doc);
             installed_fonts_first();
-            optical_size_follows_text_size(&mut imported.doc);
             crate::cmd::styles::settle_instance_bindings_on_load(&mut imported.doc);
+            optical_size_follows_text_size(&mut imported.doc);
             (figcraft_format::Loaded { issues: imported.warnings, ..imported.doc.into() }, imported.retryable)
         },
     ))

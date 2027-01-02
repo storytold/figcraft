@@ -1651,15 +1651,11 @@ pub(crate) fn settle_instance_bindings_on_load(doc: &mut Document) {
             _ => saved,
         };
         let (w, h) = (size("width", n.width), size("height", n.height));
-        if (w, h) == (n.width, n.height) {
-            continue;
-        }
-        if [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill) {
+        // The file has neither side for this mode, also when the bound one is the main's.
+        if n.bound.keys().any(|f| is_size(f)) && [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill) {
             filled.extend(n.parent);
         }
-        if let Some(n) = doc.node_mut(id) {
-            (n.width, n.height) = (w, h);
-        }
+        figcraft_layout::set_size(doc, id, w, h);
     }
     for frame in filled {
         figcraft_layout::layout_frame(doc, frame, &crate::measure::TextMeasure);

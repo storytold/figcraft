@@ -104,17 +104,27 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     make(&mut s, "shape.rectangle", rect(image, "Photo"));
     let badge = make(&mut s, "shape.rectangle", rect(card, "Badge"));
     let caption = make(&mut s, "shape.rectangle", rect(image, "Caption"));
-    s.execute("layout.add", &json!({"ids": [image]})).unwrap();
-    s.execute("node.set", &json!({"id": image, "props": {"layout": "vertical", "sizingH": "fixed"}})).unwrap();
-    s.execute("node.set", &json!({"id": caption, "props": {"sizingH": "fill"}})).unwrap();
+    let strip = make(&mut s, "frame.create", json!({"x": 0, "y": 40, "width": 600, "height": 20, "parent": card, "name": "Strip"}));
+    let bar = make(&mut s, "shape.rectangle", rect(strip, "Bar"));
+    let wave = make(&mut s, "vector.create", json!({"path": "M0 0 L600 0 L300 20 Z", "parent": card, "props": {"name": "Wave"}}));
+    for id in [image, strip] {
+        s.execute("layout.add", &json!({"ids": [id]})).unwrap();
+        s.execute("node.set", &json!({"id": id, "props": {"layout": "vertical", "sizingH": "fixed"}})).unwrap();
+    }
+    for id in [caption, bar] {
+        s.execute("node.set", &json!({"id": id, "props": {"sizingH": "fill"}})).unwrap();
+    }
     let card = make(&mut s, "component.create", json!({"ids": [card]}));
     s.execute("variable.createCollection", &json!({"name": "Screen", "modes": ["Desktop", "Mobile"]})).unwrap();
-    for (name, kind, desktop, mobile) in [("width", "number", json!(600), json!(300)), ("badge", "boolean", json!(true), json!(false))] {
+    for (name, kind, desktop, mobile) in
+        [("width", "number", json!(600), json!(300)), ("same", "number", json!(20), json!(20)), ("badge", "boolean", json!(true), json!(false))]
+    {
         let values = json!({"Desktop": desktop, "Mobile": mobile});
         s.execute("variable.create", &json!({"collection": "Screen", "name": name, "type": kind, "values": values})).unwrap();
     }
-    s.execute("variable.bind", &json!({"ids": [image], "field": "width", "variable": "width"})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [image, strip, wave], "field": "width", "variable": "width"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [caption], "field": "height", "variable": "width"})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [bar], "field": "height", "variable": "same"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [badge], "field": "visible", "variable": "badge"})).unwrap();
     for (name, y) in [("Desktop", 200), ("Phone", 500)] {
         let frame = make(&mut s, "frame.create", json!({"x": 0, "y": y, "width": 700, "height": 200, "name": name}));
@@ -142,6 +152,11 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     let caption = find(&doc, "Phone", "Caption");
     assert!(caption.height < find(&doc, "Desktop", "Caption").height);
     assert_eq!(caption.width, narrow.width);
+    assert_eq!(find(&doc, "Phone", "Bar").width, narrow.width, "also when its height is the same in both modes");
+    let wave = find(&doc, "Phone", "Wave");
+    let NodeKind::Vector { network } = &wave.kind else { panic!("{:?}", wave.kind) };
+    let right = network.vertices.iter().map(|v| v.x).fold(0.0, f64::max);
+    assert!((right - wave.width).abs() < 0.5, "the outline ends at {right}, its box at {}", wave.width);
     let hidden = find(&doc, "Phone", "Badge");
     assert!(find(&doc, "Desktop", "Badge").visible && !hidden.visible);
     assert!(narrow.overrides.is_empty() && hidden.overrides.is_empty(), "a mode's value is no override");
