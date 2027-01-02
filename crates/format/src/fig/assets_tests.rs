@@ -678,6 +678,43 @@ fn variable_exports_preserve_multimode_alias_chains_and_flatten_partial_non_calc
     );
 }
 
+#[test]
+fn dtcg_export_omits_unstored_fallback_calc_failures_and_flattens_aliases() {
+    use VariableValue::{Alias, Number};
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut doc = Document::new("DTCG fallback");
+    doc.variables.collections.extend([
+        Collection {
+            id: "c-a".into(),
+            name: "A".into(),
+            modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
+            extends: None,
+        },
+        Collection { id: "c-b".into(), name: "B".into(), modes: vec![Mode { id: "default".into(), name: "Default".into() }], extends: None },
+    ]);
+    let div_by_divisor = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Literal { literal: 10.0 },
+        right: NumberOperand::Variable { variable: "divisor".into() },
+    };
+    doc.variables.variables.extend([
+        var("divisor", "divisor", "c-a", VariableType::Number, &[("light", Number(2.0)), ("dark", Number(0.0))]),
+        var("ratio", "ratio", "c-a", VariableType::Number, &[("light", div_by_divisor)]),
+        var("mid", "mid", "c-a", VariableType::Number, &[("light", Alias("ratio".into()))]),
+        var("alias", "alias", "c-b", VariableType::Number, &[("default", Alias("ratio".into()))]),
+        var("trans", "trans", "c-b", VariableType::Number, &[("default", Alias("mid".into()))]),
+    ]);
+    let vars = &doc.variables;
+    let colls = [vars.collection("A").unwrap(), vars.collection("B").unwrap()];
+    let (tokens, _) = crate::dtcg::export(vars, &colls, doc.color_profile, Some("Dark"), &|_| true);
+    assert!(tokens["A"].get("ratio").is_none(), "{tokens}");
+    assert!(tokens["A"].get("mid").is_none(), "{tokens}");
+    assert_eq!(tokens["B"]["alias"]["$value"], json!(5.0));
+    assert_eq!(tokens["B"]["trans"]["$value"], json!(5.0));
+    assert!(!tokens.to_string().contains("{A."), "no dangling alias: {tokens}");
+}
+
 /// A style of each kind linked from a layer, and one that nothing uses.
 fn styled() -> Document {
     let mut doc = Document::new("Styled");

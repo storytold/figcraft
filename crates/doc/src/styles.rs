@@ -716,26 +716,7 @@ impl<'v> Flattener<'v> {
             return fl;
         }
 
-        // Pass 0: flatten calculations and out-of-scope aliases on stored modes only.
-        for &orig in &active {
-            for (m_id, raw) in &orig.values {
-                let replacement = match raw {
-                    VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
-                        Some(vars.flattened(orig, m_id, raw))
-                    }
-                    VariableValue::Alias(target) if fl.is_out_of_scope(target) => {
-                        Some(vars.resolve(&orig.id, &BTreeMap::from([(orig.collection.clone(), m_id.clone())])))
-                    }
-                    _ => None,
-                };
-                if let Some(out) = replacement {
-                    if out.is_none() {
-                        fl.dropped_modes.insert(orig.id.as_str());
-                    }
-                    fl.overrides.insert((orig.id.as_str(), m_id.as_str()), out);
-                }
-            }
-        }
+        fl.flatten_pass0(&active);
 
         // Topological post-order over in-scope alias edges (targets before readers) so flattening
         // decisions do not depend on `vars.variables` declaration order.
@@ -802,6 +783,7 @@ impl<'v> Flattener<'v> {
                         mismatched.insert(target.as_str());
                     }
                 }
+                changed |= fl.check_fallback_modes(var, &active_map, &mut mismatched);
                 if !mismatched.is_empty() {
                     for &(m_id, target) in &aliases {
                         if mismatched.contains(target) && !flatten_modes.contains(&m_id) {
@@ -825,6 +807,89 @@ impl<'v> Flattener<'v> {
             }
         }
         fl
+    }
+
+    /// Pass 0: flatten calculations and out-of-scope aliases on stored modes, and mark
+    /// variables whose unstored fallback mode fails a calculation or out-of-scope alias.
+    fn flatten_pass0(&mut self, active: &[&'v Variable]) {
+        let vars = self.vars;
+        let eval = |orig: &'v Variable, m_id: &str, raw: &VariableValue, scope: Option<&BTreeSet<&'v str>>| {
+            let is_out = |target: &str| scope.is_some_and(|cols| vars.get_by_id(target).is_none_or(|t| !cols.contains(t.collection.as_str())));
+            match raw {
+                VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
+                    Some(vars.flattened(orig, m_id, raw))
+                }
+                VariableValue::Alias(target) if is_out(target) => {
+                    Some(vars.resolve(&orig.id, &BTreeMap::from([(orig.collection.clone(), m_id.to_string())])))
+                }
+                _ => None,
+            }
+        };
+        for &orig in active {
+            for (m_id, raw) in &orig.values {
+                if let Some(out) = eval(orig, m_id, raw, self.scope.as_ref()) {
+                    if out.is_none() {
+                        self.dropped_modes.insert(orig.id.as_str());
+                    }
+                    self.overrides.insert((orig.id.as_str(), m_id.as_str()), out);
+                }
+            }
+            if !self.dropped_modes.contains(orig.id.as_str())
+                && let Some(coll) = vars.collection_by_id(&orig.collection)
+            {
+                for m in &coll.modes {
+                    if orig.values.contains_key(&m.id) {
+                        continue;
+                    }
+                    let Some(raw) = orig.value_or_first(&m.id) else { continue };
+                    if matches!(eval(orig, &m.id, raw, self.scope.as_ref()), Some(None)) {
+                        self.dropped_modes.insert(orig.id.as_str());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inspect unstored fallback modes of `var` for dropped or mismatched alias targets without
+    /// inserting fallback entries into `overrides`. Returns true if `dropped_modes` grew.
+    fn check_fallback_modes(&mut self, var: &'v Variable, active_map: &BTreeMap<&'v str, &'v Variable>, mismatched: &mut BTreeSet<&'v str>) -> bool {
+        let only_plain_targets = var.values.values().all(|v| match v {
+            VariableValue::Alias(t) => !self.is_out_of_scope(t) && !active_map.contains_key(t.as_str()),
+            other => other.type_of().is_some(),
+        });
+        if only_plain_targets {
+            return false;
+        }
+        let Some(coll) = self.vars.collection_by_id(&var.collection) else { return false };
+        let mut changed = false;
+        for m in &coll.modes {
+            if var.values.contains_key(&m.id) {
+                continue;
+            }
+            let Some(VariableValue::Alias(target)) = var.value_or_first(&m.id) else { continue };
+            if self.is_out_of_scope(target) {
+                continue;
+            }
+            let already_mismatched =
+                mismatched.contains(target.as_str()) || self.mismatched_targets.get(var.id.as_str()).is_some_and(|s| s.contains(target.as_str()));
+            let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
+            if self.dropped_modes.contains(target.as_str()) || already_mismatched {
+                if !self.dropped_modes.contains(var.id.as_str()) && self.vars.resolve(&var.id, &modes).is_none() {
+                    self.dropped_modes.insert(var.id.as_str());
+                    changed = true;
+                }
+            } else {
+                let want = self.vars.resolve(&var.id, &modes);
+                if self.resolve_exported(&var.id, &modes) != want {
+                    mismatched.insert(target.as_str());
+                    if want.is_none() && self.dropped_modes.insert(var.id.as_str()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn in_scope(&self, coll: &str) -> bool {

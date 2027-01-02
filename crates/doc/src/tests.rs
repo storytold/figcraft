@@ -1463,7 +1463,7 @@ fn number_calculations_follow_modes_aliases_and_composition() {
     assert_eq!(v.resolve("loop1", &Default::default()), None);
 
     // Sparse document with many modes and plain strings must not expand missing modes in Flattener.
-    let sparse = Variables {
+    let mut sparse = Variables {
         collections: vec![Collection {
             id: "c-sparse".into(),
             name: "Sparse".into(),
@@ -1486,6 +1486,77 @@ fn number_calculations_follow_modes_aliases_and_composition() {
             })
             .collect(),
     };
+    sparse.variables.push(Variable {
+        id: "s-alias".into(),
+        name: "s-alias".into(),
+        collection: "c-sparse".into(),
+        kind: VariableType::String,
+        values: BTreeMap::from([("m-0".into(), VariableValue::Alias("s-0".into()))]),
+        description: String::new(),
+        scopes: None,
+        hidden_from_publishing: false,
+        code_syntax: BTreeMap::new(),
+        extends: None,
+        overrides: Default::default(),
+    });
     let sparse_fl = sparse.flattener();
-    assert_eq!(sparse_fl.override_count(), 0, "sparse plain variables must not materialize fallback modes");
+    assert_eq!(sparse_fl.override_count(), 0, "sparse plain variables and plain aliases must not materialize fallback modes");
+}
+
+#[test]
+fn flattener_checks_unstored_fallback_modes_for_calcs_and_aliases() {
+    let mk_var = |id: &str, coll: &str, values: &[(&str, VariableValue)]| Variable {
+        id: id.into(),
+        name: id.into(),
+        collection: coll.into(),
+        kind: VariableType::Number,
+        values: values.iter().map(|(m, v)| ((*m).into(), v.clone())).collect(),
+        description: String::new(),
+        scopes: None,
+        hidden_from_publishing: false,
+        extends: None,
+        overrides: Default::default(),
+        code_syntax: Default::default(),
+    };
+    let div_by_divisor = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Literal { literal: 10.0 },
+        right: NumberOperand::Variable { variable: "divisor".into() },
+    };
+    let v = Variables {
+        collections: vec![
+            Collection {
+                id: "A".into(),
+                name: "A".into(),
+                modes: vec![Mode { id: "Light".into(), name: "Light".into() }, Mode { id: "Dark".into(), name: "Dark".into() }],
+                extends: None,
+            },
+            Collection { id: "B".into(), name: "B".into(), modes: vec![Mode { id: "Default".into(), name: "Default".into() }], extends: None },
+            Collection { id: "C".into(), name: "C".into(), modes: vec![Mode { id: "One".into(), name: "One".into() }], extends: None },
+        ],
+        variables: vec![
+            // Declare readers before targets to exercise topological ordering.
+            mk_var("direct_alias", "B", &[("Default", VariableValue::Alias("ratio".into()))]),
+            mk_var("trans_alias", "B", &[("Default", VariableValue::Alias("mid_alias".into()))]),
+            mk_var("consumer_alias", "B", &[("Default", VariableValue::Alias("consumer".into()))]),
+            mk_var("divisor", "A", &[("Light", VariableValue::Number(2.0)), ("Dark", VariableValue::Number(0.0))]),
+            mk_var("ratio", "A", &[("Light", div_by_divisor.clone())]),
+            mk_var("mid_alias", "A", &[("Light", VariableValue::Alias("ratio".into()))]),
+            mk_var("c_calc", "C", &[("One", div_by_divisor)]),
+            mk_var("consumer", "A", &[("Light", VariableValue::Alias("c_calc".into()))]),
+        ],
+    };
+
+    let fl = v.flattener();
+    for id in ["direct_alias", "trans_alias", "consumer_alias"] {
+        let var = v.get_by_id(id).unwrap();
+        let raw = var.value_or_first("Default").unwrap();
+        assert_eq!(fl.value(var, "Default", raw), Some(VariableValue::Number(5.0)), "{id}");
+    }
+    for id in ["ratio", "mid_alias", "consumer"] {
+        let var = v.get_by_id(id).unwrap();
+        let fallback = var.value_or_first("Dark").unwrap();
+        assert_eq!(fl.value(var, "Light", &var.values["Light"]), Some(VariableValue::Number(5.0)), "{id} in Light");
+        assert_eq!(fl.value(var, "Dark", fallback), None, "{id} in Dark");
+    }
 }

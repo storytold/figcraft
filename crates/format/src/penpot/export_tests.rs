@@ -730,6 +730,46 @@ fn number_calculations_are_written_as_the_number_they_show() {
 }
 
 #[test]
+fn unstored_fallback_mode_calc_failures_are_omitted_and_flattened_in_penpot() {
+    use figcraft_doc::{Collection, Mode, NumberCalcOp, NumberOperand, VariableType, VariableValue};
+
+    let mut doc = Document::new("Penpot fallback");
+    doc.variables.collections.extend([
+        Collection {
+            id: "c1".into(),
+            name: "Radius".into(),
+            modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
+            extends: None,
+        },
+        Collection { id: "c2".into(), name: "Consumer".into(), modes: vec![Mode { id: "default".into(), name: "Default".into() }], extends: None },
+    ]);
+    let div_by_divisor = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Literal { literal: 10.0 },
+        right: NumberOperand::Variable { variable: "divisor".into() },
+    };
+    doc.variables.variables.extend([
+        variable(
+            "divisor",
+            "radius/divisor",
+            "c1",
+            VariableType::Number,
+            &[("light", VariableValue::Number(2.0)), ("dark", VariableValue::Number(0.0))],
+        ),
+        variable("ratio", "radius/ratio", "c1", VariableType::Number, &[("light", div_by_divisor)]),
+        variable("consumer_ratio", "consumer/ratio", "c2", VariableType::Number, &[("default", VariableValue::Alias("ratio".into()))]),
+    ]);
+
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    let tokens = tokens(&bytes);
+    assert_eq!(tokens["Radius/Light"]["radius"]["ratio"]["$value"], "5");
+    assert!(tokens["Radius/Dark"]["radius"].get("ratio").is_none(), "{tokens}");
+    assert_eq!(tokens["Consumer"]["consumer"]["ratio"]["$value"], "5");
+    assert!(!tokens.to_string().contains("{radius.ratio}"), "no dangling reference: {tokens}");
+}
+
+#[test]
 fn imported_penpot_tokens_are_written_back_verbatim() {
     let mut doc = Document::new("Kept tokens");
     let p = page(&doc);
