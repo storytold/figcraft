@@ -128,7 +128,7 @@ be open to the public: [server.md](server.md#running-a-public-server)). See [ser
 
 ## Subcommands
 
-### `info <file> [--json]`
+### `info <file> [--json] [--fidelity]`
 
 Pages, node counts, top-level frames (id, type, name, size), style/variable/image counts. Repairs
 of a damaged file and import warnings go to stderr as `note:` lines (`notes` with `--json`). Fonts the
@@ -167,6 +167,18 @@ page 1 "Screens": 380 nodes, 4 top-level
   2 FRAME "Home" 393.0×852.0
   …
 ```
+
+Use `figcraft-cli info app.figcraft --fidelity` to preview a .fig export before writing it.
+This replaces the normal summary with a report. It exports the loaded design in memory, opens
+the result and compares the same counts as `diff`. No destination or write access is needed.
+Exit status 1 means a count changed, the source or reopened file had loader notes, the writer
+reported a warning, or the operation failed. Equal counts cannot detect all property changes
+or visual differences. The comparison starts with the loaded document and cannot recover
+content lost while reading the source.
+
+With `--json`, `before` and `reopened` hold the counts. Each entry in `changed` gives the original
+count `a` and the new count `b`. Check `sourceNotes`, `exportWarnings` and `reopenNotes` even if
+`changed` is empty. Any notes, warnings or differences set `needsReview` to true.
 
 ### `diff <a> <b> [--json]`
 
