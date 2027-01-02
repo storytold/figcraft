@@ -124,3 +124,49 @@ fn raster_skips_a_pattern_source_that_is_already_active() {
     assert_eq!(crate::pattern::nested_source(page.0, red), Some(true));
     assert_eq!(crate::pattern::nested_source(source.0, red), Some(false));
 }
+
+/// A 100 × 100 frame on `parent` with a 10 × 10 square of `colour` in its corner.
+fn tile(d: &mut Document, parent: NodeId, colour: &str) -> NodeId {
+    let f = d.create(parent, NodeKind::Frame, "Tile", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(f).unwrap().fills.clear();
+    let sq = d.create(f, NodeKind::Rectangle, "Square", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(sq).unwrap().fills = vec![Paint::solid(Color::from_hex(colour).unwrap())];
+    f
+}
+
+/// A child of `frame`, in its lower right part, filled with a pattern of `source`.
+fn fill_child_with(d: &mut Document, frame: NodeId, source: NodeId) {
+    let c = d.create(frame, NodeKind::Frame, "Child", 40.0, 40.0, 60.0, 60.0).unwrap();
+    d.get_mut(c).unwrap().fills = vec![pattern_of(source)];
+}
+
+fn colour_at(pix: &Pixmap, x: u32, y: u32) -> (u8, u8, u8) {
+    let p = pix.pixel(x, y).unwrap();
+    (p.red(), p.green(), p.blue())
+}
+
+#[test]
+fn a_child_filled_with_its_own_parent_draws_the_parent_once() {
+    let mut d = Document::new("cycle");
+    let page = d.first_page().unwrap();
+    let f = tile(&mut d, page, "FF0000");
+    fill_child_with(&mut d, f, f);
+    let pix = render(&d, page);
+    assert_eq!(colour_at(&pix, 45, 45), (255, 0, 0), "the parent's square, drawn in the child once");
+    assert_ne!(colour_at(&pix, 85, 85), (255, 0, 0), "not again inside that copy");
+}
+
+#[test]
+fn a_pattern_whose_source_holds_another_pattern_draws_both() {
+    let mut d = Document::new("distinct");
+    let page = d.first_page().unwrap();
+    let sources = d.add_page("Sources");
+    let blue = tile(&mut d, sources, "0000FF");
+    let red = tile(&mut d, sources, "FF0000");
+    fill_child_with(&mut d, red, blue);
+    let top = tile(&mut d, page, "00FF00");
+    fill_child_with(&mut d, top, red);
+    let pix = render(&d, page);
+    assert_eq!(colour_at(&pix, 45, 45), (255, 0, 0), "the first pattern's source");
+    assert_eq!(colour_at(&pix, 85, 85), (0, 0, 255), "the pattern inside it");
+}

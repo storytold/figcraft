@@ -229,8 +229,9 @@ fn fold_keys(operands: &[(BezPath, BoolOp)]) -> Vec<u64> {
         .collect()
 }
 
-/// Most path elements the prefixes of one fold may hold together while it runs.
-const MAX_RETAINED_PREFIX_ELEMENTS: usize = 4_000_000;
+/// Most path elements the prefixes of one fold may hold together while it runs: about 56 MB, far
+/// above a real design's fold and well below what [`FoldBudget`] alone lets a cold fold keep.
+const MAX_RETAINED_PREFIX_ELEMENTS: usize = 1_000_000;
 
 /// The fold of two or more `operands` from the longest cached prefix (`keys`: [`fold_keys`]); the
 /// steps it computes count against one [`FoldBudget`].
@@ -295,4 +296,15 @@ fn a_fold_past_the_prefix_allowance_keeps_only_its_result() {
     // Only the result was kept: a new top operand recombines from the bottom.
     operands[4].0 = figcraft_geom::Rect::new(400.0, 0.0, 407.5, 7.0).to_path(0.1);
     assert_eq!(steps(&operands).0, 4, "no intermediate prefix was kept");
+    // The same fold with the normal allowance, on operands of its own (a different row, so no
+    // cache entry is shared), comes out the same size.
+    let row: Vec<(BezPath, BoolOp)> = (0..5)
+        .map(|i| (square(i), BoolOp::Union))
+        .map(|(mut p, op)| {
+            p.apply_affine(figcraft_geom::kurbo::Affine::translate((0.0, 50.0)));
+            (p, op)
+        })
+        .collect();
+    let normal = fold_from_cache_retaining(&row, &fold_keys(&row), MAX_RETAINED_PREFIX_ELEMENTS).unwrap();
+    assert!((normal.area().abs() - area).abs() < 1e-3, "{}", normal.area());
 }
