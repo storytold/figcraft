@@ -5,6 +5,7 @@ use figcraft_engine::Session;
 use serde_json::json;
 
 use crate::dev_compare::CompareView;
+use crate::dev_mode::annotated;
 use crate::present_tests::{Ui, id};
 
 #[test]
@@ -620,4 +621,120 @@ fn dev_mode_publishes_no_library() {
     u.frame(vec![]);
     assert!(u.app.session.doc().unwrap().published.is_none(), "Publish in Dev Mode publishes nothing");
     assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")));
+}
+
+/// Scrolls and zooms the canvas, with the mouse and from the View menu.
+fn look_around(u: &mut Ui) {
+    use egui::Event;
+    let (at, view) = (u.app.canvas.rect.center(), u.app.session.ds().unwrap().view.clone());
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, 40.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    u.frame(vec![Event::PointerMoved(at), wheel]);
+    u.frame(vec![Event::Zoom(1.5)]);
+    u.run("view.zoomIn", json!({}));
+    u.frame(vec![]);
+    let now = &u.app.session.ds().unwrap().view;
+    assert!(now.cy != view.cy && now.zoom != view.zoom, "the view moved and zoomed");
+}
+
+/// Looking around makes a new revision of the file's state but no new document: the measurements,
+/// found by walking all the page's layers, are kept. Every change to the document finds them again:
+/// a gesture still under way, another person's edit in a live session, and another page shown.
+#[test]
+fn the_canvas_looks_for_measurements_again_only_when_the_document_changes() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    s.execute("devMode.addMeasurement", &json!({"from": a, "to": b})).unwrap();
+    let mut peer = crate::live_tests::share_with_peer(&mut s);
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.frame(vec![]);
+    let labels = |u: &Ui| crate::dev_mode::saved_lines(&u.app).filter_map(|g| g.label.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(&u), ["20"]);
+
+    // Emptied, the list stays empty while only the view changes: the page isn't walked again.
+    u.app.ui.dev.measured.clear();
+    look_around(&mut u);
+    assert!(u.app.ui.dev.measured.is_empty());
+
+    // Each step of a gesture is a document of its own, and so is what it goes back to.
+    u.app.session.begin_interaction("Move").unwrap();
+    for (y, gap) in [(100.0, "30"), (110.0, "40")] {
+        let to = figcraft_geom::Affine::translate((20.0, y));
+        u.app
+            .session
+            .preview(|doc, _| {
+                doc.get_mut(b)?.transform = to;
+                Ok(())
+            })
+            .unwrap();
+        u.frame(vec![]);
+        assert_eq!(labels(&u), [gap]);
+    }
+    u.app.session.cancel_interaction().unwrap();
+    u.frame(vec![]);
+    assert_eq!(labels(&u), ["20"], "the gesture was cancelled");
+
+    // The other person moves the layer.
+    peer.live_poll();
+    peer.execute("node.set", &json!({"id": b, "props": {"y": 120}})).unwrap();
+    peer.live_poll();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(labels(&u), ["50"], "it follows an edit made elsewhere");
+
+    u.run("page.add", json!({}));
+    u.frame(vec![]);
+    assert!(labels(&u).is_empty(), "the new page has none");
+}
+
+/// With no layer selected the Inspect tab lists the frames with a handoff status, found by walking
+/// every page, and the canvas shows the page's annotations: looking around keeps both, and every
+/// change to them shows at once.
+#[test]
+fn looking_around_keeps_the_ready_list_and_the_annotations_and_every_change_shows() {
+    let (mut u, f, g) = changed_completed_frame(false);
+    assert!(u.app.session.selection().is_empty());
+    // The changed ones, whatever their status.
+    u.app.ui.dev.filter = 1;
+    u.frame(vec![]);
+    let ready = |u: &Ui| u.app.ui.dev.ready.iter().map(|i| (i.id, i.name.clone())).collect::<Vec<_>>();
+    let (login, signup) = ((f, "Login".to_string()), (g, "Signup".to_string()));
+    assert_eq!(ready(&u), [login.clone(), signup.clone()]);
+    u.run("annotation.add", json!({"id": f, "label": "Check the contrast"}));
+    assert_eq!(*annotated(&mut u.app), [f]);
+    assert!(painted(&mut u).contains("Check the contrast"));
+
+    // Emptied, both stay empty while only the view changes.
+    u.app.ui.dev.ready.clear();
+    annotated(&mut u.app).clear();
+    look_around(&mut u);
+    assert!(u.app.ui.dev.ready.is_empty() && annotated(&mut u.app).is_empty());
+
+    u.run("annotation.add", json!({"id": g, "label": "Then this"}));
+    assert_eq!(*annotated(&mut u.app), [f, g]);
+    assert_eq!(ready(&u), [login.clone(), signup]);
+    u.run("annotation.remove", json!({"id": f}));
+    assert_eq!(*annotated(&mut u.app), [g]);
+    u.run("edit.undo", json!({}));
+    assert_eq!(*annotated(&mut u.app), [f, g]);
+
+    u.run("node.set", json!({"id": g, "props": {"devStatus": "none"}}));
+    assert_eq!(ready(&u), [login]);
+    u.run("node.set", json!({"id": f, "props": {"name": "Sign in"}}));
+    assert_eq!(ready(&u), [(f, "Sign in".to_string())]);
+    u.app.ui.dev.filter = 0;
+    u.frame(vec![]);
+    assert!(ready(&u).is_empty(), "completed, not ready for dev");
+
+    u.run("page.add", json!({}));
+    assert!(annotated(&mut u.app).is_empty(), "the new page has none");
 }

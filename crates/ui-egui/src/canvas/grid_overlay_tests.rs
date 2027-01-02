@@ -3,12 +3,15 @@
 //! grid hides them, and a frame that clips its content cuts its nested frames' grids to its
 //! outline, rounded corners included.
 
+use std::sync::Arc;
+
 use egui::{Color32, Context, LayerId, Pos2, Rect, Shape, pos2, vec2};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
+use figcraft_engine::tools::{PointerEvent, PointerKind};
 use serde_json::{Value, json};
 
-use super::overlays::overlays;
+use super::overlays::{grid_frames, grid_layers, outlined_layers, overlays};
 use super::selection_cache_tests::drawn;
 use crate::theme::{Tokens, set_canvas_page};
 use crate::{FigApp, NoServices};
@@ -382,4 +385,148 @@ fn a_concave_outline_cuts_a_line_into_the_parts_inside_it() {
     let area_of = |p: &Vec<Point>| (0..p.len()).map(|i| p[i].to_vec2().cross(p[(i + 1) % p.len()].to_vec2())).sum::<f64>().abs() / 2.0;
     let covered: f64 = parts.iter().map(area_of).sum();
     assert!((covered - 100.0).abs() < 1e-6, "two 5 × 10 parts: {covered}");
+}
+
+/// Every point the overlays draw, as if nothing were kept from an earlier frame.
+fn drawn_afresh(app: &FigApp) -> Vec<Vec<Pos2>> {
+    let ctx = Context::default();
+    set_canvas_page(&ctx, Color32::WHITE);
+    drawn_points(app, &ctx)
+}
+
+/// The layers found to draw grids and outlines for, as the overlays have them.
+fn found(app: &FigApp, ctx: &Context) -> [Arc<[NodeId]>; 2] {
+    let ds = app.session.ds().unwrap();
+    let boards = super::rulers::boards(&ds.doc, ds.page);
+    [grid_layers(ctx, ds, &ds.doc, &boards), outlined_layers(ctx, ds, &ds.doc)]
+}
+
+/// What [`found`] is to be: what looking at every layer of the page shown now finds.
+fn walked(app: &FigApp) -> [Arc<[NodeId]>; 2] {
+    let ds = app.session.ds().unwrap();
+    let outlined = |id: &NodeId| ds.doc.node(*id).is_some_and(|n| n.visible && (n.is_mask || n.kind.is_frame_like()));
+    [grid_frames(&ds.doc, &super::rulers::boards(&ds.doc, ds.page)).into(), ds.doc.subtree(ds.page).into_iter().filter(outlined).collect()]
+}
+
+/// A frame with grids inside another, a plain layer beside it on the page (selected), and every
+/// outline of the View menu on.
+fn with_grids() -> (FigApp, Context, [NodeId; 3]) {
+    let mut s = Session::new();
+    let outer = frame_at(&mut s, None, 0, 0);
+    let inner = frame_at(&mut s, Some(outer), 10, 10);
+    s.execute("grid.add", &json!({"ids": [inner]})).unwrap();
+    let loose = id(s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap());
+    s.execute("select.set", &json!({"ids": [loose]})).unwrap();
+    let (mut app, ctx) = app(s);
+    let view = &mut app.session.ds_mut().unwrap().view;
+    (view.mask_outlines, view.frame_outlines, view.show_slices) = (true, true, true);
+    (app, ctx, [outer, inner, loose])
+}
+
+#[test]
+fn moving_the_view_or_a_layer_does_not_look_for_grids_and_outlines_again() {
+    let (mut app, ctx, [_, inner, loose]) = with_grids();
+    let first = found(&app, &ctx);
+    assert_eq!(*first[0], [inner]);
+    let kept = |app: &FigApp| found(app, &ctx).iter().zip(&first).all(|(a, b)| Arc::ptr_eq(a, b));
+    app.session.execute("view.zoomIn", &json!({})).unwrap();
+    app.session.ds_mut().unwrap().view.cx += 40.0;
+    app.session.ds_mut().unwrap().revision += 1;
+    assert!(kept(&app), "the view moved");
+    let start = app.session.doc().unwrap().clone();
+    let ev = |kind, x, y| PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    app.session.pointer(&ev(PointerKind::Down, 325.0, 25.0)).unwrap();
+    for x in [345.0, 365.0] {
+        app.session.pointer(&ev(PointerKind::Move, x, 65.0)).unwrap();
+        assert!(kept(&app), "a drag that only moves a layer");
+        assert_eq!(drawn_points(&app, &ctx), drawn_afresh(&app));
+    }
+    assert_ne!(app.session.doc().unwrap().node(loose), start.node(loose), "the drag moved it");
+}
+
+#[test]
+fn every_change_to_what_has_grids_and_outlines_shows_at_once() {
+    type Change = Box<dyn Fn(&mut FigApp)>;
+    let (mut app, ctx, [outer, inner, loose]) = with_grids();
+    let run = |id: &'static str, params: Value| -> Change {
+        Box::new(move |app: &mut FigApp| {
+            app.session.execute(id, &params).unwrap();
+        })
+    };
+    // During a gesture, made on the document as the gesture began.
+    let preview = |f: fn(&mut figcraft_doc::Document, [NodeId; 3])| -> Change {
+        Box::new(move |app: &mut FigApp| {
+            app.session.begin_interaction("test").unwrap();
+            app.session
+                .preview(|doc, _| {
+                    f(doc, [outer, inner, loose]);
+                    Ok(())
+                })
+                .unwrap();
+        })
+    };
+    let changes: Vec<(&str, Change)> = vec![
+        ("a hidden container", run("node.set", json!({"id": outer, "props": {"visible": false}}))),
+        ("undo", run("edit.undo", json!({}))),
+        ("a grid added", run("grid.add", json!({"ids": [outer]}))),
+        ("a grid changed", run("node.set", json!({"id": outer, "props": {"grids": [{"kind": "columns", "count": 3}]}}))),
+        ("the last grid removed", run("node.set", json!({"id": outer, "props": {"grids": []}}))),
+        ("a layer added", run("frame.create", json!({"x": 200, "y": 0, "width": 40, "height": 40, "parent": outer}))),
+        ("a mask", run("node.set", json!({"id": loose, "props": {"isMask": true}}))),
+        ("the focus view", run("dev.focus", json!({"id": outer}))),
+        ("the focus view left", run("dev.unfocus", json!({}))),
+        ("hiding in a gesture", preview(|doc, [outer, ..]| doc.node_mut(outer).unwrap().visible = false)),
+        ("removing in a gesture", preview(|doc, [_, inner, _]| doc.remove(inner).unwrap())),
+        ("reparenting in a gesture", preview(|doc, [_, inner, loose]| doc.reparent(inner, doc.node(loose).unwrap().parent.unwrap(), None).unwrap())),
+        ("grids taken off in a gesture", preview(|doc, [_, inner, _]| doc.node_mut(inner).unwrap().grids.clear())),
+        ("a mask taken off in a gesture", preview(|doc, [.., loose]| doc.node_mut(loose).unwrap().is_mask = false)),
+        ("the gesture cancelled", Box::new(|app: &mut FigApp| app.session.cancel_interaction().unwrap())),
+        ("a layer selected", run("select.set", json!({"ids": [inner]}))),
+        ("a layer deleted", run("edit.delete", json!({}))),
+        ("another page", run("page.add", json!({}))),
+    ];
+    let mut before = drawn_points(&app, &ctx);
+    for (what, change) in changes {
+        change(&mut app);
+        let after = drawn_points(&app, &ctx);
+        assert_eq!(after, drawn_afresh(&app), "{what}: as if nothing were kept");
+        assert_ne!(after, before, "{what} shows");
+        assert_eq!(found(&app, &ctx), walked(&app), "{what}: what a walk of the page finds");
+        before = after;
+    }
+}
+
+#[test]
+fn each_outline_of_the_view_menu_shows_as_soon_as_it_is_turned_on() {
+    let (mut app, ctx, [.., loose]) = with_grids();
+    app.session.execute("node.set", &json!({"id": loose, "props": {"isMask": true}})).unwrap();
+    app.session.execute("node.create", &json!({"type": "slice", "x": 400, "y": 0, "width": 50, "height": 50})).unwrap();
+    let show = |app: &mut FigApp, [masks, frames, slices]: [bool; 3]| {
+        let view = &mut app.session.ds_mut().unwrap().view;
+        (view.mask_outlines, view.frame_outlines, view.show_slices) = (masks, frames, slices);
+    };
+    show(&mut app, [false; 3]);
+    let mut before = drawn_points(&app, &ctx).len();
+    for on in [[true, false, false], [true, true, false], [true; 3]] {
+        show(&mut app, on);
+        let after = drawn_points(&app, &ctx);
+        assert_eq!(after, drawn_afresh(&app));
+        assert!(after.len() > before, "one more outlined: {on:?}");
+        before = after.len();
+    }
+}
+
+#[test]
+fn the_simplify_preview_draws_the_grids_of_the_document_it_shows() {
+    let (mut app, ctx, [_, inner, _]) = with_grids();
+    let plain = drawn_points(&app, &ctx);
+    let (base, selection) = (app.session.ds().unwrap().doc.clone(), app.session.selection());
+    let mut shown = (*base).clone();
+    shown.node_mut(inner).unwrap().grids.clear();
+    app.canvas.simplify = Some(super::SimplifyPreview { base, selection, amount: 1.0, shown: Arc::new(shown) });
+    let preview = drawn_points(&app, &ctx);
+    assert_ne!(preview, plain);
+    assert_eq!(preview, drawn_afresh(&app));
+    app.canvas.simplify = None;
+    assert_eq!(drawn_points(&app, &ctx), plain, "the file's own again");
 }

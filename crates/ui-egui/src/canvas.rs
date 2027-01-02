@@ -883,7 +883,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         }
     }
     drag_sprite::draw(app, &painter, ppp);
-    crate::dev_mode::refresh_measurements(app);
+    // Only the Inspect tab shows them: finding them walks the whole page.
+    if app.ui.right_tab == crate::RightTab::Inspect {
+        crate::dev_mode::refresh_measurements(app);
+    }
     app.session.tool.labels = overlays(app, &painter, &t);
     crate::frame_labels::rename_field(app, ui);
     // The zoom tool's area.
