@@ -98,7 +98,12 @@ tempfile = "3"
 # Paste reads the clipboard's public.png as is, keeping the screen density a screenshot records.
 # `NSEvent`: the modifier keys held as the app starts (Shift skips the last session, start_shift.rs).
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSEvent"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSKeyValueCoding", "NSValue"] }
+# Controllers for prototypes' key/gamepad triggers (src/gamepad.rs): links the GameController
+# framework and names its GCController class. Its typed getters are `unsafe`, which the workspace
+# forbids, so the buttons are read through key-value coding (objc2-foundation's `NSKeyValueCoding`,
+# `NSArray` and `NSValue` for NSNumber above).
+objc2-game-controller = { version = "0.3", default-features = false, features = ["std", "GCController"] }
 # Native macOS app menu (whose Quit (⌘Q) asks the app first via the guarded close path, issue
 # #857) and Window menu (so AppKit registers `windowsMenu` and Move & Resize window tiling).
 craft-menu = { workspace = true }
