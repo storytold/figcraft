@@ -388,6 +388,8 @@ mod branch_live_tests;
 #[cfg(test)]
 mod branch_tests;
 #[cfg(test)]
+mod branch_text_tests;
+#[cfg(test)]
 mod branch_versions_tests;
 #[cfg(test)]
 mod brush_tests;
