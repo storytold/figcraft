@@ -464,9 +464,10 @@ pub fn ensure_vector(doc: &mut Document, id: NodeId) -> Result<()> {
             r.winding = WindingRule::EvenOdd;
         }
     }
+    // A boolean's operands are in the outline now.
+    doc.remove_children(id)?;
     let node = doc.get_mut(id)?;
     node.kind = NodeKind::Vector { network: net.into() };
-    node.children.clear();
     if matches!(n.kind, NodeKind::Line) {
         node.stroke.align = StrokeAlign::Center;
     }
