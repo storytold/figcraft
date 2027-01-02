@@ -54,6 +54,8 @@ pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
 /// Largest image in a panel (its file's bytes).
 pub const MAX_PANEL_IMAGE_BYTES: usize = 256 * 1024;
 const MAX_CONTROLS: usize = 64;
+/// Keep an entire gallery within the same image budget as an ordinary panel.
+pub const MAX_PANEL_IMAGES: usize = MAX_CONTROLS;
 /// Longest text parameter value.
 const MAX_TEXT_VALUE: usize = 10_000;
 
@@ -678,6 +680,8 @@ impl Manifest {
     }
 }
 
+mod card_view;
+
 /// A panel a plugin shows while it runs (ABI v2): a title and controls drawn with FigCraft's own
 /// widgets. Fields hold values; a button press or a changed value calls the plugin back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -689,6 +693,9 @@ pub struct Panel {
     pub placement: Placement,
     #[serde(default)]
     pub controls: Vec<Param>,
+    /// Optional card layout. Hosts without it still show the ordinary buttons.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "card_view::deserialize")]
+    pub view: Option<Box<crate::widget::WidgetNode>>,
 }
 
 /// Where a plugin's panel shows: a floating window over the canvas, or docked in the left
@@ -717,6 +724,9 @@ impl Panel {
         }
         if let Some(dup) = first_duplicate(p.controls.iter().map(|c| c.name.as_str()).filter(|n| !n.is_empty())) {
             return Err(format!("panel: two controls are called `{dup}`"));
+        }
+        if let Some(view) = &mut p.view {
+            card_view::check(view, &p.controls).map_err(|e| format!("panel: {e}"))?;
         }
         Ok(p)
     }

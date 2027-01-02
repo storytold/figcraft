@@ -639,6 +639,81 @@ fn panel_images_show_named_or_fall_back_to_their_label() {
     assert!(err.to_string().contains("no control `logo`"), "{err}");
 }
 
+#[test]
+fn card_panels_wrap_and_activate_the_same_buttons_by_pointer_and_keyboard() {
+    use egui::accesskit::Role;
+    for placement in ["floating", "sidebar"] {
+        let names = ["Cedar", "Maple", "Pine"];
+        let spec = json!({
+            "placement":placement,
+            "controls":names.map(|name| json!({"type":"button","name":name})),
+            "view":{"type":"frame","layout":"horizontal","children":names.map(|name| json!({
+                "type":"frame","target":name,"width":140,"children":[
+                    {"type":"image","name":format!("{name} sample"),"data":png(40,20)},
+                    {"type":"text","text":"Insert swatch","color":"secondary"}
+                ]
+            }))}
+        });
+        let mut s = Session::new();
+        open_plugin(&mut s, "org.test.cards", 2, &module_showing(&spec));
+        let panel = s.execute("plugin.ui", &json!({"id":"org.test.cards"})).unwrap();
+        assert_eq!(panel["view"]["children"][1]["target"], "Maple");
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let [a, b, c] = names.map(|n| centre(&mut u, n, Role::Button));
+        if placement == "floating" {
+            assert!(a.x < b.x && b.y < c.y, "two columns then a new row: {a:?} {b:?} {c:?}");
+        } else {
+            assert!(a.y < b.y && b.y < c.y, "narrow sidebar stacks cards");
+        }
+        let before = layers(&u);
+        let sample = centre(&mut u, "Cedar sample", Role::Image);
+        u.button(sample, true);
+        u.button(sample, false);
+        assert_eq!(last_event(&u)["control"], "Cedar");
+        let key = |k, pressed| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for _ in 0..200 {
+            u.frame(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)]);
+            u.frame(vec![]);
+            if crate::a11y::focused_name(&u.ctx) == "Maple" {
+                break;
+            }
+        }
+        assert_eq!(crate::a11y::focused_name(&u.ctx), "Maple", "{placement}");
+        u.frame(vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)]);
+        assert_eq!(last_event(&u)["control"], "Maple");
+        assert_eq!(layers(&u), before + 2);
+    }
+}
+
+#[test]
+fn repainting_a_full_gallery_reuses_its_preview_textures() {
+    let pictures: Vec<_> = (1..=64).map(|w| json!({"type":"image","name":"Sample","data":png(w,4)})).collect();
+    let spec = json!({
+        "controls":[{"type":"button","name":"add"}],
+        "view":{"type":"frame","children":[{"type":"frame","target":"add","children":pictures}]}
+    });
+    let mut s = Session::new();
+    open_plugin(&mut s, "org.test.gallery", 2, &module_showing(&spec));
+    let mut u = Ui::new(s);
+    let textures = |u: &Ui| {
+        u.ctx
+            .tex_manager()
+            .read()
+            .allocated()
+            .filter(|(_, meta)| meta.name == "plugin-panel-image")
+            .map(|(id, _)| *id)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    u.frame(vec![]);
+    let first = textures(&u);
+    assert!(!first.is_empty());
+    u.frame(vec![]);
+    assert_eq!(textures(&u), first, "repainting an unchanged gallery should not upload any new textures");
+}
+
 /// A slider shows the value it is dragged to as it moves and calls the plugin back once, with
 /// that value, when let go.
 #[test]

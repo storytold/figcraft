@@ -17,6 +17,8 @@ use crate::cmd::{CommandSpec, find_command};
 use crate::params::{get, num, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
+pub use figcraft_plugin::manifest::MAX_PANEL_IMAGES;
+pub use figcraft_plugin::widget::{WidgetKind, WidgetLayout, WidgetNode};
 pub use figcraft_plugin::{Access, MANIFEST_FILE, Manifest, Panel, Param, ParamKind, Placement};
 
 /// What one plugin may keep in its settings (keys and JSON values, in bytes), and its longest key.
@@ -288,7 +290,11 @@ impl OpenPanel {
 
     fn describe(&self) -> Value {
         let p = &self.panel;
-        json!({"plugin": self.manifest.id, "command": self.command, "title": self.title(), "placement": p.placement, "controls": p.controls, "values": self.values})
+        let mut description = json!({"plugin": self.manifest.id, "command": self.command, "title": self.title(), "placement": p.placement, "controls": p.controls, "values": self.values});
+        if let Some(view) = &p.view {
+            description["view"] = json!(view);
+        }
+        description
     }
 }
 
