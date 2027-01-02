@@ -114,6 +114,15 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     let pin = make(&mut s, "shape.rectangle", json!({"x": 0, "y": 580, "width": 20, "height": 20, "parent": panel, "props": {"name": "Pin"}}));
     s.execute("node.set", &json!({"id": pin, "props": {"constraints": {"horizontal": "left", "vertical": "bottom"}}})).unwrap();
     let wave = make(&mut s, "vector.create", json!({"path": "M0 0 L600 0 L300 20 Z", "parent": card, "props": {"name": "Wave"}}));
+    // Hugging their own content: no layout around them gives them a size or a place.
+    let rows = [("Bottom row", "bottom"), ("Scaled row", "scale")].map(|(name, vertical)| {
+        let row = make(&mut s, "frame.create", json!({"x": 0, "y": 580, "width": 20, "height": 20, "parent": panel, "name": name}));
+        make(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": row}));
+        s.execute("layout.add", &json!({"ids": [row]})).unwrap();
+        let constraints = json!({"horizontal": "left", "vertical": vertical});
+        s.execute("node.set", &json!({"id": row, "props": {"sizingV": "hug", "constraints": constraints}})).unwrap();
+        row
+    });
     for id in [image, strip, lane, column] {
         s.execute("layout.add", &json!({"ids": [id]})).unwrap();
         s.execute("node.set", &json!({"id": id, "props": {"layout": "vertical", "sizingH": "fixed"}})).unwrap();
@@ -139,6 +148,7 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     s.execute("variable.bind", &json!({"ids": [image, strip, wave, floor, loose, panel], "field": "width", "variable": "width"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [caption], "field": "height", "variable": "width"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [bar], "field": "height", "variable": "same"})).unwrap();
+    s.execute("variable.bind", &json!({"ids": rows, "field": "width", "variable": "same"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [badge], "field": "visible", "variable": "badge"})).unwrap();
     for (name, y) in [("Desktop", 200), ("Phone", 500)] {
         let frame = make(&mut s, "frame.create", json!({"x": 0, "y": y, "width": 700, "height": 200, "name": name}));
@@ -156,9 +166,12 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     let (phone, photo) = (find(&doc, "Phone", "Phone").id, find(&doc, "Phone", "Photo").id);
     doc.node_mut(phone).unwrap().var_modes.insert(screen, mobile);
     doc.node_mut(photo).unwrap().width = 300.0;
-    let (column, pin) = (find(&doc, "Phone", "Column").id, find(&doc, "Phone", "Pin").id);
+    let column = find(&doc, "Phone", "Column").id;
     doc.node_mut(column).unwrap().height = 300.0;
-    doc.node_mut(pin).unwrap().transform = figcraft_doc::geom::Affine::translate((0.0, 280.0));
+    for name in ["Pin", "Bottom row", "Scaled row"] {
+        let id = find(&doc, "Phone", name).id;
+        doc.node_mut(id).unwrap().transform = figcraft_doc::geom::Affine::translate((0.0, 280.0));
+    }
 
     let (bytes, _) = figcraft_format::fig::export(&doc, None).unwrap();
     let doc = crate::cmd::file::load_fig(&bytes, "x").unwrap().unwrap().doc;
@@ -173,9 +186,12 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     let (floor, loose) = (find(&doc, "Phone", "Floor"), find(&doc, "Phone", "Loose"));
     assert_eq!((floor.width, floor.child_layout.min_w), (400.0, Some(400.0)), "no narrower than its minimum");
     assert_eq!((loose.width, loose.child_layout.min_w), (300.0, Some(400.0)), "a minimum only counts in auto layout");
-    let (panel, pin) = (find(&doc, "Phone", "Panel"), find(&doc, "Phone", "Pin"));
+    let panel = find(&doc, "Phone", "Panel");
     assert_eq!((panel.width, panel.height), (300.0, 300.0), "its width from the mode, its height from its parent");
-    assert_eq!(pin.transform.translation().y, 280.0, "already where the file puts it in this mode");
+    for name in ["Pin", "Bottom row", "Scaled row"] {
+        let n = find(&doc, "Phone", name);
+        assert_eq!((n.transform.translation().y, n.width, n.height), (280.0, 20.0, 20.0), "{name}: as the file has it in this mode");
+    }
     let wave = find(&doc, "Phone", "Wave");
     let NodeKind::Vector { network } = &wave.kind else { panic!("{:?}", wave.kind) };
     let right = network.vertices.iter().map(|v| v.x).fold(0.0, f64::max);

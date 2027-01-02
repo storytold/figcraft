@@ -1662,20 +1662,26 @@ pub(crate) fn settle_instance_bindings_on_load(doc: &mut Document) {
         }
         figcraft_layout::set_size(doc, id, w, h);
     }
-    // Outermost first. The layout is for the sides the file doesn't have: a layer it has both sides
-    // of is already in place, and resizing the layer around it would move it again.
+    // Outermost first. The layout only gives a bound layer the side it fills or hugs, which the file
+    // doesn't have. The rest is in place already, and resizing what is around would move it again.
     let mut filled: Vec<_> = filled.into_iter().collect();
     filled.sort_by_key(|f| doc.ancestors(*f).len());
     for frame in filled {
-        let from_layout = |n: &figcraft_doc::Node| {
-            n.bound.keys().any(|f| is_size(f)) && [n.child_layout.sizing_h, n.child_layout.sizing_v].iter().any(|s| *s != Sizing::Fixed)
+        let sized = |n: &figcraft_doc::Node| {
+            n.bound.keys().any(|f| is_size(f))
+                && [n.child_layout.sizing_h, n.child_layout.sizing_v].iter().any(|s| *s != Sizing::Fixed)
+                && (n.id == frame || super::arrange::in_auto_layout_flow(doc, n.id))
         };
-        let placed: Vec<_> = doc.subtree(frame).into_iter().filter_map(|i| doc.node_arc(i)).filter(|n| !from_layout(n)).cloned().collect();
+        let saved: Vec<_> = doc.subtree(frame).into_iter().filter_map(|i| doc.node_arc(i)).map(|n| (n.clone(), sized(n))).collect();
         figcraft_layout::layout_frame(doc, frame, &crate::measure::TextMeasure);
-        for saved in placed {
-            if doc.node(saved.id).is_some_and(|n| *n != *saved)
-                && let Some(n) = doc.node_mut(saved.id)
-            {
+        for (saved, sized) in saved {
+            if doc.node(saved.id).is_none_or(|n| *n == *saved) {
+                continue;
+            }
+            let Some(n) = doc.node_mut(saved.id) else { continue };
+            if sized {
+                n.transform = saved.transform;
+            } else {
                 *n = (*saved).clone();
             }
         }
