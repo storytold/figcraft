@@ -28,6 +28,8 @@ mod regions_multi_tests;
 #[cfg(test)]
 mod regions_tests;
 #[cfg(test)]
+mod ring_cut_tests;
+#[cfg(test)]
 mod tests;
 pub mod transform;
 #[cfg(test)]
