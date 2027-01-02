@@ -374,9 +374,10 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         }
     }
     match c.get("style").and_then(Value::as_i64) {
-        // Smooth: its smoothing applies.
+        // Smooth: its smoothing applies, which files kept only later; it was always 60% before.
         Some(1) => {
-            if let Some(sm) = c.get("smoothing").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            let smoothing = c.get("smoothing").map_or(Some(0.6), Value::as_f64);
+            if let Some(sm) = smoothing.filter(|v| v.is_finite()) {
                 node.insert("cornerSmoothing".into(), json!(sm.clamp(0.0, 1.0)));
             }
         }

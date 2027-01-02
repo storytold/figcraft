@@ -286,3 +286,20 @@ fn artboards_ignore_their_style() {
     assert!(node(&doc, "Board").strokes.is_empty());
     assert_eq!(node(&doc, "Frame").strokes.len(), 1);
 }
+
+/// Files from before smooth corners had an amount leave it out: it is 60% there.
+#[test]
+fn smooth_corners_without_an_amount_are_smoothed_by_60_percent() {
+    let smooth = |id: &str, amount: Option<f64>| {
+        let mut corners = json!({"_class": "MSImmutableStyleCorners", "style": 1, "radii": [8]});
+        if let Some(a) = amount {
+            corners["smoothing"] = json!(a);
+        }
+        styled(rect(id, 0.0, 0.0, 40.0, 40.0), "corners", corners)
+    };
+    let layers = vec![smooth("Old", None), smooth("Mild", Some(0.2)), smooth("None", Some(0.0))];
+    let z = sketch_zip("2025.1", 173, document(&["P"]), &[page("P", "Page", layers)], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let of = |name: &str| doc.nodes().find(|n| n.name == name).unwrap().corners.smoothing;
+    assert_eq!((of("Old"), of("Mild"), of("None")), (0.6, 0.2, 0.0));
+}
