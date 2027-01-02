@@ -87,6 +87,55 @@ fn the_tab_is_named_after_the_file_and_page_and_its_x_closes_it() {
 }
 
 #[test]
+fn the_frame_overview_jumps_in_reading_order_and_keeps_history() {
+    let (mut u, a, b, _) = setup();
+    let c = id(&u.run("node.create", json!({"type":"frame","name":"C","x":1000,"y":0,"width":200,"height":200})));
+    u.run("proto.present", json!({"start":a}));
+    click_label(&mut u, "Frame overview");
+    let all = nodes(&mut u);
+    let tile = |name| all.iter().find(|n| n.role() == Role::Button && n.label() == Some(name)).unwrap();
+    assert_eq!(tile("1. A").toggled(), Some(egui::accesskit::Toggled::True));
+    assert!(centre(tile("1. A")).x < centre(tile("2. B")).x);
+    click(&mut u, centre(tile("3. C")));
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(c));
+    assert_eq!(u.app.inspect()["presenter"]["history"], json!([a]));
+    click_label(&mut u, "Frame overview");
+    u.key(Pos2::ZERO, Key::Escape);
+    assert!(presenting(&u) && !egui::Popup::is_any_open(&u.ctx));
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(c));
+    click_label(&mut u, "Frame overview");
+    u.frames(2, Vec::new);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "3. C");
+    u.key(Pos2::ZERO, Key::ArrowLeft);
+    u.frames(2, Vec::new);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "2. B");
+    u.key(Pos2::ZERO, Key::Enter);
+    u.frame(vec![]);
+    let state = &u.app.inspect()["presenter"];
+    assert_eq!(state["current"], json!(b));
+    assert_eq!(state["history"], json!([a, c]));
+    assert_eq!(state["start"], json!(a));
+}
+
+#[test]
+fn the_frame_overview_pages_and_reopens_on_the_chosen_frame() {
+    let (mut u, a, _, _) = setup();
+    let mut last = a;
+    for i in 3..=9 {
+        last = id(&u.run("node.create", json!({"type":"frame","name":format!("Screen {i}"),"x":i*500,"y":0,"width":200,"height":200})));
+    }
+    u.run("proto.present", json!({"start":a}));
+    click_label(&mut u, "Frame overview");
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("9. Screen 9")));
+    click_label(&mut u, "Next frames");
+    click_label(&mut u, "9. Screen 9");
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(last));
+    click_label(&mut u, "Frame overview");
+    click_label(&mut u, "9. Screen 9");
+    assert_eq!(u.app.inspect()["presenter"]["history"], json!([a]), "choosing the current frame should only dismiss the grid");
+}
+
+#[test]
 fn play_again_shows_the_tab_as_it_was_and_another_page_opens_a_new_one() {
     let (mut u, a, b, _) = setup();
     u.run("proto.present", json!({"start": a}));

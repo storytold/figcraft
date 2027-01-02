@@ -52,6 +52,7 @@ mod input;
 mod layout;
 mod media;
 mod navigate;
+mod overview;
 mod player;
 mod scroll;
 mod timeline;
@@ -379,6 +380,8 @@ pub struct Presenter {
     pointers: Vec<(NodeId, Point)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
+    /// Current page of previews, only while the frame picker is open.
+    overview: Option<overview::Overview>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
     /// When the screen's Motion timeline started: when it showed, also when a temporary change put
@@ -561,6 +564,7 @@ impl Presenter {
             last_view: None,
             pointers: Vec::new(),
             bar_thumb: None,
+            overview: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
             timeline_since: -1.0,

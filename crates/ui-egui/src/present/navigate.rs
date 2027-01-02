@@ -50,6 +50,7 @@ impl Presenter {
             self.settings_page = doc.page_of(self.current).or_else(|| doc.page_of(self.start));
         }
         self.source = Some(doc.clone());
+        self.overview = None;
         let copy = Document::clone(doc);
         self.original = Some(copy.clone());
         self.design = Some(copy);
