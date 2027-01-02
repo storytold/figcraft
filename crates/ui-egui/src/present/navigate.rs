@@ -73,6 +73,7 @@ impl Presenter {
         // The edit's variants replace the runtime ones: their swap times no longer apply.
         self.swapped.clear();
         self.anim = None;
+        self.anim_patch = None;
         self.scroll_anim = None;
         self.stop_scrolling();
         // The edit's playback options replace what video actions set.
@@ -213,8 +214,11 @@ impl Presenter {
         self.anim = if matches!(transition, Transition::Instant) || dur <= 0.0 {
             None
         } else {
-            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None, shown: false })
+            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None, shown: false, whole: false })
         };
+        if self.anim.is_none() {
+            self.anim_patch = None;
+        }
     }
 
     fn arrive(&mut self, now: f64) {
@@ -229,6 +233,7 @@ impl Presenter {
         self.swapped.clear();
         self.waiting.clear();
         self.hovered.clear();
+        self.anim_patch = None;
         self.rev += 1;
     }
 
