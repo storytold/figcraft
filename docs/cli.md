@@ -341,9 +341,10 @@ figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --librar
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
+### `run <script.json|script.jsonl|-> [--in <file>] [--out <file>] [--in-place] [--strict] [--check]`
 
-Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
+Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step.
+`-` reads the script from standard input (`./-` is a file named `-`):
 
 ```text
 {"command":"frame.create","ok":true,"result":{"id":2},"step":0}
@@ -387,6 +388,38 @@ by earlier steps, such as a `file.saveAs` step with a path, remain on disk.
 ```
 
 `--out` saves the result by extension like `convert`.
+
+`--check` only checks the script, so one call finds every mistake in it. Every step runs, also
+after one fails: a failed step is taken back alone, as in a `command.batch` with
+`"onError": "continue"`, and the result lines report every step. A malformed step (a JSON line that
+doesn't parse, no `command`, `params` that aren't an object) or an `as` an earlier step has fails
+without running and keeps its place. No file is written: not `--out`, nor what a step saves or
+exports. Such a step fails where the write would (a missing folder, a file in the way, on Linux, macOS
+and the BSDs a folder this account may not create files in, on Windows a name with `< > " | ? *` or a
+device name such as `NUL.png`; in a folder that ignores case in names, another spelling is the same
+file) and otherwise reports success; on Windows, a refusal by an access list isn't predicted. A folder
+or file it would create counts as there for later steps, which read what it would have written, not
+what is on disk; what the steps of a nested batch write after the step that stops it is gone after
+that batch.
+`icons.download` and `font.download` check their step but start no download. Steps that reach a
+server still do. stderr lists each failure with its step and command, and every step of a nested
+`command.batch` as `11.0`, `11.1`; without `"onError": "continue"` the nested batch also fails
+when one of its steps did, and with it, it still fails, running none of its steps, when it can't
+read one (a step without `command`, say) or two take the same `as`. Equal errors are listed together, and a step that fails only because it
+refers (`$step`, `$ref`) to a failed step says so, its result line naming that step in
+`blockedBy`. A step that would fail whatever the failed step gave it reports its own error instead:
+whatever layer that step made, as its `id`, one of its `ids` or its `parent`, also through a
+`field` that ends in an id (`children/0/id`, `ids/0`) (a property value that is wrong for every
+kind of layer), and whatever value it took from that step's result, its whole `ids` list included
+(an export's `format` that is wrong whatever `path` it took). The
+command exits 1 when a step failed:
+
+```text
+error: step 1 (no.such): unknown command `no.such`
+error: steps 3, 4, 7 and 12 more (node.set): invalid parameters for `node.set`: `opacity` must be a number
+error: step 5 (node.set): failed only because step 1 failed
+check: 18 step(s) failed; no file was written
+```
 
 Script formats: a JSON array of `{"command": id, "params": {...}}`, an object
 `{"commands": [...]}`, or JSON lines (one step per line; blank lines and `//` lines are skipped).

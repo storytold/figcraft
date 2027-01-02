@@ -417,6 +417,8 @@ fn a_continue_batch_rolls_back_partial_steps_and_keeps_reference_positions() {
     }
     assert!(results[2]["error"].as_str().unwrap().contains("step 2: references step 0, which failed"));
     assert!(results[3]["error"].as_str().unwrap().contains("step 3: references step 0 (\"bad\"), which failed"));
+    assert_eq!((&results[2]["blockedBy"], &results[3]["blockedBy"]), (&json!(0), &json!(0)), "{results}");
+    assert!(results[0].get("blockedBy").is_none(), "a failure of its own: {results}");
     assert!(
         matches!(&s.doc().unwrap().node(text).unwrap().kind, figcraft_doc::NodeKind::Text(t) if t.characters == "orig"),
         "the failed step's partial edit was rolled back"
@@ -426,6 +428,124 @@ fn a_continue_batch_rolls_back_partial_steps_and_keeps_reference_positions() {
         assert_eq!(s.doc().unwrap().node(id(&results[i]["result"])).unwrap().parent, Some(card), "references use raw results, not outcomes");
     }
     assert_eq!(s.doc().unwrap().node(id(&results[4]["result"])).unwrap().name, "Child");
+}
+
+/// Only a valid reference to a failed step marks a step `blockedBy`: one to itself, one with a
+/// mistake of its own, or one in a step with an unknown command, fails for that mistake.
+#[test]
+fn only_a_valid_reference_to_a_failed_step_blocks() {
+    let mut s = Session::new();
+    let results = s
+        .execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "no.such", "as": "bad"},
+                {"command": "node.set", "as": "me", "params": {"ids": [{"$ref": "me"}], "props": {"name": "x"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad", "extra": 1}], "props": {"name": "x"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad"}], "props": {"name": "x"}}},
+                {"command": "page.rename", "params": {"name": {"$step": 2}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad", "field": 17}], "props": {"name": "x"}}},
+                {"command": "no.other", "params": {"ids": [{"$ref": "bad"}]}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad"}, {"$step": 99}], "props": {"name": "x"}}}
+            ]}),
+        )
+        .unwrap();
+    let blocked: Vec<&serde_json::Value> = results.as_array().unwrap().iter().map(|r| &r["blockedBy"]).collect();
+    let none = &json!(null);
+    assert_eq!(blocked, [none, none, none, &json!(0), &json!(2), none, none, none], "{results}");
+    let error = |i: usize| results[i]["error"].as_str().unwrap().to_string();
+    assert!(error(5).contains("`field` must be a string"), "{}", error(5));
+    assert!(error(6).contains("unknown command"), "{}", error(6));
+    assert!(error(7).contains("`$step` 99"), "a mistake after the reference to a failed step: {}", error(7));
+}
+
+/// In a check, a step that refers to a layer id inside a failed step's result (`children/0/id`,
+/// `ids/0`) still reports a mistake of its own; one without a mistake is `blockedBy`.
+#[test]
+fn a_check_reports_own_mistakes_through_id_paths() {
+    let mut s = Session::new();
+    let results = crate::file_access::writes_held(|| {
+        s.execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "node.create", "as": "made", "params": {"type": "no-such-kind"}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "made", "field": "children/0/id"}], "props": {"opacity": "lots"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "made", "field": "children/0/id"}], "props": {"name": "x"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "made", "field": "/ids/0"}], "props": {"opacity": "lots"}}}
+            ]}),
+        )
+    })
+    .unwrap();
+    let r = |i: usize| &results[i];
+    assert!(r(1).get("blockedBy").is_none() && r(1)["error"].as_str().unwrap().contains("opacity"), "{results}");
+    assert_eq!(r(2)["blockedBy"], 0, "{results}");
+    assert!(r(3).get("blockedBy").is_none() && r(3)["error"].as_str().unwrap().contains("opacity"), "{results}");
+}
+
+/// In a check, a step that takes another value than an id from a failed step (an export's `path`)
+/// still reports a mistake of its own; one without a mistake is `blockedBy`.
+#[test]
+fn a_check_reports_own_mistakes_through_other_values() {
+    let mut s = Session::new();
+    let results = crate::file_access::writes_held(|| {
+        s.execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "node.create", "as": "box", "params": {"type": "rectangle"}},
+                {"command": "file.export", "as": "out", "params": {"ids": ["no-such"], "path": "out.png"}},
+                {"command": "file.export", "params": {"ids": [{"$ref": "box"}], "path": {"$ref": "out", "field": "path"}, "format": "nonsense"}},
+                {"command": "file.export", "params": {"ids": [{"$ref": "box"}], "path": {"$ref": "out", "field": "path"}, "format": "png"}}
+            ]}),
+        )
+    })
+    .unwrap();
+    assert_eq!(results[1]["ok"], false, "{results}");
+    assert!(results[2].get("blockedBy").is_none() && results[2]["error"].as_str().unwrap().contains("format"), "{results}");
+    assert_eq!(results[3]["blockedBy"], 1, "{results}");
+}
+
+/// In a check with nothing selected, a step that takes its whole `ids` list from a failed step
+/// still reports a mistake of its own; one without a mistake is `blockedBy`.
+#[test]
+fn a_check_reports_own_mistakes_through_a_whole_id_list() {
+    let mut s = Session::new();
+    assert!(s.selection().is_empty());
+    let results = crate::file_access::writes_held(|| {
+        s.execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "edit.duplicate", "as": "dup", "params": {"ids": ["no-such"]}},
+                {"command": "node.set", "params": {"ids": {"$ref": "dup", "field": "ids"}, "props": {"opacity": "lots"}}},
+                {"command": "node.set", "params": {"ids": {"$ref": "dup", "field": "ids"}, "props": {"opacity": 0.5}}}
+            ]}),
+        )
+    })
+    .unwrap();
+    assert_eq!(results[0]["ok"], false, "{results}");
+    assert!(results[1].get("blockedBy").is_none() && results[1]["error"].as_str().unwrap().contains("opacity"), "{results}");
+    assert_eq!(results[2]["blockedBy"], 0, "{results}");
+}
+
+/// In a check, a step that takes its `ids` list from one failed step and a name (a string) from
+/// another still reports a mistake of its own; one without a mistake is `blockedBy`.
+#[test]
+fn a_check_reports_own_mistakes_through_values_of_two_types() {
+    let mut s = Session::new();
+    let results = crate::file_access::writes_held(|| {
+        s.execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "edit.duplicate", "as": "dup", "params": {"ids": ["no-such"]}},
+                {"command": "node.get", "as": "got", "params": {"id": "no-such"}},
+                {"command": "node.set", "params": {"ids": {"$ref": "dup", "field": "ids"}, "props": {"name": {"$ref": "got", "field": "name"}, "opacity": "lots"}}},
+                {"command": "node.set", "params": {"ids": {"$ref": "dup", "field": "ids"}, "props": {"name": {"$ref": "got", "field": "name"}, "opacity": 0.5}}}
+            ]}),
+        )
+    })
+    .unwrap();
+    assert_eq!((&results[0]["ok"], &results[1]["ok"]), (&json!(false), &json!(false)), "{results}");
+    assert!(results[2].get("blockedBy").is_none() && results[2]["error"].as_str().unwrap().contains("opacity"), "{results}");
+    assert_eq!(results[3]["blockedBy"], 0, "{results}");
 }
 
 #[test]

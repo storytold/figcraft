@@ -525,9 +525,9 @@ fn edit_in_photocraft(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => {
             let dir = edits_dir().ok_or_else(|| bad(cmd, "there's no folder of your own to write the image to: pass `path`"))?;
             crate::file_access::create_dir_all(&dir)?;
-            // Only this user may read or replace the images in it.
+            // Only this user may read or replace the images in it. A check changes nothing on disk.
             #[cfg(unix)]
-            {
+            if !crate::file_access::writes_are_held() {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| bad(cmd, e.to_string()))?;
             }

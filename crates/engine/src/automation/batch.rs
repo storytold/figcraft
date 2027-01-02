@@ -73,6 +73,25 @@ pub fn step_name(step: usize, json: &Value) -> Result<Option<String>> {
     }
 }
 
+/// Whether a batch's `onError` (in its `params`) is `"continue"`; omitted or null is `"abort"`.
+pub fn continues_on_error(params: &Value) -> Result<bool> {
+    match crate::params::get(params, "onError") {
+        None => Ok(false),
+        Some(Value::String(mode)) if mode == "abort" => Ok(false),
+        Some(Value::String(mode)) if mode == "continue" => Ok(true),
+        Some(_) => Err(bad("command.batch", "`onError` must be \"abort\" or \"continue\"")),
+    }
+}
+
+/// Step `step` of a `command.batch`'s `commands`, `json` as written. Any step that fails here fails
+/// the whole batch before it runs.
+pub fn parse_step(step: usize, json: &Value) -> Result<BatchStep> {
+    let cmd = json.get("command").and_then(Value::as_str).ok_or_else(|| bad("command.batch", format!("step {step} has no `command`")))?;
+    refuse_unknown_step_keys(step, json)?;
+    let params = json.get("params").cloned().unwrap_or(serde_json::json!({}));
+    Ok(BatchStep { name: step_name(step, json)?, ..BatchStep::new(cmd, params) })
+}
+
 /// Refuse a step key other than `command`, `params` and `as` (`step` is its index, for the
 /// error): `args` in place of `params` would run the command without them.
 pub fn refuse_unknown_step_keys(step: usize, json: &Value) -> Result<()> {
@@ -94,6 +113,9 @@ pub struct BatchScope {
     failed: HashSet<usize>,
     /// The plugin panels each step's result reports, kept out of the results that references read.
     reported: Vec<Option<crate::plugins::Reported>>,
+    /// The first failed step the last [`Self::resolve`] met a reference to (and how the reference
+    /// named it), until taken.
+    blocked: std::cell::RefCell<Option<(usize, String)>>,
 }
 
 impl BatchScope {
@@ -106,7 +128,7 @@ impl BatchScope {
                 return Err(bad("command.batch", format!("step {i}: `as` \"{name}\" is already step {first}'s name")));
             }
         }
-        Ok(Self { names, results: Vec::with_capacity(steps.len()), failed: HashSet::new(), reported: Vec::new() })
+        Ok(Self { names, results: Vec::with_capacity(steps.len()), failed: HashSet::new(), reported: Vec::new(), blocked: Default::default() })
     }
 
     /// The results of the steps run so far, in order (failed slots hold null).
@@ -123,8 +145,8 @@ impl BatchScope {
         self.results.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn push(&mut self, result: Value) {
+    /// Record the next step's result, for a caller that ran it itself.
+    pub fn push(&mut self, result: Value) {
         self.push_reporting(result, None);
     }
 
@@ -134,11 +156,36 @@ impl BatchScope {
         self.reported.push(reported);
     }
 
-    pub(crate) fn push_failed(&mut self) {
+    /// Record that the next step failed: a reference to it fails as one to a failed step.
+    pub fn push_failed(&mut self) {
         // Keep positions even after a failure; a successful null result is not a failed step.
         self.failed.insert(self.next_step());
         self.results.push(Value::Null);
         self.reported.push(None);
+    }
+
+    /// The failed step whose reference made the last [`Self::resolve`] fail, if that was why.
+    pub(crate) fn take_blocked(&self) -> Option<usize> {
+        self.blocked.take().map(|(n, _)| n)
+    }
+
+    /// When `v` is a valid reference into the result of a step that failed: whether it names a
+    /// layer id there (its `id`, or a path that ends in one: `children/0/id`, `ids/2`).
+    pub(crate) fn failed_reference(&self, v: &Value) -> Option<bool> {
+        let Value::Object(o) = v else { return None };
+        if !(o.contains_key("$step") || o.contains_key("$ref")) {
+            return None;
+        }
+        let (before, mut left) = (self.blocked.take(), MAX_EXPANDED);
+        let failed = self.reference(o, &mut left).is_ok() && self.blocked.borrow().is_some();
+        *self.blocked.borrow_mut() = before;
+        let names_an_id = |field: &str| {
+            let mut segs = field.rsplit('/');
+            let last = segs.next().unwrap_or_default();
+            last == "id" || last.parse::<usize>().is_ok() && segs.next() == Some("ids")
+        };
+        // `reference` refused a `field` that isn't a string.
+        failed.then(|| o.get("field").and_then(Value::as_str).is_none_or(names_an_id))
     }
 
     /// The plugin panels the steps' results report, one entry per step.
@@ -146,10 +193,19 @@ impl BatchScope {
         self.reported.clone()
     }
 
-    /// `params` of the next step with every reference in it replaced.
+    /// `params` of the next step with every reference in it replaced. A mistake of the params' own
+    /// is reported before a reference to a failed step, which would hide it.
     pub(crate) fn resolve(&self, params: &Value) -> Result<Value> {
         let mut left = MAX_EXPANDED;
-        self.resolve_in(params, 0, &mut left)
+        self.blocked.take();
+        let resolved = self.resolve_in(params, 0, &mut left);
+        if resolved.is_err() {
+            self.blocked.take();
+        }
+        match &*self.blocked.borrow() {
+            Some((_, who)) => Err(bad("command.batch", format!("step {}: references {who}, which failed", self.next_step()))),
+            None => resolved,
+        }
     }
 
     /// `left`: how much referenced data one step's params may still copy in.
@@ -195,14 +251,16 @@ impl BatchScope {
             }
             (n, format!("step {n} (\"{name}\")"))
         };
-        if self.failed.contains(&n) {
-            return Err(fail(format!("references {who}, which failed")));
-        }
         let path = match o.get("field") {
             None => "id",
             Some(Value::String(f)) => f.as_str(),
             Some(_) => return Err(fail("`field` must be a string".into())),
         };
+        if self.failed.contains(&n) {
+            // Resolving goes on, for a mistake that fails the step whatever step `n` did.
+            self.blocked.borrow_mut().get_or_insert((n, who));
+            return Ok(Value::Null);
+        }
         let result = self.results.get(n).ok_or_else(|| fail(format!("{who} has no result")))?;
         let value = lookup(result, path).map_err(|why| fail(format!("{who}'s result has no `{path}`{why}")))?;
         // Counted before copying: a few references to one big result can't multiply it.

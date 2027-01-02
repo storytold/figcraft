@@ -207,6 +207,296 @@ fn run_export_info_convert() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `run --check` runs every step past a failure, lists each failure (equal ones together, those
+/// that only refer to a failed step as such, malformed steps, a name used twice and every step of
+/// a nested batch) and writes no file: not `--out`, nor what a step saves or exports into a new
+/// folder. A write that would fail, under a file or under one an earlier step writes, still fails.
+#[test]
+fn run_check_lists_every_failure_and_writes_nothing() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check");
+    let (saved, layers, out) = (d.join("saved.figcraft"), d.join("new").join("layers"), d.join("out.figcraft"));
+    let shot = d.join("shot.png");
+    let script = d.join("s.json");
+    let card = json!([{"$ref": "card"}]);
+    let steps = json!([
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 100, "height": 50}},
+        {"command": "no.such", "as": "missing"},
+        {"command": "node.set", "params": {"ids": card, "props": {"bogusProp": 1}}},
+        {"command": "node.set", "params": {"ids": card, "props": {"opacity": "lots"}}},
+        {"command": "node.set", "params": {"ids": card, "props": {"opacity": "lots"}}},
+        {"command": "node.set", "params": {"ids": [{"$ref": "missing"}], "props": {"name": "x"}}},
+        {"command": "file.saveAs", "params": {"path": saved}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": script.join("card.png")}},
+        {"command": "export.add", "params": {"ids": card}},
+        {"command": "file.exportLayers", "params": {"ids": card, "dir": layers}},
+        {"command": "node.set", "params": {"ids": [{"$ref": "missing", "extra": 1}], "props": {"name": "x"}}},
+        {"command": "command.batch", "params": {"onError": "continue", "commands": [{"command": "no.inner"}, {"command": "no.inner"}]}},
+        {"command": "node.set", "params": []},
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        {"command": "no.other"},
+        {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        {"command": "node.set", "params": {"ids": [{"$step": 13}], "props": {"name": "renamed"}}},
+        {"command": "no.such", "params": {"ids": [{"$ref": "missing"}]}},
+        {"command": "node.set", "params": {"ids": [{"$ref": "missing", "field": 17}], "props": {"name": "x"}}},
+        {"command": "command.batch", "params": {"commands": [{"command": "no.abort"}, {"command": "no.abort"}]}},
+        {"command": "command.batch", "params": {"onError": "continue", "commands": [{"params": {}}, {"command": "no.later"}]}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": shot}},
+        {"command": "file.exportLayers", "params": {"ids": card, "dir": shot}},
+        {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}
+    ]);
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").arg("--out").arg(&out).output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 24, "a line for every step");
+    let failed: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).map(|l| &l["step"]).collect();
+    assert_eq!(failed, [1, 2, 3, 4, 5, 7, 10, 12, 13, 14, 16, 17, 18, 19, 20, 22], "{err}");
+    assert_eq!(lines[5]["blockedBy"], 1);
+    assert!(lines[10].get("blockedBy").is_none(), "a reference with a mistake of its own: {}", lines[10]);
+    assert!(err.contains("step 2 (node.set)") && err.contains("bogusProp"), "{err}");
+    assert!(err.contains("steps 3, 4 (node.set): invalid parameters for `node.set`: `opacity`"), "equal errors together: {err}");
+    assert!(err.contains("step 5 (node.set): failed only because step 1 failed"), "{err}");
+    assert!(err.contains("step 7 (file.export)") && err.contains("is a file, not a folder"), "{err}");
+    assert!(err.contains("step 10 (node.set)") && err.contains("`extra`"), "{err}");
+    assert!(err.contains("steps 11.0, 11.1 (no.inner): unknown command"), "a nested batch's failures: {err}");
+    assert!(err.contains("step 12 (node.set): `params` must be an object"), "{err}");
+    assert!(err.contains("step 13 (frame.create): `as` \"card\" is already step 0's name"), "{err}");
+    assert!(err.contains("step 14 (no.other): unknown command"), "{err}");
+    // A step whose name is taken neither runs nor gives later steps a result.
+    assert_eq!(lines[16]["blockedBy"], 13, "{}", lines[16]);
+    // Its own mistake is reported, not the failed step it refers to.
+    assert!(lines[17].get("blockedBy").is_none() && lines[18].get("blockedBy").is_none(), "{} {}", lines[17], lines[18]);
+    assert!(err.contains("steps 1, 17 (no.such): unknown command"), "{err}");
+    assert!(err.contains("step 18 (node.set)") && err.contains("`field` must be a string"), "{err}");
+    // Every step of a nested batch, also one that stops at its first failure or holds a malformed step.
+    assert!(err.contains("steps 19.0, 19.1 (no.abort): unknown command"), "{err}");
+    assert!(err.contains("step 20.0 (): ") && err.contains("step 0 has no `command`"), "{err}");
+    assert!(err.contains("step 20.1 (no.later): unknown command"), "{err}");
+    assert!(err.contains("step 22 (file.exportLayers)") && err.contains("is a file, not a folder"), "{err}");
+    assert!(err.contains("check: 20 step(s) failed"), "{err}");
+    assert!([15, 21, 23].iter().all(|i| lines[*i]["ok"] == true), "{lines:?}");
+    assert!(!saved.exists() && !d.join("new").exists() && !out.exists() && !shot.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `run --check` reports a step's own mistake even when it refers to a failed step (through `ids`
+/// or `parent`); later steps read what earlier ones export or save, not what is on disk, but not
+/// what a stand-in for a failed step exported; a file named in another case is the same file where
+/// the folder ignores case; and on Windows a name Windows refuses fails. Nothing is written.
+#[test]
+fn run_check_reads_its_held_writes_and_reports_own_mistakes() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check-held");
+    let (stale, fresh, odd) = (d.join("stale.png"), d.join("fresh.png"), d.join("what?.png"));
+    let (probe, saved, old) = (d.join("probe.png"), d.join("saved.figcraft"), d.join("old.figcraft"));
+    std::fs::write(&stale, "not a picture").unwrap();
+    // A file with other content where the check saves: a layer-less document.
+    let old_script = d.join("old.json");
+    std::fs::write(&old_script, r#"[{"command": "select.none"}]"#).unwrap();
+    assert!(bin().args(["--no-system-fonts", "run"]).arg(&old_script).arg("--out").arg(&old).status().unwrap().success());
+    let old_bytes = std::fs::read(&old).unwrap();
+    let card = json!([{"$ref": "card"}]);
+    let missing = json!([{"$ref": "missing"}]);
+    let steps = json!([
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 100, "height": 50}},
+        {"command": "no.such", "as": "missing"},
+        {"command": "node.set", "params": {"ids": missing, "props": {"opacity": "lots"}}},
+        {"command": "node.set", "params": {"ids": missing, "props": {"name": "x"}}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": stale}},
+        {"command": "image.place", "params": {"path": stale}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": fresh}},
+        {"command": "image.place", "params": {"path": {"$step": 6, "field": "path"}}},
+        {"command": "export.add", "params": {"ids": card}},
+        {"command": "file.exportLayers", "params": {"ids": card, "dir": d.join("FRESH.PNG")}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": odd}},
+        {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10, "parent": {"$ref": "missing"}, "props": {"opacity": "lots"}}},
+        {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10, "parent": {"$ref": "missing"}, "props": {"opacity": 0.5}}},
+        {"command": "file.export", "params": {"ids": missing, "format": "png", "path": probe}},
+        {"command": "image.place", "params": {"path": probe}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": "NUL.png"}},
+        {"command": "file.saveAs", "params": {"path": saved}},
+        {"command": "file.revert"},
+        {"command": "file.saveAs", "params": {"path": old}},
+        {"command": "file.revert"},
+        {"command": "node.set", "params": {"ids": card, "props": {"name": "still here"}}},
+        {"command": "command.batch", "params": {"onError": null, "commands": [{"command": "select.none"}]}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let ignores_case = d.join("S.JSON").exists();
+    let r = bin().current_dir(&d).args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let failed: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).map(|l| &l["step"]).collect();
+    let mut expected = vec![1, 2, 3];
+    expected.extend(ignores_case.then_some(9));
+    expected.extend(cfg!(windows).then_some(10));
+    expected.extend([11, 12, 13, 14]);
+    expected.extend(cfg!(windows).then_some(15));
+    assert_eq!(failed, expected, "{err}");
+    assert!(lines[11].get("blockedBy").is_none() && err.contains("step 11 (shape.rectangle)") && err.contains("`opacity`"), "{err}");
+    assert_eq!((&lines[12]["blockedBy"], &lines[13]["blockedBy"]), (&json!(1), &json!(1)), "{} {}", lines[12], lines[13]);
+    assert!(lines[2].get("blockedBy").is_none() && err.contains("step 2 (node.set)") && err.contains("`opacity`"), "{err}");
+    assert_eq!(lines[3]["blockedBy"], 1, "{}", lines[3]);
+    if ignores_case {
+        assert!(err.contains("step 9 (file.exportLayers)") && err.contains("is a file, not a folder"), "{err}");
+    }
+    if cfg!(windows) {
+        assert!(err.contains("step 10 (file.export)") && err.contains("'?'"), "{err}");
+        assert!(err.contains("step 15 (file.export)") && err.contains("NUL.png is a name kept for a device"), "{err}");
+    }
+    assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not a picture", "the stale file is left as it was");
+    assert_eq!(std::fs::read(&old).unwrap(), old_bytes, "the file saved over is left as it was");
+    assert!(!fresh.exists() && !odd.exists() && !probe.exists() && !saved.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `run --check` fails an export to a folder below a file, as the export would, and leaves the file.
+#[test]
+fn run_check_fails_an_export_below_a_file() {
+    use serde_json::json;
+    let d = tmp("run-check-below-file");
+    let file = d.join("existing");
+    std::fs::write(&file, "kept").unwrap();
+    let steps = json!([
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        {"command": "file.export", "params": {"ids": [{"$ref": "card"}], "format": "png", "path": file.join("sub").join("out.png")}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    assert!(err.contains("step 1 (file.export)") && err.contains("existing"), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept", "the file is left as it was");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `run --check` checks every step of a nested batch that stops at its first failure, and what a
+/// step after that failure exports is read inside the batch but gone after it, as it never runs.
+#[test]
+fn run_check_drops_what_an_aborted_batch_would_have_written() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check-abort");
+    let png = d.join("late.png");
+    let steps = json!([
+        {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        {"command": "command.batch", "params": {"commands": [
+            {"command": "no.such"},
+            {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+            {"command": "file.export", "params": {"ids": [{"$step": 1}], "format": "png", "path": png}},
+            {"command": "image.place", "params": {"path": png}},
+            {"command": "no.later"}
+        ]}},
+        {"command": "image.place", "params": {"path": png}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    // The steps after the failure are checked, and the placement reads the export before it.
+    assert!(err.contains("step 1.0 (no.such)") && err.contains("step 1.4 (no.later)"), "{err}");
+    assert!(!err.contains("step 1.2") && !err.contains("step 1.3"), "{err}");
+    assert!(err.contains("step 2 (image.place)"), "the export never happened: {err}");
+    assert!(lines[0]["ok"] == true && lines[1]["ok"] == false && lines[2]["ok"] == false, "{lines:?}");
+    assert!(!png.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `run --check` reads a nested batch's steps as the batch does: one with a step it can't read
+/// runs none of them, also with `"onError": "continue"`, so later steps get nothing from it, and
+/// one whose steps it reads (`params` that aren't an object included) checks as it runs.
+#[test]
+fn run_check_reads_nested_steps_as_the_batch_does() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check-nested-read");
+    let png = d.join("made.png");
+    let steps = json!([
+        {"command": "command.batch", "params": {"onError": "continue", "commands": [
+            {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+            {"params": {}},
+            {"command": "file.export", "params": {"ids": [{"$step": 0}], "format": "png", "path": png}}
+        ]}},
+        {"command": "node.set", "params": {"ids": [{"$step": 0, "field": "0/result/id"}], "props": {"name": "x"}}},
+        {"command": "image.place", "params": {"path": png}},
+        {"command": "command.batch", "params": {"commands": [{"command": "select.none", "params": []}]}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(err.contains("step 0.1 ()") && err.contains("has no `command`"), "{err}");
+    assert_eq!(lines[0]["ok"], false, "the batch runs none of its steps: {}", lines[0]);
+    assert_eq!(lines[1]["blockedBy"], 0, "{}", lines[1]);
+    assert!(err.contains("step 2 (image.place)"), "the batch's export never happens: {err}");
+    assert_eq!(lines[3]["ok"], true, "{err}");
+    assert!(!png.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// On Linux and the BSDs, `run --check` of an image handed to PhotoCraft leaves the folder it would
+/// write to as it was: neither made nor given other permissions.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn run_check_leaves_the_image_edit_folder_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = tmp("run-check-image-edit");
+    let png = d.join("pic.png");
+    let make = d.join("make.json");
+    let frame = r#"{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}"#;
+    let export = serde_json::json!({"command": "file.export", "params": {"ids": [{"$step": 0}], "format": "png", "path": png}});
+    std::fs::write(&make, format!("[{frame}, {export}]")).unwrap();
+    assert!(bin().args(["--no-system-fonts", "run"]).arg(&make).status().unwrap().success());
+    let script = d.join("s.json");
+    let steps = serde_json::json!([
+        {"command": "image.place", "params": {"path": png}},
+        {"command": "image.editInPhotoCraft", "params": {"ids": [{"$step": 0}]}}
+    ]);
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let (absent, present) = (d.join("absent"), d.join("present"));
+    std::fs::create_dir_all(present.join("FigCraft image edits")).unwrap();
+    let edits = present.join("FigCraft image edits");
+    std::fs::set_permissions(&edits, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for runtime in [&absent, &present] {
+        let r = bin().env("XDG_RUNTIME_DIR", runtime).args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+        assert_eq!(r.status.code(), Some(0), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+    assert!(!absent.exists(), "no folder was made");
+    assert_eq!(std::fs::metadata(&edits).unwrap().permissions().mode() & 0o777, 0o755, "its permissions are as they were");
+    assert_eq!(std::fs::read_dir(&edits).unwrap().count(), 0, "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `run -` reads the script, JSON or JSON lines, from standard input.
+#[test]
+fn run_reads_the_script_from_standard_input() {
+    let step = r#"{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}"#;
+    for (script, steps) in [(format!("[{step}, {step}]"), 2), (format!("{step}\n{step}\n{step}\n"), 3)] {
+        let mut child =
+            bin().args(["--no-system-fonts", "run", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let r = child.wait_with_output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(String::from_utf8_lossy(&r.stdout).lines().count(), steps, "{script}");
+    }
+    // A check goes on past a line that isn't JSON, which keeps its place.
+    let mut child =
+        bin().args(["--no-system-fonts", "run", "-", "--check"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"{\"command\": \"no.first\"}\n{broken}\n{\"command\": \"no.last\"}\n").unwrap();
+    let r = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    assert_eq!(String::from_utf8_lossy(&r.stdout).lines().count(), 3, "{err}");
+    assert!(err.contains("step 0 (no.first)") && err.contains("step 1 (): line 2:") && err.contains("step 2 (no.last)"), "{err}");
+}
+
 /// `export` into a folder names the files as the app's export does (#1154): brackets, `+`, `&`,
 /// `%`, `#` and commas stay, what file systems refuse becomes `_`.
 #[test]

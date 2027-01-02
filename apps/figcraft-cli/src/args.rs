@@ -249,8 +249,8 @@ pub struct RenderArgs {
 #[derive(Args)]
 #[command(after_help = RUN_EXAMPLE)]
 pub struct RunArgs {
-    /// The script to run
-    #[arg(value_name = "SCRIPT.json|SCRIPT.jsonl")]
+    /// The script to run, or - to read it from standard input
+    #[arg(value_name = "SCRIPT.json|SCRIPT.jsonl|-")]
     pub script: String,
     /// Open this file first instead of a new document
     #[arg(long = "in", value_name = "FILE")]
@@ -265,6 +265,10 @@ pub struct RunArgs {
     /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long, requires = "out")]
     pub strict: bool,
+    /// Only check the script: run every step even after one fails, list each failure, write no file
+    /// (not --out, nor what a step saves or exports) and exit 1 when a step failed
+    #[arg(long)]
+    pub check: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }

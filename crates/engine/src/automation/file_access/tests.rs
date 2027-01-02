@@ -802,6 +802,143 @@ fn writing_into_a_missing_folder_names_it_without_creating_it() {
     assert!(!cwd.join(rel).exists(), "nothing was created for the missing folder");
 }
 
+/// Held writes make nothing, but still fail where the write would: in a missing folder, under a
+/// file or onto a folder. A folder a held `create_dir_all` would make takes later writes.
+#[test]
+fn held_writes_fail_where_writes_would_and_make_nothing() {
+    let f = Fixture::new("held");
+    let file = f.p("root/in.txt");
+    let (made, deep) = (f.0.join("root/new"), f.0.join("root/new/deep/out.png"));
+    super::writes_held(|| {
+        for (bad, why) in [
+            (f.p("root/missing/out.png"), "folder does not exist"),
+            (format!("{file}/out.png"), "is a file, not a folder"),
+            (f.p("root"), "is a folder"),
+            // A folder further down from a file: Unix says so before it says the folder is missing.
+            (format!("{file}/sub/out.png"), "in.txt"),
+        ] {
+            let e = super::write(&bad, b"x").expect_err(&bad).to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert!(super::create_dir_all(format!("{file}/sub")).is_err(), "a file is in the way");
+        super::create_dir_all(made.join("deep")).unwrap();
+        super::write(&deep, b"x").expect("into a folder it would have made");
+        super::write(&file, b"changed").unwrap();
+        // A file it would have written is in the way of a folder there.
+        let e = super::create_dir_all(deep.join("sub")).expect_err("under a held file").to_string();
+        assert!(e.contains("is a file, not a folder"), "{e}");
+        assert!(super::write(deep.join("in.png"), b"x").is_err(), "under a held file");
+    });
+    assert!(!made.exists(), "no folder was made");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "in", "no file was written");
+    assert!(super::write(&deep, b"x").is_err(), "the held folders end with the hold");
+}
+
+/// A held write's bytes are what later reads of that file see, under any spelling the file system
+/// takes for it, while the file on disk stays as it was.
+#[test]
+fn held_writes_are_read_back_and_disk_keeps_its_bytes() {
+    let f = Fixture::new("held-read");
+    let (file, new) = (f.p("root/in.txt"), f.0.join("root/new.txt"));
+    // Another spelling only where the folder ignores case.
+    let other_case = if f.0.join("ROOT").exists() { f.p("root/IN.TXT") } else { file.clone() };
+    super::writes_held(|| {
+        super::write(&file, b"held").unwrap();
+        super::write(&new, b"made").unwrap();
+        assert_eq!(super::read_capped(&other_case, 100).unwrap(), b"held");
+        assert!(super::read_capped(&file, 2).is_err(), "the size cap still holds");
+        assert!(super::exists(&new) && !super::is_dir(&new) && super::read_capped(&new, 100).unwrap() == b"made");
+        assert!(super::create_dir_all(format!("{other_case}/sub")).is_err(), "a held file is in the way");
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "in", "no file was written");
+    assert!(!new.exists() && super::read_capped(&new, 100).is_err(), "the held files end with the hold");
+}
+
+/// What is held inside `held_writes_discarded` is gone after it: a file held before reads its
+/// earlier bytes, and one held only inside is not there.
+#[test]
+fn discarded_held_writes_leave_the_earlier_ones() {
+    let f = Fixture::new("held-discard");
+    let (file, new) = (f.p("root/in.txt"), f.p("root/new.txt"));
+    super::writes_held(|| {
+        super::write(&file, b"kept").unwrap();
+        super::held_writes_discarded(|| {
+            super::write(&file, b"dropped").unwrap();
+            super::write(&new, b"dropped").unwrap();
+        });
+        assert_eq!(super::read_capped(&file, 100).unwrap(), b"kept");
+        assert!(!super::exists(&new) && super::read_capped(&new, 100).is_err(), "{new} is not there");
+    });
+}
+
+/// Names Windows keeps for devices, with or without an extension, are refused there.
+#[test]
+fn device_names_are_told_apart() {
+    for name in ["NUL", "nul.png", "Com1.txt", "LPT9", "con .tar.gz", "COM\u{b9}"] {
+        assert!(super::is_device_name(name), "{name}");
+    }
+    for name in ["null.png", "COM10", "LPT", "console", "aux_.txt", "a.NUL"] {
+        assert!(!super::is_device_name(name), "{name}");
+    }
+    if cfg!(windows) {
+        let f = Fixture::new("held-device");
+        super::writes_held(|| assert!(super::write(f.p("root/NUL.png"), b"x").is_err()));
+    }
+}
+
+/// A held write into a folder this process may not create in fails, as the write would, and makes
+/// nothing: one no one may write to, and one only its owner (another account) may write to.
+#[cfg(unix)]
+#[test]
+fn held_writes_fail_where_nothing_may_be_created() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new("held-locked");
+    let locked = f.0.join("root/locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root may write there all the same.
+    let refused = std::fs::write(locked.join("probe"), b"x").is_err();
+    let _ = std::fs::remove_file(locked.join("probe"));
+    super::writes_held(|| {
+        assert_eq!(super::write(locked.join("out.png"), b"x").is_err(), refused);
+        assert_eq!(super::create_dir_all(locked.join("sub/deeper")).is_err(), refused);
+        // `/` belongs to root, mode 0755: an account without privileges may not create in it.
+        if refused {
+            assert!(super::write("/figcraft-held-check.png", b"x").is_err(), "only root may create in /");
+        }
+    });
+    assert!(!std::path::Path::new("/figcraft-held-check.png").exists(), "nothing was made in /");
+    assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0, "nothing was made");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Held writes tell names apart by the rules of the folder they go into, not those of the folder
+/// above it: in a folder that keeps case apart (on Windows, one marked so), `fresh.png` and
+/// `FRESH.PNG` are two names, also while it is empty; in one that ignores case they are one.
+#[cfg(windows)]
+#[test]
+fn held_writes_follow_their_folders_case_rules() {
+    let f = Fixture::new("held-case");
+    for (name, mark) in [("sensitive", true), ("insensitive", false)] {
+        let dir = f.0.join("root").join(name);
+        std::fs::create_dir(&dir).unwrap();
+        if mark {
+            // Marking a folder needs rights this account may lack: then it ignores case as well.
+            let _ = std::process::Command::new("fsutil.exe").args(["file", "setCaseSensitiveInfo"]).arg(&dir).arg("enable").output();
+        }
+        // Checked while the folder is empty, before a probe tells how it treats case.
+        let apart = super::writes_held(|| {
+            super::write(dir.join("fresh.png"), b"x").unwrap();
+            !super::exists(dir.join("FRESH.PNG")) && super::create_dir_all(dir.join("FRESH.PNG")).is_ok()
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing was made");
+        // The folder's own setting, where its volume keeps one, agrees.
+        assert_ne!(super::folder_ignores_case(&dir), Some(apart), "{name}");
+        std::fs::write(dir.join("probe"), b"x").unwrap();
+        assert_eq!(apart, !dir.join("PROBE").exists(), "{name}: the names are apart only where the folder keeps case apart");
+    }
+}
+
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));
