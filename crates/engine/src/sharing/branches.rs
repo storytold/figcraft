@@ -312,9 +312,20 @@ fn live_window(s: &Session, main: u64, client: u32) -> Option<NodeId> {
     (space_of(start) == client).then_some(NodeId(start))
 }
 
+/// Refuse changing the branches of the file in tab `main` while it holds a library publication a
+/// later step of the batch can still take back: the branches would go back with it, but not what
+/// a live session already sent to its server and peers.
+fn refuse_while_publishing(s: &Session, cmd: &str, main: u64) -> Result<()> {
+    if s.holds_pending_publication(main) {
+        return Err(disabled(cmd, "a library was published earlier in this batch: change branches after the batch"));
+    }
+    Ok(())
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "branch.create";
     let ds = s.ds()?;
+    refuse_while_publishing(s, CMD, ds.uid)?;
     if ds.branch_of.is_some() {
         return Err(disabled(CMD, "this tab is a branch: make branches from the main file"));
     }
@@ -413,6 +424,7 @@ fn list(s: &Session) -> Result<Value> {
 fn archive(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "branch.archive";
     let (mi, bi) = locate(s, CMD, string(p, "id").as_deref())?;
+    refuse_while_publishing(s, CMD, s.docs.get(mi).ok_or(EngineError::NoDocument)?.uid)?;
     let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
     if m.branches.get(bi).is_none_or(|b| b.state != BranchState::Active) {
         return Err(disabled(CMD, "the branch was already merged or archived"));
@@ -443,6 +455,7 @@ fn resolutions(cmd: &str, p: &Value) -> Result<BTreeMap<String, Side>> {
 fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let cmd = if from == Side::Branch { "branch.merge" } else { "branch.updateFromMain" };
     let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
+    refuse_while_publishing(s, cmd, s.docs.get(mi).ok_or(EngineError::NoDocument)?.uid)?;
     let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
     let main_uid = m.uid;
     let (id, state) = m.branches.get(bi).map(|b| (b.id.clone(), b.state)).ok_or(EngineError::NoDocument)?;

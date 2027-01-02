@@ -695,7 +695,8 @@ fn library_survives_saving_with_versions() {
     // Reopened: both the version history and the library are there.
     let mut back = Session::empty();
     ex(&mut back, "file.open", json!({"path": path}));
-    assert_eq!(ex(&mut back, "version.list", json!({})).as_array().map(Vec::len), Some(1));
+    // The publication's own entry and the version saved after it.
+    assert_eq!(ex(&mut back, "version.list", json!({})).as_array().map(Vec::len), Some(2));
     assert_eq!(back.doc().unwrap().published.as_ref().map(|p| p.manifest.id.clone()), r["id"].as_str().map(str::to_string));
     // Restoring a version keeps what the file published; saved again, other files can use it.
     ex(&mut back, "version.restore", json!({"index": 0}));
@@ -707,6 +708,173 @@ fn library_survives_saving_with_versions() {
     ex(&mut user, "library.place", json!({"library": added["id"], "component": "Card", "x": 0, "y": 0}));
     healthy(&user);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn publishing_records_one_history_entry_with_its_note() {
+    let d = dir("publish-history");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    let note = "Buttons get a brand fill";
+    let r = ex(&mut s, "library.publish", json!({"description": note}));
+    assert_eq!(r["historyVersion"]["description"], note, "{r}");
+    // A refused publication (nothing changed) adds nothing.
+    assert!(s.execute("library.publish", &json!({"description": note})).is_err());
+    // Edits after publishing don't reach the recorded entry.
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut back = Session::empty();
+    ex(&mut back, "file.open", json!({"path": path}));
+    let list = ex(&mut back, "version.list", json!({}));
+    let entries = list.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{list}");
+    assert_eq!(entries[0]["description"], note);
+    assert_ne!(fill(&back, k.button), "0000FF", "the file has the later edit");
+    ex(&mut back, "version.preview", json!({"id": entries[0]["id"]}));
+    assert_eq!(fill(&back, k.button), "0000FF", "the entry shows the component as published");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a refused publication leaves as it was: the version history, the library, the unsaved
+/// state, the version shown, the checkpoint and the undo and redo steps.
+type PublicationState = (Vec<String>, (bool, bool, bool, bool), (usize, usize));
+
+fn publication_state(s: &Session) -> PublicationState {
+    let ds = s.ds().unwrap();
+    let versions = ds.versions.iter().map(|v| v.id.clone()).collect();
+    let flags = (ds.document_itself().published.is_some(), ds.is_dirty(), ds.preview.is_some(), ds.changed_since_checkpoint());
+    (versions, flags, s.undo_depth())
+}
+
+/// Run `cmd`, which must be refused, and check it left [`publication_state`] as it was.
+fn refused(s: &mut Session, cmd: &str, p: Value) -> EngineError {
+    let before = publication_state(s);
+    let e = s.execute(cmd, &p).expect_err(cmd);
+    assert_eq!(publication_state(s), before, "{cmd} {p}");
+    e
+}
+
+fn refused_note() -> Value {
+    json!({"description": "Refused note"})
+}
+
+fn publish_step() -> Value {
+    json!({"command": "library.publish", "params": refused_note()})
+}
+
+fn invalid_step() -> Value {
+    json!({"command": "node.set", "params": {"id": 999_999_999, "props": {"name": "Nope"}}})
+}
+
+/// A version shown is read-only, also to a repeated publication; a batch that leaves it,
+/// publishes again and fails shows it again, with the design worked on behind it.
+#[test]
+fn a_refused_publication_keeps_the_version_shown() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "file.saveVersion", json!({"name": "Mine"}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    refused(&mut s, "library.publish", refused_note());
+    ex(&mut s, "version.exitPreview", json!({}));
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "library.publish", refused_note());
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    refused(&mut s, "edit.repeat", json!({}));
+    let again = json!({"command": "library.publish", "params": {"description": "Another note"}});
+    let exit = json!({"command": "version.exitPreview", "params": {}});
+    refused(&mut s, "command.batch", json!({"commands": [exit, again, invalid_step()]}));
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(fill(&s, k.button), "FF0000");
+}
+
+/// A batch refused by a later step or as a whole, or a publication whose normalising fails, takes
+/// the publication back; an edit taken back before stays to be redone.
+#[test]
+fn a_refused_publication_batch_takes_it_back() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"name": "Edited"}}));
+    s.undo().unwrap();
+    let step = publish_step();
+    // The second publication is refused: nothing changed.
+    refused(&mut s, "command.batch", json!({"commands": [step, step]}));
+    // Showing the new entry, then an edit (a version shown is read-only).
+    let preview = json!({"command": "version.preview", "params": {"index": 0}});
+    let edit = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    refused(&mut s, "command.batch", json!({"commands": [step, preview, edit]}));
+    // Its steps succeed, but the batch leaves a version shown in place of an edit.
+    refused(&mut s, "command.batch", json!({"commands": [step, preview]}));
+    crate::derived::PANIC.with(|p| p.set(true));
+    let e = refused(&mut s, "library.publish", refused_note());
+    crate::derived::PANIC.with(|p| p.set(false));
+    assert!(matches!(e, EngineError::Internal { .. }), "{e:?}");
+    s.redo().unwrap();
+    assert_eq!(node(&s, k.card).name, "Edited");
+}
+
+/// While a later step can still refuse a publication, no file holding it is written (a copy of it
+/// neither) and no branch is made from it (a live session would share it at once); another file,
+/// and an export, which carry none of it, go through.
+#[test]
+fn a_pending_publication_is_neither_saved_nor_branched() {
+    let d = dir("publish-batch-save");
+    let path = d.join("kit.figcraft");
+    let save = json!({"command": "file.saveAs", "params": {"path": path_str(&path)}});
+    let mut s = Session::new();
+    kit(&mut s);
+    let step = publish_step();
+    refused(&mut s, "command.batch", json!({"commands": [step, save, invalid_step()]}));
+    let duplicate = json!({"command": "file.duplicate", "params": {}});
+    refused(&mut s, "command.batch", json!({"commands": [step, duplicate, save, invalid_step()]}));
+    assert_eq!(s.docs.len(), 1);
+    assert!(!path.exists());
+    let branches = ex(&mut s, "branch.list", json!({}));
+    let branch = json!({"command": "branch.create", "params": {"name": "Explore"}});
+    let e = refused(&mut s, "command.batch", json!({"commands": [step, branch, invalid_step()]}));
+    assert!(e.to_string().contains("change branches after the batch"), "{e}");
+    assert_eq!(ex(&mut s, "branch.list", json!({})), branches);
+    let mut t = Session::new();
+    kit(&mut t);
+    ex(&mut t, "file.new", json!({"name": "Other"}));
+    ex(&mut t, "doc.switch", json!({"index": 0}));
+    let other = json!({"command": "doc.switch", "params": {"index": 1}});
+    ex(&mut t, "command.batch", json!({"commands": [step, other, save]}));
+    assert!(path.exists());
+    let fig = d.join("kit.fig");
+    let export = json!({"command": "file.saveAs", "params": {"path": path_str(&fig)}});
+    let mut t = Session::new();
+    kit(&mut t);
+    ex(&mut t, "command.batch", json!({"commands": [step, export]}));
+    assert!(fig.exists() && t.ds().unwrap().versions.len() == 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// No room for the entry in a history full of named versions: no publication either.
+#[test]
+fn a_full_history_refuses_the_publication() {
+    let mut s = Session::new();
+    kit(&mut s);
+    for _ in 0..figcraft_format::MAX_VERSIONS {
+        ex(&mut s, "file.saveVersion", json!({}));
+    }
+    let e = refused(&mut s, "library.publish", refused_note());
+    assert!(e.to_string().contains("full"), "{e}");
+}
+
+/// A branch tab refuses to publish, so neither its history nor the main file's gains an entry.
+#[test]
+fn a_refused_publication_on_a_branch_leaves_the_branch_history() {
+    let mut s = Session::new();
+    kit(&mut s);
+    ex(&mut s, "branch.create", json!({"name": "Explore"}));
+    let names = |s: &mut Session| ex(s, "version.list", json!({})).as_array().unwrap().iter().map(|v| v["name"].clone()).collect::<Vec<_>>();
+    let before = names(&mut s);
+    assert!(s.execute("library.publish", &json!({"description": "Branch note"})).is_err());
+    assert_eq!(names(&mut s), before);
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    let main = names(&mut s);
+    assert!(main.iter().all(|n| n != "Published library"), "{main:?}");
 }
 
 #[test]
