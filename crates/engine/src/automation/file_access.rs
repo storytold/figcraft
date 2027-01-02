@@ -445,7 +445,7 @@ pub(crate) fn within_app_folder(path: &Path, folder: &Path) -> bool {
     matches!((std::fs::canonicalize(path), std::fs::canonicalize(folder)), (Ok(p), Ok(f)) if p.starts_with(&f))
 }
 
-/// Whether `a` and `b` are the same file. Comparing opens both, so while roots confine this thread a
+/// Whether `a` and `b` are the same file. Comparing opens both on Windows, so while roots confine this thread a
 /// path that resolving would not be allowed to open (on another computer, or a device: see
 /// [`refused_unresolved`]) is never opened. Whether it is the same file can't then be told, and the
 /// callers guard against overwriting a file through another name for it, so it counts as the same:
@@ -462,7 +462,17 @@ pub fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
             return true;
         }
     }
-    same_file::is_same_file(a, b).unwrap_or(false)
+    // Asked without opening either file: opening a named pipe waits for its other end.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        id(a).is_some_and(|a| id(b) == Some(a))
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
 }
 
 /// `p` without Windows' `\\?\` prefix, for messages.
@@ -625,9 +635,35 @@ pub fn network_refused() -> Option<String> {
 /// What a confined command that would reach the network says.
 pub const NETWORK_REFUSED: &str = "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries, plugin directories, link previews and plugin web requests are off)";
 
+thread_local! {
+    static KEPT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with this thread's writes to `source` refused, also under another name for it (a link):
+/// for an input that was only read in part, which writing over would cut down to that part.
+pub fn keeping<R>(source: Option<&str>, f: impl FnOnce() -> R) -> R {
+    /// Puts the outer scope's file back, also when `f` panics.
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            KEPT.with(|k| *k.borrow_mut() = outer);
+        }
+    }
+    let Some(source) = source else { return f() };
+    let _restore = Restore(KEPT.with(|k| k.replace(Some(PathBuf::from(source)))));
+    f()
+}
+
 /// The path to use for `access` to `path`: resolved when confined, else as given.
 pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
     let path = path.as_ref();
+    if access == Access::Write && KEPT.with(|k| k.borrow().as_ref().is_some_and(|kept| same_file(kept, path))) {
+        return Err(EngineError::Other(format!(
+            "{} wasn't written: parts of this input weren't imported, and writing over it would delete them. Write to another path.",
+            shown(path)
+        )));
+    }
     match current() {
         Some(roots) => roots.check(path, access).map_err(EngineError::Other),
         None => Ok(path.to_path_buf()),

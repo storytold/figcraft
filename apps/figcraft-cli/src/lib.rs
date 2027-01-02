@@ -411,9 +411,9 @@ fn check(command: &Command) -> CliResult<()> {
     Ok(())
 }
 
-/// Whether two paths name the same existing file, through links and `.` and `..`.
+/// Whether two paths name the same existing file, through links (a hard link too) and `.` and `..`.
 fn same_file(a: &str, b: &str) -> bool {
-    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    std::fs::canonicalize(a).is_ok() && figcraft_engine::file_access::same_file(a, b)
 }
 
 /// Run the CLI on its arguments (without the program name), writing results to `out` and

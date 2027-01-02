@@ -26,7 +26,8 @@ when a signal ends the process. Output goes to stdout and diagnostics to stderr;
 (`figcraft-cli commands | head -1`) ends the run quietly instead of with a panic.
 
 Writing over the input is refused: `convert` and `run` with an output that is the input file
-(`--out` the same file as `--in`), and `export -o` or `render -o` naming the file they read, exit
+(`--out` the same file as `--in`), and `export -o` or `render -o` naming the file they read (also
+through a symbolic or hard link), exit
 with 2 and say so, rather than replacing the document. Pass `--in-place` to `convert` or `run` to
 mean it. `--in-place` with a different output file is a usage error too. `connect publish`
 saves into the design file by design, as described below.
@@ -316,7 +317,7 @@ frames, one page each), `.fig` (the whole file, experimental, as `export --forma
 (a board, experimental, as `export --format jam`), `.penpot`
 (the whole file as a Penpot 2.x archive, as `export --format penpot`).
 
-When converting from a `.penpot` file, import warnings are printed to stderr as `note:` lines.
+When `convert`, `export`, `render` or `run --in` reads a `.penpot` or `.xd` file, import warnings are printed to stderr as `note:` lines. When an `.xd` file holds more JSON than one import reads, `convert` and `run --in` refuse to write over it, also through a link to it; a `run --in` script step that saves or exports over it fails.
 `--strict` refuses to write a `.fig`, `.jam` or `.penpot` `<out>` that would leave out or change content,
 as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error,
 unless `--library` is given.

@@ -16,13 +16,19 @@ pub(crate) fn plain(text: &str) -> String {
 }
 
 pub fn load(path: &str, io: &mut Io) -> CliResult<Document> {
+    load_noting_parts(path, io).map(|(doc, _)| doc)
+}
+
+/// [`load`], with whether the import could only read a part of the file.
+fn load_noting_parts(path: &str, io: &mut Io) -> CliResult<(Document, bool)> {
     let (doc, notes) = load_noted(path)?;
-    if ext(path) == "penpot" {
+    let partial = over_budget(notes.iter().map(String::as_str));
+    if matches!(ext(path).as_str(), "penpot" | "xd") {
         for note in notes {
-            errln!(io, "note: {note}");
+            errln!(io, "note: {}", plain(&note));
         }
     }
-    Ok(doc)
+    Ok((doc, partial))
 }
 
 /// The document with the loader's notes (repairs of a damaged file, or import warnings).
@@ -56,6 +62,8 @@ fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
     if figcraft_engine::file_access::current().is_some() {
         return figcraft_engine::file_access::write(path, bytes).map_err(|e| CliError::Failed(e.to_string()));
     }
+    // Refuses a path that names the input being kept (`file_access::keeping`); unconfined, nothing else.
+    figcraft_engine::file_access::allow(path, figcraft_engine::file_access::Access::Write).map_err(|e| CliError::Failed(e.to_string()))?;
     std::fs::write(path, bytes).map_err(|e| CliError::Failed(format!("{path}: {e}")))
 }
 
@@ -343,7 +351,13 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     {
         return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
     }
-    let doc = load(file, io)?;
+    let (doc, partial) = load_noting_parts(file, io)?;
+    // A folder's file can be another name for the input, which must keep what the import left out.
+    figcraft_engine::file_access::keeping(partial.then_some(file), || export_doc(doc, out, t, (layout, video), io))
+}
+
+/// Writes `doc` for [`export`], with the folder layout and the video format asked for.
+fn export_doc(doc: Document, out: &str, t: &Target, (layout, video): (Option<&str>, Option<&str>), io: &mut Io) -> CliResult<i32> {
     // `.fig`: the whole file.
     if t.format.as_deref().map_or(ext(out) == "fig", |f| f.eq_ignore_ascii_case("fig")) {
         write(out, &fig_bytes(&doc, out, t.strict, io)?)?;
@@ -489,6 +503,22 @@ fn refuse_dropping_images(input: &str, out: &str, images_left_out: usize) -> Cli
     Ok(())
 }
 
+/// Whether the import `notes` say the JSON value budget left a part of the input out.
+fn over_budget<'a>(mut notes: impl Iterator<Item = &'a str>) -> bool {
+    notes.any(|n| n == figcraft_format::xd::OVER_BUDGET_NOTE)
+}
+
+/// Like [`refuse_dropping_images`], for an input the import could only read in part: `out` may be
+/// another name (a link) for it.
+fn refuse_dropping_parts(input: &str, out: &str, partial: bool) -> CliResult<()> {
+    if partial && figcraft_engine::file_access::same_file(input, out) {
+        return Err(CliError::Failed(format!(
+            "{out} wasn't written: parts of {input} were left out by the import's JSON value budget, and writing over it would delete them. Write to another path; {input} keeps them."
+        )));
+    }
+    Ok(())
+}
+
 fn refuse_dropping_images_from_script(input: Option<(&str, usize)>, active: &figcraft_engine::DocState, out: &str) -> CliResult<()> {
     if let Some((input, images_left_out)) = input {
         refuse_dropping_images(input, out, images_left_out)?;
@@ -502,9 +532,10 @@ fn refuse_dropping_images_from_script(input: Option<(&str, usize)>, active: &fig
 pub fn convert(input: &str, out: &str, libraries: &[String], strict: bool, io: &mut Io) -> CliResult<i32> {
     let (loaded, _) = figcraft_engine::cmd::file::load_path(input, None).map_err(|e| CliError::Failed(format!("can't open {input}: {e}")))?;
     refuse_dropping_images(input, out, loaded.images_past_budget)?;
-    if ext(input) == "penpot" {
+    refuse_dropping_parts(input, out, over_budget(loaded.issues.iter().map(String::as_str)))?;
+    if matches!(ext(input).as_str(), "penpot" | "xd") {
         for note in &loaded.issues {
-            errln!(io, "note: {note}");
+            errln!(io, "note: {}", plain(note));
         }
     }
     let doc = if libraries.is_empty() { loaded.doc } else { link_to_libraries(loaded.doc, libraries, out, strict, io)? };
@@ -602,10 +633,20 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let mut input_over_budget = None;
     let (mut s, input_images_left_out) = match input {
         Some(path) => {
             let mut s = Session::empty();
-            s.execute("file.open", &json!({"path": path})).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))?;
+            let opened = s.execute("file.open", &json!({"path": path})).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))?;
+            if over_budget(opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str)) {
+                input_over_budget = Some(path);
+            }
+            // The import notes, as `convert` prints them; stdout stays the step results.
+            if matches!(ext(path).as_str(), "penpot" | "xd") {
+                for note in opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    errln!(io, "note: {}", plain(note));
+                }
+            }
             let left_out = s.ds().map_err(|e| CliError::Failed(e.to_string()))?.images_lost_saving_to(path).unwrap_or(0);
             (s, left_out)
         }
@@ -618,13 +659,16 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     // them reports work that was rolled back.
     let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let mut failed_at = 0;
-    let outcome = s.grouped(&format!("run {script}"), |s| {
-        for (i, step) in steps.iter().enumerate() {
-            failed_at = i;
-            s.batch_step(&mut scope, &step.command, &step.params)?;
-            s.ui_requests.clear();
-        }
-        Ok(())
+    // A step's own save or export must not write over an input that was only read in part.
+    let outcome = figcraft_engine::file_access::keeping(input_over_budget, || {
+        s.grouped(&format!("run {script}"), |s| {
+            for (i, step) in steps.iter().enumerate() {
+                failed_at = i;
+                s.batch_step(&mut scope, &step.command, &step.params)?;
+                s.ui_requests.clear();
+            }
+            Ok(())
+        })
     });
     if let Err(e) = outcome {
         let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
@@ -648,6 +692,9 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     if let Some(out) = out {
         let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
         refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
+        if let Some(input) = input_over_budget {
+            refuse_dropping_parts(input, out, true)?;
+        }
         if ext(out) == "figcraft" {
             // Through the engine, so the version history is kept.
             write(out, &figcraft_engine::cmd::file::file_bytes_at(ds, out).map_err(|e| CliError::Failed(e.to_string()))?)?;
