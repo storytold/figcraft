@@ -1662,8 +1662,23 @@ pub(crate) fn settle_instance_bindings_on_load(doc: &mut Document) {
         }
         figcraft_layout::set_size(doc, id, w, h);
     }
+    // Outermost first. The layout is for the sides the file doesn't have: a layer it has both sides
+    // of is already in place, and resizing the layer around it would move it again.
+    let mut filled: Vec<_> = filled.into_iter().collect();
+    filled.sort_by_key(|f| doc.ancestors(*f).len());
     for frame in filled {
+        let from_layout = |n: &figcraft_doc::Node| {
+            n.bound.keys().any(|f| is_size(f)) && [n.child_layout.sizing_h, n.child_layout.sizing_v].iter().any(|s| *s != Sizing::Fixed)
+        };
+        let placed: Vec<_> = doc.subtree(frame).into_iter().filter_map(|i| doc.node_arc(i)).filter(|n| !from_layout(n)).cloned().collect();
         figcraft_layout::layout_frame(doc, frame, &crate::measure::TextMeasure);
+        for saved in placed {
+            if doc.node(saved.id).is_some_and(|n| *n != *saved)
+                && let Some(n) = doc.node_mut(saved.id)
+            {
+                *n = (*saved).clone();
+            }
+        }
     }
     doc.take_dirty();
     doc.mark_dirty(pending);
