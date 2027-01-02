@@ -218,3 +218,59 @@ fn imported_resizing_overrides_survive_relayout() {
     assert_eq!((sizing_h(&s, ia), node(&s, ia).width), (Sizing::Fill, 240.0));
     healthy(&s);
 }
+
+/// A layer that ignores its auto layout frame's flow follows its constraints when an instance gives
+/// that frame another size, and still does after an edit of the main builds the instance anew:
+/// with a width of the frame's own, and with one it takes from filling a wider instance.
+#[test]
+fn a_pinned_layer_in_a_resized_auto_layout_frame_keeps_its_distance_through_main_edits() {
+    for fills in [false, true] {
+        let mut s = Session::new();
+        let card = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "Card"})));
+        ex(&mut s, "node.set", json!({"id": card, "props": {"layout": "vertical", "padding": 0, "gap": 0, "sizingH": "fixed", "sizingV": "fixed"}}));
+        let row = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 60, "parent": card, "name": "Row"})));
+        let sizing = if fills { "fill" } else { "fixed" };
+        ex(&mut s, "node.set", json!({"id": row, "props": {"layout": "horizontal", "padding": 0, "gap": 0, "sizingH": sizing, "sizingV": "fixed"}}));
+        let pin = idv(&ex(&mut s, "shape.rectangle", json!({"x": 150, "y": 30, "width": 40, "height": 20, "parent": row, "props": {"name": "Pin"}})));
+        ex(&mut s, "node.set", json!({"id": pin, "props": {"absolute": true, "constraints": {"horizontal": "right"}}}));
+        ex(&mut s, "node.set", json!({"id": pin, "props": {"x": 150, "y": 30}}));
+        let c = idv(&ex(&mut s, "component.create", json!({"ids": [card]})));
+        let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 0, "y": 200})));
+        let (irow, ipin) = (copy_of(&s, i, row), copy_of(&s, i, pin));
+        ex(&mut s, "node.set", json!({"id": if fills { i } else { irow }, "props": {"width": 260}}));
+        let from_right = |s: &Session| node(s, irow).width - node(s, ipin).transform.translation().x - node(s, ipin).width;
+        assert_eq!((node(&s, irow).width, from_right(&s)), (260.0, 10.0), "fills {fills}");
+        ex(&mut s, "node.set", json!({"id": c, "props": {"clip": false}}));
+        assert_eq!((node(&s, irow).width, from_right(&s)), (260.0, 10.0), "fills {fills}, after an edit of the main");
+        ex(&mut s, "node.set", json!({"id": pin, "props": {"width": 50}}));
+        assert_eq!(node(&s, irow).width, 260.0);
+        healthy(&s);
+    }
+}
+
+/// A frame that already grew with the instance, by its own constraints, moves its pinned layers once.
+#[test]
+fn a_pinned_layer_moves_once_in_a_frame_that_grew_with_its_instance() {
+    for layout in ["none", "horizontal"] {
+        let mut s = Session::new();
+        let card = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "Card"})));
+        let row = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 60, "parent": card, "name": "Row"})));
+        if layout != "none" {
+            ex(&mut s, "node.set", json!({"id": row, "props": {"layout": layout, "padding": 0, "gap": 0, "sizingH": "fixed", "sizingV": "fixed"}}));
+        }
+        ex(&mut s, "node.set", json!({"id": row, "props": {"constraints": {"horizontal": "left_right"}}}));
+        let pin = idv(&ex(&mut s, "shape.rectangle", json!({"x": 150, "y": 30, "width": 40, "height": 20, "parent": row, "props": {"name": "Pin"}})));
+        ex(&mut s, "node.set", json!({"id": pin, "props": {"absolute": true, "constraints": {"horizontal": "right"}}}));
+        ex(&mut s, "node.set", json!({"id": pin, "props": {"x": 150, "y": 30}}));
+        let c = idv(&ex(&mut s, "component.create", json!({"ids": [card]})));
+        let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 0, "y": 200})));
+        let (irow, ipin) = (copy_of(&s, i, row), copy_of(&s, i, pin));
+        ex(&mut s, "node.set", json!({"id": irow, "props": {"minWidth": 100}}));
+        ex(&mut s, "node.set", json!({"id": i, "props": {"width": 260}}));
+        let from_right = |s: &Session| node(s, irow).width - node(s, ipin).transform.translation().x - node(s, ipin).width;
+        assert_eq!((node(&s, irow).width, from_right(&s)), (260.0, 10.0), "{layout}");
+        ex(&mut s, "node.set", json!({"id": c, "props": {"clip": false}}));
+        assert_eq!((node(&s, irow).width, from_right(&s)), (260.0, 10.0), "{layout}, after an edit of the main");
+        healthy(&s);
+    }
+}

@@ -69,6 +69,7 @@ pub(super) fn sync_instance_depth(
     if let Some(r) = doc.node_mut(inst) {
         *r = fresh;
     }
+    follow_kept_sizes(doc, &src, &map, &old);
     // A resized instance: children follow their constraints (auto layout re-flows later).
     let (iw, ih) = doc.node(inst).map(|n| (n.width, n.height)).unwrap_or((comp.width, comp.height));
     if (iw - comp.width).abs() > 1e-9 || (ih - comp.height).abs() > 1e-9 {
@@ -273,6 +274,23 @@ fn copy_layers(
     out
 }
 
+/// The layers of a frame that kept the size its own resizing or its auto layout parent gave it
+/// (copied at their main layers' places) follow their constraints from its main layer's size. Done
+/// before anything else resizes these frames, inner ones first: that moves their layers on from there.
+fn follow_kept_sizes(doc: &mut Document, src: &[NodeId], map: &BTreeMap<NodeId, NodeId>, old: &BTreeMap<NodeId, std::sync::Arc<Node>>) {
+    for s in src.iter().rev() {
+        let Some(nid) = map.get(s).copied() else { continue };
+        let Some(o) = old.get(&nid) else { continue };
+        let flows = |n: &Node| !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
+        if !o.overrides.contains("size")
+            && doc.node(nid).is_some_and(|n| n.kind.is_frame_like() && (o.overrides.contains("resizing") || flows(n)))
+            && let Some((mw, mh)) = doc.node(*s).map(|m| (m.width, m.height))
+        {
+            figcraft_layout::apply_constraints(doc, nid, mw, mh);
+        }
+    }
+}
+
 /// Geometry overrides of children win over constraints.
 fn follow_geometry_overrides(
     doc: &mut Document,
@@ -284,15 +302,6 @@ fn follow_geometry_overrides(
     for s in src {
         let Some(nid) = map.get(s).copied() else { continue };
         let Some(o) = old.get(&nid) else { continue };
-        // A frame that kept the size its own resizing or its auto layout parent gave it: its layers
-        // (copied at their main layers' places) follow their constraints from its main layer's size.
-        let flows = |n: &Node| !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
-        if !o.overrides.contains("size")
-            && doc.node(nid).is_some_and(|n| n.kind.is_frame_like() && n.layout.is_none() && (o.overrides.contains("resizing") || flows(n)))
-            && let Some((mw, mh)) = doc.node(*s).map(|m| (m.width, m.height))
-        {
-            figcraft_layout::apply_constraints(doc, nid, mw, mh);
-        }
         if !o.overrides.contains("size") && !o.overrides.contains("position") {
             continue;
         }
@@ -301,7 +310,8 @@ fn follow_geometry_overrides(
         if o.overrides.contains("size") {
             // Through set_size so vector networks scale with the box.
             figcraft_layout::set_size(doc, nid, o.width, o.height);
-            if doc.node(nid).is_some_and(|n| n.kind.is_frame_like() && n.layout.is_none()) {
+            // In a frame with auto layout, those of its layers that ignore it.
+            if doc.node(nid).is_some_and(|n| n.kind.is_frame_like()) {
                 figcraft_layout::apply_constraints(doc, nid, ow, oh);
             }
         }
