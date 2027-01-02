@@ -97,6 +97,25 @@ fn one_plus_lighter_fill_on_a_shape_is_a_plain_fill() {
     }
 }
 
+/// The system's plus lighter adds the alphas up too: `#666` at 50% over `#666` at 50% covers all
+/// of what is under them, the other way three quarters.
+#[test]
+fn plus_lighter_adds_alphas_on_a_page_drawn_as_the_system_draws() {
+    for (system, want) in [(false, [166, 166, 166]), (true, [102, 102, 102])] {
+        let (mut d, p) = page();
+        if let NodeKind::Page { system_drawing, background, .. } = &mut d.get_mut(p).unwrap().kind {
+            (*system_drawing, *background) = (system, Color::WHITE);
+        }
+        let mut under = Paint::solid(hex("666666"));
+        under.opacity = 0.5;
+        let id = d.create(p, NodeKind::Rectangle, "L", 40.0, 40.0, 120.0, 120.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        (n.fills, n.blend) = (vec![under, blended("666666", 0.5, BlendMode::PlusLighter)], BlendMode::Normal);
+        let got = px(&render(&d), 100, 100);
+        assert!(near(got, want, 2), "{system}: {got:?} want {want:?}");
+    }
+}
+
 #[test]
 fn a_pass_through_frames_fills_blend_with_the_backdrop_under_its_shadows() {
     for effects in [vec![], vec![faint()]] {
