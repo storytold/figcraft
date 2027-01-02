@@ -492,6 +492,11 @@ fn paints_a_box(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Ellipse { .. } | NodeKind::Rectangle | NodeKind::Group) || n.kind.is_frame_like()
 }
 
+/// Whether an ellipse's box is square, so a circle fills it.
+fn is_circle(n: &Node) -> bool {
+    (n.width - n.height).abs() < 0.01
+}
+
 /// A gradient's sorted stops as (position, colour), the paint's opacity folded into each colour.
 /// A lone stop is written twice (at 1 as well), since Android and Flutter need two colours.
 fn gradient_stops(g: &Gradient, opacity: f32) -> Vec<(f64, Color)> {
@@ -1703,6 +1708,26 @@ mod tests {
             "Column()\n    .backgroundColor('#FFFFFF')\n    .borderRadius(8)\n    .width(200)\n    .height(100)\n"
         );
         assert_eq!(code_for(doc, e, CodeLang::ArkUi), "Ellipse({ width: 200, height: 100 })\n    .fill('#FFFFFF')\n");
+    }
+
+    /// A radius of half the shorter side makes a pill, and a circle fits the shorter side: neither
+    /// is the ellipse of a box whose sides differ.
+    #[test]
+    fn an_ellipse_wider_than_tall_is_no_pill_or_circle_in_code() {
+        let mut s = Session::new();
+        let oval = fill_layer(&mut s, "ellipse", 100.0, vec![figcraft_color::Paint::solid(Color::WHITE)]);
+        let circle = fill_layer(&mut s, "ellipse", 200.0, vec![figcraft_color::Paint::solid(Color::WHITE)]);
+        let doc = s.doc().unwrap();
+        for (lang, round, elliptical) in [
+            (CodeLang::Tailwind, "rounded-full", "rounded-[50%]"),
+            (CodeLang::Compose, "CircleShape", "addOval("),
+            (CodeLang::Flutter, "BoxShape.circle", "Radius.elliptical(100, 50)"),
+        ] {
+            let code = code_for(doc, oval, lang);
+            assert!(!code.contains(round) && code.contains(elliptical), "{code}");
+        }
+        assert!(code_for(doc, circle, CodeLang::Compose).contains("CircleShape"));
+        assert!(code_for(doc, circle, CodeLang::Flutter).contains("BoxShape.circle"));
     }
 
     #[test]

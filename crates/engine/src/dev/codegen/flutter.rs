@@ -4,8 +4,8 @@ use super::swift::one_line;
 use super::{
     CodeLang, CrossAlign, Ctx, Document, GradientKind, ImagePaint, ImageScaleMode, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId,
     NodeKind, Paint, PaintKind, Param, Sizing, TextAlignH, TextDecoration, crop_frame, drop_shadow, first_fill, gradient_axis, gradient_stops,
-    image_asset, kotlin_color, literal, native_gradient_kind, num, num6, paints_a_box, pattern_notes, radius, stroke_color, text_paints, tile_scale,
-    visible_fills,
+    image_asset, is_circle, kotlin_color, literal, native_gradient_kind, num, num6, paints_a_box, pattern_notes, radius, stroke_color, text_paints,
+    tile_scale, visible_fills,
 };
 
 // ------------------------------------------------------------------ Flutter (Dart)
@@ -177,7 +177,12 @@ fn box_decoration(n: &Node, pad: &str, fill: Option<&str>, stroke: bool, shadow:
         parts.push(f.to_string());
     }
     if matches!(n.kind, NodeKind::Ellipse { .. }) {
-        parts.push("shape: BoxShape.circle".into());
+        // `BoxShape.circle` is as wide as the shorter side.
+        parts.push(if is_circle(n) {
+            "shape: BoxShape.circle".into()
+        } else {
+            format!("borderRadius: BorderRadius.all(Radius.elliptical({}, {}))", num(n.width / 2.0), num(n.height / 2.0))
+        });
     } else if radius(n) > 0.0 {
         parts.push(format!("borderRadius: BorderRadius.circular({})", num(radius(n))));
     }

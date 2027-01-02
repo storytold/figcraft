@@ -281,7 +281,8 @@ fn decl(key: &str, value: &str) -> Vec<(String, String)> {
         ("margin-inline", "auto") => kw("mx-auto"),
         ("gap", v) => one(spacing("gap", v)),
         ("padding", v) => padding(v),
-        ("border-radius", "50%") => kw("rounded-full"),
+        // An ellipse: `rounded-full` is a pill where the sides differ.
+        ("border-radius", "50%") => kw("rounded-[50%]"),
         ("border-radius", v) if v.strip_suffix("px").and_then(|n| n.parse::<f64>().ok()).is_some_and(|r| r >= 999.0) => kw("rounded-full"),
         ("border-radius", v) if v.contains(' ') && var_name(v).is_none() => one(format!("rounded-{}", arb(v))),
         ("border-radius", v) => one(util("rounded", "radius", v, "")),

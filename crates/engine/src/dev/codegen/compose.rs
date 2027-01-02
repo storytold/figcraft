@@ -1,8 +1,8 @@
 use super::swift::one_line;
 use super::{
     CodeLang, Color, CrossAlign, Ctx, GradientKind, ImageScaleMode, LayoutMode, MainAlign, Node, NodeId, NodeKind, PADDING, Paint, PaintKind,
-    crop_frame, drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6,
-    paints_a_box, pattern_notes, radius, stroke_color, text_paints, tile_scale, visible_fills,
+    crop_frame, drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, indent, is_circle, literal, named, native_gradient_kind, num,
+    num6, paints_a_box, pattern_notes, radius, stroke_color, text_paints, tile_scale, visible_fills,
 };
 use figcraft_doc::{AutoLayout, Document};
 
@@ -251,7 +251,11 @@ fn compose_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
                 }
             }
         }
-        NodeKind::Ellipse { .. } => out.push_str(&format!("{pad}Box(modifier = {})\n", modifier(doc, n, "CircleShape", false))),
+        NodeKind::Ellipse { .. } => {
+            // `CircleShape` is a pill where the sides differ.
+            let shape = if is_circle(n) { "CircleShape" } else { "GenericShape { size, _ -> addOval(Rect(Offset.Zero, size)) }" };
+            out.push_str(&format!("{pad}Box(modifier = {})\n", modifier(doc, n, shape, false)));
+        }
         NodeKind::Rectangle => out.push_str(&format!("{pad}Box(modifier = {})\n", modifier(doc, n, &shape, false))),
         k if k.is_frame_like() || matches!(k, NodeKind::Group) => {
             let children = ctx.kids(n);
