@@ -298,3 +298,25 @@ fn signals_never_reach_the_document_or_the_log() {
     assert_eq!(after.log, before.log);
     assert!(s.take_journal().is_empty(), "nothing for the store to keep");
 }
+
+#[test]
+fn branch_cursors_are_ephemeral_and_validated() {
+    use crate::message::BranchCursor;
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    let mut relay = |sig| signals(&s.receive(a, ClientMsg::Signal(sig)), b);
+    for point in [None, Some((figcraft_doc::NodeId(1), 3.5, -1.0))] {
+        let c = BranchCursor { branch: "review_A-1".into(), point };
+        let sent = Signal::branch_cursor(Some(&c));
+        assert_eq!(sent.branch_cursor_of(), Some(c));
+        assert_eq!(relay(sent.clone()), vec![(a, sent)]);
+    }
+    let clear = Signal::branch_cursor(None);
+    assert_eq!(relay(clear.clone()), vec![(a, clear)]);
+    for text in ["#", "a 2", "a 2 NaN 4", "a 2 3 inf", "a 2 3 4 extra", &"x".repeat(65)] {
+        assert!(relay(Signal { kind: Signal::BRANCH_CURSOR.into(), text: text.into() }).is_empty());
+    }
+    let (c, out) = s.join(hello(&client_version())).unwrap();
+    assert!(signals(&out, c).iter().all(|(_, sig)| sig.kind != Signal::BRANCH_CURSOR));
+}

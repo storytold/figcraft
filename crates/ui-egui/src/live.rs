@@ -107,6 +107,8 @@ pub struct LiveUi {
     /// The session this window showed at its last frame (0: none): what belongs to one session
     /// (cursors, chats, the pointer handed over, your chat box, a report) goes when another shows.
     session: SessionId,
+    canvas_tab: Option<u64>,
+    pointer_pending: bool,
     /// Where each remote cursor is drawn (page coordinates), gliding to where it was reported.
     shown: BTreeMap<u32, (f64, f64)>,
     /// The UI clock at the last cursor frame.
@@ -275,10 +277,13 @@ fn chat_bubble(painter: &egui::Painter, tip: Pos2, name: Option<&str>, text: &st
 
 /// Hand the pointer's page position to the session when it moved (or the view under it did).
 pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
-    let (id, live) = (app.session.live().id, app.session.live().status == Status::Live);
+    let people = app.session.people_live();
+    let (id, live) = (people.id, people.status == Status::Live);
+    let tab = app.session.ds().ok().map(|d| d.uid);
     let ui = &mut app.ui.live;
     // Another tab came to the front, or this file's session started or ended.
-    if std::mem::replace(&mut ui.session, id) != id {
+    let changed = std::mem::replace(&mut ui.canvas_tab, tab) != tab;
+    if std::mem::replace(&mut ui.session, id) != id || changed {
         ui.shown.clear();
         ui.chat_seen.clear();
         ui.seen = None;
@@ -289,6 +294,13 @@ pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
         ui.seen = None;
         return;
     }
+    // A background window leaving its canvas must not clear the focused branch's point.
+    if app.windows.current != app.windows.focused && app.session.presence_branch().is_some() {
+        ui.pointer_pending = true;
+        return;
+    }
+    // Refocusing by keyboard may leave the pointer outside the canvas. Forward that None too.
+    let pending = std::mem::take(&mut ui.pointer_pending);
     // A button pressed and let go within one frame (a quick click) counts as well as one held.
     let (hover, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()));
     let hover = hover.filter(|p| app.canvas.rect.contains(*p));
@@ -298,17 +310,22 @@ pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
     let busy = pressed || app.session.tool.busy();
     // Handed over when the pointer moved, and also when it became busy or idle without moving: a
     // click between two halves of a wave starts the wave over.
-    if at != app.ui.live.seen || busy != app.ui.live.busy {
+    if changed || pending || at != app.ui.live.seen || busy != app.ui.live.busy {
         app.ui.live.seen = at;
         app.ui.live.busy = busy;
         let screen = hover.filter(|_| !busy).map(|p| (f64::from(p.x), f64::from(p.y)));
         app.session.live_pointer(at, screen);
+        if app.session.presence_branch().is_some() {
+            // Flush the last coalesced point even if the pointer stops moving.
+            ctx.request_repaint_after(std::time::Duration::from_millis(75));
+        }
     }
 }
 
 /// Others' selections and cursors on the canvas, and the frame around it while following.
 pub fn draw(app: &mut FigApp, painter: &egui::Painter, ctx: &egui::Context) {
-    let live = app.session.live();
+    let live = app.session.people_live();
+    let branch = app.session.presence_branch().map(|(_, id)| id);
     if live.peers.is_empty() {
         app.ui.live.shown.clear();
         app.ui.live.chat_seen.clear();
@@ -326,8 +343,8 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter, ctx: &egui::Context) {
     let Ok(ds) = app.session.ds() else { return };
     let (doc, page, shared) = (ds.doc.clone(), ds.page, app.session.live_shared());
     let mut cursors = Vec::new();
-    for (id, p) in &live.presence {
-        let Some(peer) = live.peers.get(id) else { continue };
+    for (id, peer) in &live.peers {
+        let Some(p) = live.peer_presence(*id, branch) else { continue };
         let fill = color(&peer.color);
         // Selections only mean something on the same page of the same (synced) document.
         if shared
@@ -345,12 +362,14 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter, ctx: &egui::Context) {
         // you look at.
         if let Some((pg, x, y)) = p.cursor
             && ds.view.multiplayer_cursors
-            && (pg == page || !shared)
+            && (pg == page || (!shared && branch.is_none()))
         {
             cursors.push((*id, peer.name.clone(), fill, (x, y)));
         }
     }
-    if let Some(peer) = live.follow.and_then(|f| live.peers.get(&f)) {
+    if branch.is_none()
+        && let Some(peer) = live.follow.and_then(|f| live.peers.get(&f))
+    {
         follow_frame(painter, app.canvas.rect, &peer.name, color(&peer.color));
     }
     let dt = (now - app.ui.live.last).clamp(0.0, 0.1);
@@ -672,7 +691,8 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     const R: f32 = AVATAR_R;
     const STEP: f32 = AVATAR_STEP;
     let cy = area.center().y;
-    let live = app.session.live();
+    let live = app.session.people_live();
+    let on_branch = app.session.presence_branch().is_some();
     let me_name = match live.info.as_ref() {
         Some(i) if !i.name.is_empty() => i.name.clone(),
         _ => app.session.prefs.user_name.clone(),
@@ -682,9 +702,9 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         (fill, text_on(fill))
     });
     let peers: Vec<(u32, String, Color32)> = live.peers.values().map(|p| (p.client_id, p.name.clone(), color(&p.color))).collect();
-    let follow = live.follow;
+    let follow = live.follow.filter(|_| !on_branch);
     let (in_session, spotlighting) = (live.status == Status::Live, live.spotlighting);
-    let can_remove = figcraft_engine::live::can_remove_people(&app.session);
+    let can_remove = !on_branch && figcraft_engine::live::can_remove_people(&app.session);
     let mut remove = None;
     let agent = agent::shown(app, ui.ctx()).map(|p| p.name.clone());
     // Room for the avatars after yours (and the agent's) and the chevron.
@@ -695,7 +715,7 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     avatar_with_ink(ui.painter(), pos2(x, cy), R, &me_name, me_fill, me_ink);
     // Your avatar's menu: spotlight.
     let mut spotlight = false;
-    if in_session {
+    if in_session && !on_branch {
         let c = pos2(x, cy);
         let resp = ui.interact(Rect::from_center_size(c, vec2(2.0 * R, 2.0 * R)), ui.scope_id().with("live_me"), Sense::click());
         a11y::menu_button(&resp, tr("You"), a11y::menu_open(&resp));
@@ -714,14 +734,21 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         x += STEP;
         let c = pos2(x, cy);
         let following = follow == Some(*id);
-        let tip = if following { trf("Stop following {name}", &[("name", name)]) } else { trf("Follow {name}", &[("name", name)]) };
+        let can_follow = !on_branch && (following || live.peer_branch(*id).is_none());
+        let tip = if !can_follow {
+            people_label(app, name, live.peer_branch(*id))
+        } else if following {
+            trf("Stop following {name}", &[("name", name)])
+        } else {
+            trf("Follow {name}", &[("name", name)])
+        };
         let resp = ui.interact(Rect::from_center_size(c, vec2(2.0 * R, 2.0 * R)), ui.scope_id().with(("live_avatar", id)), Sense::click()).tip(tip);
         ring(ui, c);
         avatar(ui.painter(), c, R, name, *fill);
         if following || resp.hovered() {
             ui.painter().circle_stroke(c, R + 2.5, Stroke::new(2.0, *fill));
         }
-        if resp.clicked() {
+        if can_follow && resp.clicked() {
             clicked = Some(*id);
         }
         if can_remove {
@@ -769,6 +796,18 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     }
 }
 
+/// Resolve the branch locally so renames are reflected in the menu.
+fn people_label(app: &FigApp, name: &str, branch: Option<&str>) -> String {
+    if let Some(id) = branch {
+        let label = app.session.people_branch_name(id).unwrap_or(id);
+        format!("{name} · {label}")
+    } else if app.session.people_live().shared_branches {
+        format!("{name} · {}", tr("Main"))
+    } else {
+        name.to_owned()
+    }
+}
+
 /// The people row's chevron menu: you and everyone else; the person clicked (to follow).
 fn people_menu(
     app: &FigApp,
@@ -785,9 +824,12 @@ fn people_menu(
                 avatar(p, pos2(r.max.x - 15.0, r.center().y), 8.0, label, fill)
             })
         };
-        row(ui, &trf("{name} (you)", &[("name", &me_name)]), me_fill, false);
+        let here = app.session.presence_branch().map(|(_, id)| id);
+        let me = trf("{name} (you)", &[("name", &me_name)]);
+        row(ui, &people_label(app, &me, here), me_fill, false);
         for (id, name, fill) in peers {
-            if row(ui, name, *fill, follow == Some(*id)) {
+            let branch = app.session.people_live().peer_branch(*id);
+            if row(ui, &people_label(app, name, branch), *fill, follow == Some(*id)) && here.is_none() && (branch.is_none() || follow == Some(*id)) {
                 clicked = Some(*id);
                 ui.close();
             }
@@ -795,7 +837,7 @@ fn people_menu(
         if peers.is_empty() {
             widgets::label(
                 ui,
-                if app.session.live().status.active() { tr("Nobody else is here yet") } else { tr("Not in a live session") },
+                if app.session.people_live().status.active() { tr("Nobody else is here yet") } else { tr("Not in a live session") },
                 t.text_secondary,
             );
         }
@@ -1833,7 +1875,7 @@ fn published_dialog(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Live session state for `ui.inspect`.
 pub fn inspect(app: &FigApp) -> serde_json::Value {
-    let l = app.session.live();
+    let l = app.session.people_live();
     json!({
         "session": (l.id != 0).then_some(l.id),
         "sessions": app.session.live.iter().count(),

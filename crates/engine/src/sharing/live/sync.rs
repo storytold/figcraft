@@ -436,6 +436,12 @@ impl Session {
     /// `mine` picks: a window calls it every frame it draws, after input, for the documents it
     /// holds.
     pub fn live_sync_in(&mut self, mine: impl Fn(Option<u64>) -> bool) {
+        self.live_sync_window(mine, true);
+    }
+
+    /// A detached branch may belong to a different window than its parent.
+    /// Only the focused window publishes branch changes, including the return to Main.
+    pub fn live_sync_window(&mut self, mine: impl Fn(Option<u64>) -> bool, focused: bool) {
         // A recovery copy whose session was left has its outcome too.
         if !self.live.recovering.is_empty() {
             self.online_recoveries();
@@ -444,8 +450,14 @@ impl Session {
             return;
         }
         self.live_closed();
-        let ids: Vec<SessionId> = self.live.sessions.values().filter(|l| l.status == Status::Live && mine(l.doc_uid)).map(|l| l.id).collect();
+        let ids: Vec<SessionId> = self.live.sessions.values().filter(|l| l.status == Status::Live).map(|l| l.id).collect();
         for id in ids {
+            if focused {
+                self.present_branch(id);
+            }
+            if !self.live.get(id).is_some_and(|l| mine(l.doc_uid)) {
+                continue;
+            }
             self.live_deferred(id);
             if let Some(uid) = self.live.get(id).and_then(|l| l.doc_uid) {
                 self.live_edit(uid, None);
@@ -524,7 +536,12 @@ impl Session {
         Ok(())
     }
 
-    /// The active document's session as JSON (`collab.peers`), with every session in brief.
+    /// The people visible on this canvas (collab.peers), including a shared branch's parent.
+    pub fn people_summary(&self) -> Value {
+        self.summary(self.people_live())
+    }
+
+    /// The active document's own session for command results, including its invite links.
     pub fn live_summary(&self) -> Value {
         self.summary(self.live())
     }
@@ -546,15 +563,16 @@ impl Session {
             let layer = synced.and_then(|d| d.doc.node(e.node)).map(|n| n.name.as_str());
             json!({"node": e.node, "layer": layer, "caret": e.caret, "selection": e.selection})
         };
+        let branch = self.presence_branch().filter(|(uid, _)| Some(*uid) == l.doc_uid).map(|(_, id)| id);
         let peers: Vec<Value> = l
             .peers
             .values()
             .map(|p| {
-                let presence = l.presence.get(&p.client_id);
+                let presence = l.peer_presence(p.client_id, branch);
                 let typing = presence.and_then(|pr| pr.editing_text.as_deref()).map(editing);
                 let chat = l.chats.get(&p.client_id);
                 let hand = super::high_five::hand_json(&l.hands, p.client_id);
-                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "highFive": hand, "presence": presence})
+                json!({"branch": l.peer_branch(p.client_id), "id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "highFive": hand, "presence": presence})
             })
             .collect();
         let mine = synced.and_then(|d| d.text_edit.as_ref()).map(|t| editing(&editing_of(t)));
@@ -579,6 +597,7 @@ impl Session {
             })
             .collect();
         json!({
+            "branch": branch,
             "available": self.live.available(),
             "canHost": self.live.can_host(),
             "session": (l.id != NO_SESSION).then_some(l.id),
