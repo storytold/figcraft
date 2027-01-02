@@ -1,5 +1,5 @@
 //! The Icons tab (#1300). The downloaded icon libraries' icons show as tiles, searched by name
-//! and shown in one variant. A click places the icon in the middle of the view, at the size and in
+//! and shown in one variant. Drag to a page point or click for the view centre, at the size and in
 //! the colour set above the tiles (`icons.insert`). A library that isn't downloaded yet offers
 //! Download. That click is the user's own action, so it also allows downloading icon libraries;
 //! agents can't turn that on. Desktop only.
@@ -125,7 +125,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     };
     // A new ranking starts at its best matches, wherever the list was scrolled to.
     if let Some(name) = tiles(ui, lib, &c, &found, fresh) {
-        app.run("icons.insert", json!({"library": lib.id, "variant": c.variant, "name": name, "size": c.size, "color": c.color.to_css_hex()}));
+        app.run("icons.insert", insert_params(lib, &c, &name));
     }
     ui.data_mut(|d| d.insert_temp(choice_id, c));
 }
@@ -408,7 +408,7 @@ fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice, found: &[&str], to_top:
             for (k, &name) in found.iter().skip(row * cols).take(cols).enumerate() {
                 let tile = Rect::from_min_size(pos2(r.min.x + PAD + k as f32 * (tile_w + GAP), r.min.y), vec2(tile_w, tile_w));
                 let tile = widgets::flip_rect(rtl, r, tile);
-                let resp = ui.interact(tile, Id::unique(("icon_tile", lib.id, &c.variant, name)), Sense::click());
+                let resp = ui.interact(tile, Id::unique(("icon_tile", lib.id, &c.variant, name)), Sense::click_and_drag());
                 a11y::button(&resp, name);
                 a11y::ring_around(ui, tile, &resp);
                 if resp.hovered() || resp.has_focus() {
@@ -428,11 +428,17 @@ fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice, found: &[&str], to_top:
                         None
                     }
                 };
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    resp.dnd_set_drag_payload(DraggedIcon { params: insert_params(lib, c, name), preview: tex.clone(), size: c.size });
+                }
                 if let Some(tex) = tex {
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(tex.id(), Rect::from_center_size(tile.center(), Vec2::splat(GLYPH)), uv, Color32::WHITE);
                 }
-                if resp.on_hover_text(trf("{name}\nClick to place it in the middle of the view.", &[("name", &name)])).clicked() {
+                if resp
+                    .on_hover_text(trf("{name}\nClick to place it in the middle of the view, or drag it onto the canvas.", &[("name", &name)]))
+                    .clicked()
+                {
                     clicked = Some(name.to_string());
                 }
             }
@@ -440,6 +446,42 @@ fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice, found: &[&str], to_top:
     });
     ui.data_mut(|d| d.insert_temp(thumbs_id, thumbs));
     clicked
+}
+
+fn insert_params(lib: &Library, c: &Choice, name: &str) -> serde_json::Value {
+    json!({"library": lib.id, "variant": c.variant, "name": name, "size": c.size, "color": c.color.to_css_hex()})
+}
+
+struct DraggedIcon {
+    params: serde_json::Value,
+    preview: Option<egui::TextureHandle>,
+    size: f64,
+}
+
+/// Only the canvas accepts the drag. The payload expires on Escape or a release anywhere else.
+pub(crate) fn canvas_drop(app: &mut FigApp, canvas: &egui::Response) {
+    let Some(icon) = canvas.dnd_hover_payload::<DraggedIcon>() else { return };
+    let ctx = &canvas.ctx;
+    let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) else { return };
+    if crate::a11y::blocked(app) {
+        return;
+    }
+    if ctx.input(|i| i.pointer.primary_released()) {
+        egui::DragAndDrop::clear_payload(ctx);
+        if !crate::menus::dev_mode_refuses(app, "icons.insert") {
+            let at = app.to_page(pos);
+            let mut params = icon.params.clone();
+            params["x"] = json!(at.x);
+            params["y"] = json!(at.y);
+            app.run("icons.insert", params);
+        }
+    } else if let Some(tex) = &icon.preview
+        && let Ok(ds) = app.session.ds()
+    {
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, canvas.id.with("icon_drag"))).with_clip_rect(canvas.rect);
+        let rect = Rect::from_center_size(pos, Vec2::splat((icon.size * ds.view.zoom) as f32));
+        painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    }
 }
 
 /// Icon `name` drawn in `tint` at a tile's size in physical pixels.
@@ -510,5 +552,69 @@ mod tests {
         assert!(!add_point(&mut strokes, (2.0, 5.0), true), "nor can a new one start");
         assert_eq!(strokes.iter().map(Vec::len).sum::<usize>(), max);
         assert!(icons::sketch::sketch_shape(&strokes).is_ok(), "a full drawing is still searched");
+    }
+
+    #[test]
+    fn drag_a_tile_to_a_zoomed_canvas_or_cancel_it() {
+        use crate::layers_drag_tests::Ui as Harness;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("figcraft-drag-icons-{}-{:?}", std::process::id(), std::thread::current().id()));
+        struct TestIcons(std::path::PathBuf);
+        impl Drop for TestIcons {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = TestIcons(dir.clone());
+        icons::use_dir(dir.clone());
+        assert_eq!(icons::dir().as_ref(), Some(&dir));
+        let lib = &LIBRARIES[0];
+        let variant = lib.variants[0];
+        let folder = dir.join(lib.id).join(variant);
+        fs::create_dir_all(&folder).unwrap();
+        // An original triangle for this test. No icon pack is downloaded.
+        fs::write(
+            folder.join("peak.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M1 22L10 3L23 22Z"/></svg>"#,
+        )
+        .unwrap();
+        let mut u = Harness::new(figcraft_engine::Session::new());
+        u.app.ui.left_tab = crate::LeftTab::Icons;
+        u.app.run("view.set", json!({"zoom":2.5,"cx":-70,"cy":80}));
+        u.ctx.enable_accesskit();
+        let tile = Id::unique(("icon_tile", lib.id, variant, "peak"));
+        u.frame(vec![]);
+        let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+        let button = tree.nodes.iter().find(|(id, _)| *id == tile.accesskit_id()).unwrap();
+        assert_eq!(button.1.role(), egui::accesskit::Role::Button);
+        assert_eq!(button.1.label(), Some("peak"));
+        let start = u.ctx.read_response(tile).unwrap().rect.center();
+        let end = u.app.canvas.rect.center() + vec2(128.0, 72.0);
+        let point = u.app.to_page(end);
+        let steps = u.app.session.ds().unwrap().history.undo.len();
+        let outside = start + vec2(0.0, 70.0);
+        u.drag_to(start, outside);
+        u.button(outside, false);
+        assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps);
+        u.drag_to(start, end);
+        crate::component_swap_search_tests::key(&mut u, egui::Key::Escape);
+        u.button(end, false);
+        assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps);
+        u.drag_to(start, end);
+        u.button(end, false);
+        let selection = u.app.session.selection();
+        let [placed] = selection[..] else { panic!("a drop selects the inserted icon") };
+        let bounds = u.app.session.doc().unwrap().world_bounds(placed).unwrap();
+        assert!((bounds.center() - point).hypot() < 1.0, "the release point is the centre, rounded to the page pixel");
+        u.app.run("edit.undo", json!({}));
+        assert!(!u.app.session.doc().unwrap().contains(placed));
+        u.ctx.memory_mut(|m| m.request_focus(tile));
+        crate::component_swap_search_tests::key(&mut u, egui::Key::Enter);
+        let center = u.app.to_page(u.app.canvas.rect.center());
+        let again = u.app.session.selection()[0];
+        let bounds = u.app.session.doc().unwrap().world_bounds(again).unwrap();
+        assert!((bounds.center() - center).hypot() < 1.0);
     }
 }

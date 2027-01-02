@@ -661,7 +661,9 @@ whatever FigCraft's settings say, as above.
   library?, variant?, limit?}` finds icons by name (`{icons: [{library, variant, name}], total}`),
   and `icons.insert {library, name, variant?, size?, color?, x?, y?}` places one as a frame of
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
-  24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
+  24) and drawn in `color` (default black), and selects it (`{id}`). In the desktop Icons tab,
+  dragging a tile onto the canvas supplies the release point in page coordinates. Clicking or
+  pressing Enter on the tile uses the view centre. Escape cancels a drag. Variants: Phosphor
   `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`; Hugeicons Free
   `regular` (Stroke Rounded). Tabler (`tabler`) offers `regular` for outlines and `fill` for filled icons.
   Lucide (`lucide`) has `regular`. For example, after `icons.download {"library":"hugeicons"}` finishes,
