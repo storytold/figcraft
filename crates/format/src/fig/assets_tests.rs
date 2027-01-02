@@ -887,6 +887,7 @@ fn sized() -> (Document, [NodeId; 3]) {
             td.style.font_size *= 1.5;
         }
     }
+    doc.node_mut(insts[2]).unwrap().scale_factor = 1.5;
     (doc, insts)
 }
 

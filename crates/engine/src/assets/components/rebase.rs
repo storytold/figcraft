@@ -290,10 +290,10 @@ pub fn keep_resized(doc: &mut Document, inst: NodeId) {
     let Some(n) = doc.node(inst).filter(|_| !inside_instance(doc, inst)) else { return };
     let NodeKind::Instance { component, .. } = n.kind else { return };
     let Some(m) = doc.node(component) else { return };
-    let k = drawn_scale(doc, inst, component);
+    let k = n.scale_factor;
     let own = |field: &str, size: f64, main: f64, sizing: Sizing| {
         let from_variable = n.bound.get(field).is_some_and(|v| m.bound.get(field) == Some(v));
-        sizing == Sizing::Fixed && !from_variable && (size - main * k).abs() > 1e-3 * size.abs().max(1.0)
+        sizing == Sizing::Fixed && !from_variable && (size - main * k).abs() > 1e-6 * size.abs().max(1.0)
     };
     if (own("width", n.width, m.width, n.child_layout.sizing_h) || own("height", n.height, m.height, n.child_layout.sizing_v))
         && let Some(n) = doc.node_mut(inst)

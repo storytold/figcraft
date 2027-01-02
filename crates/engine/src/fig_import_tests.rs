@@ -92,8 +92,8 @@ fn opened_fig_links_instance_layers_by_identity_not_by_name() {
 }
 
 /// An instance resized in Figma keeps its size when an edit to its main rebuilds it, like one resized
-/// here; the others still follow the main: an untouched one, a scaled one, one that hugs its content
-/// and one sized by a variable in another mode.
+/// here, also in proportion or by half a pixel. The others still follow the main: an untouched one, a
+/// scaled one, one that hugs its content and one sized by a variable in another mode.
 #[test]
 fn opened_fig_keeps_the_own_size_of_a_resized_instance() {
     let mut s = Session::new();
@@ -116,6 +116,7 @@ fn opened_fig_keeps_the_own_size_of_a_resized_instance() {
     s.execute("node.set", &json!({"id": dot, "props": {"constraints": {"horizontal": "scale", "vertical": "scale"}}})).unwrap();
     let icon = make(&mut s, "component.create", json!({"ids": [icon]}));
     let phone = make(&mut s, "frame.create", json!({"x": 1000, "y": 900, "width": 700, "height": 200, "name": "Phone"}));
+    let holder = make(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 100, "height": 100, "name": "Holder"}));
     for (name, main, parent) in [
         ("Resized", card, None),
         ("Plain", card, None),
@@ -123,12 +124,16 @@ fn opened_fig_keeps_the_own_size_of_a_resized_instance() {
         ("Hugging", tag, None),
         ("In mode", strip, Some(phone)),
         ("Small icon", icon, None),
+        ("Nearly", card, None),
+        ("Scaled, placed", card, Some(holder)),
     ] {
         let i = make(&mut s, "instance.create", json!({"component": main, "x": 1000, "y": 0, "parent": parent}));
         s.execute("node.set", &json!({"id": i, "props": {"name": name}})).unwrap();
         match name {
             "Resized" => drop(s.execute("node.set", &json!({"id": i, "props": {"width": 300}})).unwrap()),
             "Scaled" => drop(s.execute("transform.scale", &json!({"ids": [i], "factor": 0.5})).unwrap()),
+            "Nearly" => drop(s.execute("node.set", &json!({"id": i, "props": {"width": 599.5}})).unwrap()),
+            "Scaled, placed" => drop(s.execute("transform.scale", &json!({"ids": [i], "factor": 0.7})).unwrap()),
             "Small icon" => drop(s.execute("node.set", &json!({"id": i, "props": {"width": 16, "height": 16}})).unwrap()),
             "Hugging" => {
                 let copy = s.doc().unwrap().node(i).unwrap().children[0];
@@ -137,14 +142,15 @@ fn opened_fig_keeps_the_own_size_of_a_resized_instance() {
             _ => {}
         }
     }
+    make(&mut s, "component.create", json!({"ids": [holder]}));
     s.execute("variable.setMode", &json!({"ids": [phone], "collection": "Screen", "mode": "Mobile"})).unwrap();
 
     let (bytes, _) = figcraft_format::fig::export(s.doc().unwrap(), None).unwrap();
     let mut s = Session::with_document(crate::cmd::file::load_fig(&bytes, "x").unwrap().unwrap().doc);
     let node = |s: &Session, name: &str| s.doc().unwrap().nodes().find(|n| n.name == name).unwrap().clone();
-    let opened = |s: &Session| ["Resized", "Plain", "Scaled", "Hugging", "In mode", "Small icon"].map(|n| node(s, n).width.round());
+    let opened = |s: &Session| ["Resized", "Plain", "Scaled", "Hugging", "In mode", "Small icon", "Nearly"].map(|n| node(s, n).width);
     let before = opened(&s);
-    assert_eq!((before[0], before[1], before[2], before[4], before[5]), (300.0, 600.0, 300.0, 300.0, 16.0));
+    assert_eq!((before[0], before[1], before[2], before[4], before[5], before[6]), (300.0, 600.0, 300.0, 300.0, 16.0, 599.5));
     for name in ["Card", "Tag", "Strip", "Icon"] {
         let main = node(&s, name).id;
         s.execute("node.set", &json!({"id": main, "props": {"clip": false}})).unwrap();
@@ -154,7 +160,20 @@ fn opened_fig_keeps_the_own_size_of_a_resized_instance() {
     let card = node(&s, "Card").id;
     s.execute("node.set", &json!({"id": card, "props": {"width": 640}})).unwrap();
     assert_eq!((node(&s, "Resized").width, node(&s, "Plain").width, node(&s, "Scaled").width), (300.0, 640.0, 320.0));
+    let icon = node(&s, "Icon").id;
+    s.execute("node.set", &json!({"id": icon, "props": {"width": 30}})).unwrap();
+    assert_eq!((node(&s, "Small icon").width, node(&s, "Small icon").height), (16.0, 16.0), "resized in proportion, not scaled");
+    assert_eq!(node(&s, "Nearly").width, 599.5, "resized by half a pixel");
+    let placed = node(&s, "Scaled, placed").width;
+    assert!((placed - 448.0).abs() < 1e-3, "0.7 of its main, in a component too: {placed}");
     for name in ["Plain", "Scaled", "Hugging", "In mode"] {
         assert!(!node(&s, name).overrides.contains("size"), "{name}");
     }
+    // Scaled, with a layer of other proportions: only the saved scale tells it from a resized one.
+    let scaled = node(&s, "Scaled");
+    s.execute("node.set", &json!({"id": scaled.children[0], "props": {"width": 90}})).unwrap();
+    let mut doc = s.doc().unwrap().clone();
+    assert_eq!(scaled.scale_factor, 0.5);
+    crate::components::keep_resized(&mut doc, scaled.id);
+    assert!(!doc.node(scaled.id).unwrap().overrides.contains("size"));
 }
