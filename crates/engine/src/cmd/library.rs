@@ -484,6 +484,9 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let link = match server {
         // The server's address with its key: the file is kept there first.
         Some(server) if key.is_some() || (server.contains("key=") && !server.contains("token=")) => {
+            if expected.is_some_and(|v| v != 0) {
+                return Err(bad(cmd, "`expectedBaseVersion` must be 0 when uploading a new server file"));
+            }
             let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false, expires: None };
             let file = match s.net(NetRequest::Upload(opts))?.0 {
                 NetReply::Upload(r) => r.map_err(|e| bad(cmd, e))?,

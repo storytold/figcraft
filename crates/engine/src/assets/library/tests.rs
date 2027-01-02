@@ -1692,3 +1692,139 @@ fn publish_to_server_replay_stamps_tokens_from_uploaded_archive() {
     assert_eq!(Some(doc.style(&beta).unwrap().guid), uploaded_lib.doc.libraries.publish_excluded.as_ref().unwrap().style_guid(&beta));
     assert_eq!(doc.variables.collection_by_id(&coll).unwrap().guid, uploaded_lib.doc.variables.collection_by_id(&coll).unwrap().guid);
 }
+
+#[test]
+fn publish_to_server_rejects_nonzero_expected_base_version_before_upload() {
+    use crate::live::{Event as LiveEvent, HostOptions, LiveLink, NetRequest, Presence, SessionInfo};
+    use figcraft_collab::message::ClientMsg;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountUploads(Arc<AtomicUsize>);
+    impl LiveLink for CountUploads {
+        fn host(&mut self, _: u64, _: HostOptions) -> std::result::Result<SessionInfo, String> {
+            Err("unused".into())
+        }
+        fn join(&mut self, _: u64, _: &str, _: &str) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn leave(&mut self, _: u64) {}
+        fn presence(&mut self, _: u64, _: &Presence) {}
+        fn send(&mut self, _: u64, _: ClientMsg) {}
+        fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
+            Vec::new()
+        }
+        fn background(&mut self, _: u64, req: NetRequest) -> bool {
+            if matches!(req, NetRequest::Upload(_)) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            false
+        }
+    }
+
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let mut s = Session::new();
+    s.live.install(Box::new(CountUploads(uploads.clone())));
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}));
+    let err = s
+        .execute("library.publishToServer", &json!({"server": "http://127.0.0.1:47900", "key": "secret", "expectedBaseVersion": 1}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("expectedBaseVersion"), "{err}");
+    assert_eq!(uploads.load(Ordering::SeqCst), 0, "must not upload a server file on incompatible base version");
+}
+
+#[test]
+fn publish_to_server_replay_recovers_excluded_style_token_by_exact_id() {
+    use crate::live::{Event as LiveEvent, HostOptions, LiveLink, NetReply, NetRequest, Presence, SessionInfo};
+    use figcraft_collab::message::{ClientMsg, LibraryReply, LibraryReq};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Wire {
+        events: Vec<(u64, LiveEvent)>,
+        latest: Option<Vec<u8>>,
+        version: u64,
+    }
+    struct Stub(Arc<Mutex<Wire>>);
+    impl LiveLink for Stub {
+        fn host(&mut self, _: u64, _: HostOptions) -> std::result::Result<SessionInfo, String> {
+            Err("unused".into())
+        }
+        fn join(&mut self, _: u64, _: &str, _: &str) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn leave(&mut self, _: u64) {}
+        fn presence(&mut self, _: u64, _: &Presence) {}
+        fn send(&mut self, _: u64, _: ClientMsg) {}
+        fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
+            std::mem::take(&mut self.0.lock().unwrap().events)
+        }
+        fn background(&mut self, job: u64, req: NetRequest) -> bool {
+            let NetRequest::Library { req, .. } = req else { return false };
+            let mut w = self.0.lock().unwrap();
+            let reply = match req {
+                LibraryReq::Fetch { .. } => match w.latest.clone() {
+                    Some(archive) => Ok(LibraryReply::Library { version: w.version, archive }),
+                    None => Ok(LibraryReply::Empty),
+                },
+                LibraryReq::Publish { archive } => {
+                    w.version += 1;
+                    w.latest = Some(archive);
+                    Ok(LibraryReply::Published { version: w.version })
+                }
+                _ => Err("unexpected".into()),
+            };
+            w.events.push((0, LiveEvent::Net { job, reply: Box::new(NetReply::Library(reply)) }));
+            true
+        }
+    }
+
+    let mut s = Session::new();
+    let alpha = ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beta = ex(&mut s, "style.create", json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Rename Alpha to Beta's exact ID and clear generation tokens on both styles.
+    {
+        let doc = s.doc_mut().unwrap();
+        for st in &mut doc.styles {
+            if st.id == alpha {
+                st.name = beta.clone();
+            }
+            st.guid = NodeGuid::ZERO;
+        }
+    }
+
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    s.live.install(Box::new(Stub(wire.clone())));
+    let link = "figcraft://join?host=127.0.0.1:47900&file=f&token=t".to_string();
+
+    // First publish: include only Alpha by ID; Beta is excluded.
+    assert_eq!(s.start_background("library.publishToServer", json!({"server": link, "include": [alpha]})).unwrap(), None);
+    s.live_poll();
+    s.live_poll();
+    let (_, res) = s.take_background_done().unwrap();
+    assert_eq!(res.unwrap()["version"], 1);
+
+    let v1_lib = crate::library_server::read_archive(wire.lock().unwrap().latest.as_ref().unwrap()).unwrap();
+    let doc = s.doc().unwrap();
+    let alpha_guid = doc.styles.iter().find(|st| st.id == alpha).unwrap().guid;
+    let beta_guid = doc.styles.iter().find(|st| st.id == beta).unwrap().guid;
+    assert_ne!(alpha_guid, beta_guid, "omitted style must not inherit offered style's guid via name fallback");
+    assert_eq!(Some(beta_guid), v1_lib.doc.libraries.publish_excluded.as_ref().unwrap().style_guid(&beta));
+
+    // Second publish without `include`: Beta must stay excluded (not re-offered as new).
+    assert_eq!(s.start_background("library.publishToServer", json!({"server": link, "description": "v2"})).unwrap(), None);
+    s.live_poll();
+    s.live_poll();
+    let (_, res2) = s.take_background_done().unwrap();
+    let v2 = res2.unwrap();
+    assert_eq!(v2["version"], 2);
+    let v2_lib = crate::library_server::read_archive(wire.lock().unwrap().latest.as_ref().unwrap()).unwrap();
+    assert!(v2_lib.manifest.style(&alpha).is_some_and(|st| st.published));
+    assert!(v2_lib.manifest.style(&beta).is_none(), "omitted style must remain excluded on default republish");
+}

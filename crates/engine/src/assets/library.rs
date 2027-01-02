@@ -384,7 +384,7 @@ pub fn publishable(doc: &Document) -> Selection {
 pub(crate) fn recover_asset_guids(doc: &mut Document, lib: &PublishedLibrary) {
     let excluded = lib.doc.libraries.publish_excluded.as_ref();
     for st in doc.styles.iter_mut().filter(|st| st.guid.is_zero()) {
-        if let Some(guid) = lib.doc.style(&st.id).map(|s| s.guid).or_else(|| excluded?.style_guid(&st.id)) {
+        if let Some(guid) = lib.doc.styles.iter().find(|s| s.id == st.id).map(|s| s.guid).or_else(|| excluded?.style_guid(&st.id)) {
             st.guid = guid;
         }
     }
@@ -464,9 +464,9 @@ pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Sel
             .styles
             .into_iter()
             .filter(|s| {
-                let st = doc.style(s);
+                let st = doc.styles.iter().find(|x| x.id == *s);
                 let guid = st.map_or(NodeGuid::ZERO, |x| x.guid);
-                let old_guid = prev.and_then(|p| p.doc.style(s)).map_or(NodeGuid::ZERO, |x| x.guid);
+                let old_guid = prev.and_then(|p| p.doc.styles.iter().find(|x| x.id == *s)).map_or(NodeGuid::ZERO, |x| x.guid);
                 pick(
                     same_token(guid, old_guid).then(|| manifest.and_then(|m| m.style(s)).map(|x| (x.published, x.name.as_str()))).flatten(),
                     excluded.is_some_and(|e| e.excludes_style(s, guid)),
