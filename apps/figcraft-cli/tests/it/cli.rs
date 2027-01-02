@@ -609,3 +609,34 @@ fn convert_links_rest_frames_to_a_library() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn offline_guide_builds_a_component_and_exports_its_instance() {
+    let dir = tmp("guide");
+    let run = |args: &[&str]| {
+        let out = bin().current_dir(&dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let guide = run(&["guide"]).replace("\r\n", "\n");
+    assert!(guide.chars().count() < 8_000);
+    for args in [&["--help"][..], &["run", "--help"]] {
+        assert!(run(args).contains("figcraft-cli guide"));
+    }
+    let script = guide.split_once("```json\n").unwrap().1.split_once("```").unwrap().0;
+    std::fs::write(dir.join("cards.json"), script).unwrap();
+    let commands = guide.split_once("```sh\n").unwrap().1.split_once("```").unwrap().0;
+    for line in commands.lines() {
+        let line = line.strip_prefix("figcraft-cli ").unwrap();
+        run(&line.split_whitespace().collect::<Vec<_>>());
+    }
+    let (doc, _) = figcraft_format::load_bytes(&std::fs::read(dir.join("cards.figcraft")).unwrap()).unwrap();
+    assert_eq!(doc.pages.len(), 2);
+    let first_child = |id| doc.node(id).unwrap().children[0];
+    let card = first_child(doc.pages[1]);
+    let button = first_child(card);
+    assert!(matches!(doc.node(button).unwrap().kind, figcraft_doc::NodeKind::Instance { component, .. } if component == first_child(doc.pages[0])));
+    assert_eq!(doc.node(first_child(button)).unwrap().kind.text().unwrap().characters, "Reserve");
+    assert!(std::fs::read(dir.join("cards.pdf")).unwrap().starts_with(b"%PDF-"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

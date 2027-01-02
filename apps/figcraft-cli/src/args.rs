@@ -24,7 +24,7 @@ use figcraft_doc::{PrintSettings, VdCompat};
     version,
     propagate_version = true,
     arg_required_else_help = true,
-    after_help = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.\n\nSee docs/cli.md and docs/mcp.md."
+    after_help = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.\n\nRun `figcraft-cli guide` for a scripting example. See docs/cli.md and docs/mcp.md."
 )]
 pub struct Cli {
     /// Lay text out with the fonts built into FigCraft only, for renders that match on every
@@ -44,6 +44,8 @@ pub enum Command {
     Convert(ConvertArgs),
     Render(RenderArgs),
     Run(RunArgs),
+    /// Print the offline scripting guide with a complete example
+    Guide,
     Commands(CommandsArgs),
     Mcp(McpArgs),
     /// Publish plugins to a server's plugin directory
@@ -60,7 +62,9 @@ pub enum Command {
 }
 
 /// `run --help` ends with this; a test runs the script in it.
-const RUN_EXAMPLE: &str = r#"Using an earlier step's result:
+const RUN_EXAMPLE: &str = r#"Run `figcraft-cli guide` for a complete script and PDF export.
+
+Using an earlier step's result:
   Name a step with "as"; in a later step, {"$ref": "name"} is the id that step returned.
 
 [
