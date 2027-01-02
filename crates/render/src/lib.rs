@@ -25,6 +25,7 @@ mod resample;
 pub mod retained;
 pub mod shader;
 pub mod shadow;
+mod tones;
 
 pub use dots::Dots;
 pub use draw::{at_layer_depth, layer_depth, node_outline, paint_bounds, stroke_fill, subtree_outline, ts_path};

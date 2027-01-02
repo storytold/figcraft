@@ -216,3 +216,26 @@ fn a_text_runs_blend_fill_in_a_shadowed_pass_through_frame_blends_with_the_backd
 fn a_text_layers_blend_fill_in_a_shadowed_pass_through_frame_blends_with_the_backdrop() {
     assert_text_blends_with_the_backdrop(true);
 }
+
+/// A near-white fill in Luminosity, Color, Saturation or Hue over white, or over a colour, is the
+/// colour the formulas give at any strength, not black where rounding has it a hair past white.
+#[test]
+fn near_white_tones_over_white_are_never_black() {
+    for blend in [BlendMode::Luminosity, BlendMode::Color, BlendMode::Saturation, BlendMode::Hue] {
+        for (grey, strength) in (240..=255_u8).flat_map(|g| (1..=20_u8).map(move |s| (g, f32::from(s) / 20.0))) {
+            let mut d = Document::new("tones");
+            let p = d.first_page().unwrap();
+            let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 4.0, 4.0).unwrap();
+            let v = f32::from(grey) / 255.0;
+            d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+            let r = d.create(f, NodeKind::Rectangle, "Over", 0.0, 0.0, 4.0, 4.0).unwrap();
+            let n = d.get_mut(r).unwrap();
+            n.fills = vec![Paint { blend, opacity: strength, ..Paint::solid(Color::new(v, v, v, 1.0)) }];
+            n.blend = BlendMode::PassThrough;
+            let got = render_node(&d, f, 1.0).unwrap().pixel(1, 1).unwrap();
+            // Over white only the luminosity shows: the grey's, as far as it is laid on.
+            let want = if blend == BlendMode::Luminosity { 255.0 + (f32::from(grey) - 255.0) * strength } else { 255.0 };
+            assert!((f32::from(got.red()) - want).abs() <= 2.0, "{blend:?} of {grey} at {strength}: {got:?}, not {want}");
+        }
+    }
+}
