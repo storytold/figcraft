@@ -971,3 +971,22 @@ fn flatten_bakes_a_vectors_point_radius() {
     assert_eq!(s.doc().unwrap().node(f).unwrap().height, 245.0);
     assert_eq!(net(&s, f).vertices, before.vertices);
 }
+
+#[test]
+fn editing_a_boolean_as_a_vector_leaves_no_layers_behind() {
+    let mut s = Session::new();
+    let rect = |s: &mut Session, x: f64| id_of(&ex(s, "shape.rectangle", json!({"x": x, "y": 0, "width": 40, "height": 40}))["id"]).unwrap();
+    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 20.0), rect(&mut s, 50.0));
+    let inner = id_of(&ex(&mut s, "bool.union", json!({"ids": [a, b]}))["id"]).unwrap();
+    let outer = id_of(&ex(&mut s, "bool.union", json!({"ids": [inner, c]}))["id"]).unwrap();
+    let before = s.doc().unwrap().node_count();
+    ex(&mut s, "vector.edit.begin", json!({"id": outer}));
+    let doc = s.doc().unwrap();
+    assert!([a, b, c, inner].iter().all(|id| doc.node(*id).is_none()), "the operands went into the vector");
+    // The file opens again without the message that something in it was repaired.
+    let (_, issues) = figcraft_format::load_bytes(&figcraft_format::save_bytes(doc, None).unwrap()).unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    ex(&mut s, "vector.edit.end", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().node_count(), before, "undo brings the operands back");
+}
