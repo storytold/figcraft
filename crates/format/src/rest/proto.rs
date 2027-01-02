@@ -437,7 +437,14 @@ impl Ctx<'_> {
             Some(VariableValue::Number(n)) => json!(n),
             Some(VariableValue::String(s)) => json!(s),
             Some(VariableValue::Boolean(b)) => json!(b),
-            Some(VariableValue::Easing(_) | VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) | None => {
+            Some(
+                VariableValue::Easing(_)
+                | VariableValue::Alias(_)
+                | VariableValue::ColorAlpha { .. }
+                | VariableValue::ColorMix { .. }
+                | VariableValue::NumberCalc { .. },
+            )
+            | None => {
                 self.warn("set-variable actions with values that don't fit the variable were skipped");
                 return None;
             }

@@ -675,6 +675,101 @@ fn colour_calculations_export_as_the_colour_they_show() {
 }
 
 #[test]
+fn number_calculations_are_written_as_the_number_they_show() {
+    use figcraft_doc::{Collection, Mode, NumberCalcOp, NumberOperand, VariableType, VariableValue};
+
+    let mut doc = Document::new("Number calcs");
+    doc.variables.collections.push(Collection {
+        id: "c1".into(),
+        name: "Radius".into(),
+        modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
+        extends: None,
+    });
+    doc.variables.variables.push(variable(
+        "v1",
+        "radius/control",
+        "c1",
+        VariableType::Number,
+        &[("light", VariableValue::Number(8.0)), ("dark", VariableValue::Number(12.0))],
+    ));
+    let plus4 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "v1".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let div0 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Variable { variable: "v1".into() },
+        right: NumberOperand::Literal { literal: 0.0 },
+    };
+    doc.variables.variables.push(variable("v2", "radius/focus", "c1", VariableType::Number, &[("light", plus4.clone()), ("dark", plus4)]));
+    doc.variables.variables.push(variable("v3", "radius/bad", "c1", VariableType::Number, &[("light", div0.clone()), ("dark", div0)]));
+    doc.variables.variables.push(variable(
+        "v4",
+        "radius/bad-alias",
+        "c1",
+        VariableType::Number,
+        &[("light", VariableValue::Alias("v3".into())), ("dark", VariableValue::Alias("v3".into()))],
+    ));
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{warnings:?}");
+    let tokens = tokens(&bytes);
+    assert_eq!(tokens["Radius/Light"]["radius"]["focus"]["$value"], "12");
+    assert_eq!(tokens["Radius/Light"]["radius"]["focus"]["$type"], "number");
+    assert_eq!(tokens["Radius/Dark"]["radius"]["focus"]["$value"], "16");
+    assert!(["Radius/Light", "Radius/Dark"].iter().all(|set| tokens[set]["radius"].get("bad").is_none()));
+    assert!(["Radius/Light", "Radius/Dark"].iter().all(|set| tokens[set]["radius"].get("bad-alias").is_none()));
+    assert!(!tokens.to_string().contains("{radius.bad"), "no dangling reference");
+
+    // Exporting only resolvable number calculations still warns that formulas were flattened.
+    doc.variables.variables.retain(|v| !matches!(v.id.as_str(), "v3" | "v4"));
+    let (_, clean_warnings) = export(&doc).unwrap();
+    assert!(clean_warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{clean_warnings:?}");
+    assert!(clean_warnings.iter().all(|w| w != crate::CALCULATIONS_LEFT_OUT), "{clean_warnings:?}");
+}
+
+#[test]
+fn unstored_fallback_mode_calc_failures_are_omitted_and_flattened_in_penpot() {
+    use figcraft_doc::{Collection, Mode, NumberCalcOp, NumberOperand, VariableType, VariableValue};
+
+    let mut doc = Document::new("Penpot fallback");
+    doc.variables.collections.extend([
+        Collection {
+            id: "c1".into(),
+            name: "Radius".into(),
+            modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
+            extends: None,
+        },
+        Collection { id: "c2".into(), name: "Consumer".into(), modes: vec![Mode { id: "default".into(), name: "Default".into() }], extends: None },
+    ]);
+    let div_by_divisor = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Literal { literal: 10.0 },
+        right: NumberOperand::Variable { variable: "divisor".into() },
+    };
+    doc.variables.variables.extend([
+        variable(
+            "divisor",
+            "radius/divisor",
+            "c1",
+            VariableType::Number,
+            &[("light", VariableValue::Number(2.0)), ("dark", VariableValue::Number(0.0))],
+        ),
+        variable("ratio", "radius/ratio", "c1", VariableType::Number, &[("light", div_by_divisor)]),
+        variable("consumer_ratio", "consumer/ratio", "c2", VariableType::Number, &[("default", VariableValue::Alias("ratio".into()))]),
+    ]);
+
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    let tokens = tokens(&bytes);
+    assert_eq!(tokens["Radius/Light"]["radius"]["ratio"]["$value"], "5");
+    assert!(tokens["Radius/Dark"]["radius"].get("ratio").is_none(), "{tokens}");
+    assert_eq!(tokens["Consumer"]["consumer"]["ratio"]["$value"], "5");
+    assert!(!tokens.to_string().contains("{radius.ratio}"), "no dangling reference: {tokens}");
+}
+
+#[test]
 fn imported_penpot_tokens_are_written_back_verbatim() {
     let mut doc = Document::new("Kept tokens");
     let p = page(&doc);

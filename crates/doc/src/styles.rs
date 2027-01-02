@@ -120,6 +120,107 @@ pub enum VariableValue {
         to: ColorOperand,
         t: f32,
     },
+    /// A binary arithmetic operation (`+`, `-`, `×`, `÷`) over two number operands, evaluated when
+    /// read so it follows its operands across modes, aliases and other calculations.
+    NumberCalc {
+        op: NumberCalcOp,
+        left: NumberOperand,
+        right: NumberOperand,
+    },
+}
+
+/// Arithmetic operation of a [`VariableValue::NumberCalc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NumberCalcOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl NumberCalcOp {
+    /// Wire identifier used by `variable.create` and `variable.set`.
+    pub fn id(self) -> &'static str {
+        match self {
+            NumberCalcOp::Add => "add",
+            NumberCalcOp::Sub => "sub",
+            NumberCalcOp::Mul => "mul",
+            NumberCalcOp::Div => "div",
+        }
+    }
+
+    /// Operator symbol shown in formulas (`{radius/control} + 4`, `{space/base} × 2`).
+    pub fn symbol(self) -> &'static str {
+        match self {
+            NumberCalcOp::Add => "+",
+            NumberCalcOp::Sub => "-",
+            NumberCalcOp::Mul => "×",
+            NumberCalcOp::Div => "÷",
+        }
+    }
+
+    /// Parse an operator name or symbol (`add`/`+`, `sub`/`subtract`/`-`/`−`, `mul`/`multiply`/`*`/`×`,
+    /// `div`/`divide`/`/`/`÷`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "add" | "+" => Some(NumberCalcOp::Add),
+            "sub" | "subtract" | "-" | "−" => Some(NumberCalcOp::Sub),
+            "mul" | "multiply" | "*" | "×" => Some(NumberCalcOp::Mul),
+            "div" | "divide" | "/" | "÷" => Some(NumberCalcOp::Div),
+            _ => None,
+        }
+    }
+
+    /// Apply the operation to two finite numbers; `None` on non-finite inputs, division by zero, or
+    /// overflow. `-0.0` is normalised to `0.0`.
+    pub fn eval(self, a: f64, b: f64) -> Option<f64> {
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        let out = match self {
+            NumberCalcOp::Add => a + b,
+            NumberCalcOp::Sub => a - b,
+            NumberCalcOp::Mul => a * b,
+            NumberCalcOp::Div => {
+                if b == 0.0 {
+                    return None;
+                }
+                a / b
+            }
+        };
+        if !out.is_finite() {
+            return None;
+        }
+        Some(if out == 0.0 { 0.0 } else { out })
+    }
+}
+
+/// One operand of a number calculation: a variable (resolved when read, so it follows its own
+/// modes, aliases and calculations) or a fixed number. Tagged by key, matching [`ColorOperand`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NumberOperand {
+    Variable { variable: VariableId },
+    Literal { literal: f64 },
+}
+
+impl NumberOperand {
+    /// The variable it reads, if it reads one.
+    pub fn variable(&self) -> Option<&VariableId> {
+        match self {
+            NumberOperand::Variable { variable } => Some(variable),
+            NumberOperand::Literal { .. } => None,
+        }
+    }
+
+    /// The variable id it reads, for a remap (library import and swap re-point ids).
+    pub fn variable_mut(&mut self) -> Option<&mut VariableId> {
+        match self {
+            NumberOperand::Variable { variable } => Some(variable),
+            NumberOperand::Literal { .. } => None,
+        }
+    }
 }
 
 /// One operand of a colour calculation: a variable (resolved when read, so it follows its own modes,
@@ -163,8 +264,8 @@ impl VariableValue {
     }
 
     /// The type this value has on its own, which a typed literal needs. None for references
-    /// (aliases and colour calculations): what they read may be missing or loop, so only
-    /// resolving them gives a type, and an expression can't take one as a literal.
+    /// (aliases and calculations): what they read may be missing or loop, so only resolving them
+    /// gives a type, and an expression can't take one as a literal.
     pub fn type_of(&self) -> Option<VariableType> {
         match self {
             VariableValue::Color(_) => Some(VariableType::Color),
@@ -172,12 +273,12 @@ impl VariableValue {
             VariableValue::String(_) => Some(VariableType::String),
             VariableValue::Boolean(_) => Some(VariableType::Boolean),
             VariableValue::Easing(_) => Some(VariableType::Easing),
-            VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
+            VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => None,
         }
     }
     /// The value on one line, as the panel shows it: `→ id` for an alias, `α 50% · id` and
-    /// `from + to @ 40%` for colour calculations, variables by id ([`Self::display_with`] names
-    /// them).
+    /// `from + to @ 40%` for colour calculations, `{id} + 4` for number calculations, variables by
+    /// id ([`Self::display_with`] names them).
     pub fn display(&self) -> String {
         self.display_with(&|id| id.to_string())
     }
@@ -191,6 +292,10 @@ impl VariableValue {
             // As the panel shows a colour (no `#`), with alpha digits when it isn't opaque.
             ColorOperand::Literal { literal } => literal.to_css_hex().trim_start_matches('#').to_string(),
         };
+        let num_operand = |op: &NumberOperand| match op {
+            NumberOperand::Variable { variable } => format!("{{{}}}", name(variable)),
+            NumberOperand::Literal { literal } => crate::text::trim_num(*literal),
+        };
         match self {
             VariableValue::Color(c) => c.to_hex(),
             VariableValue::Number(n) => crate::text::trim_num(*n),
@@ -200,6 +305,7 @@ impl VariableValue {
             VariableValue::Alias(a) => format!("→ {}", name(a)),
             VariableValue::ColorAlpha { variable, opacity } => format!("α {}% · {}", percent(*opacity), name(variable)),
             VariableValue::ColorMix { from, to, t } => format!("{} + {} @ {}%", operand(from), operand(to), percent(*t)),
+            VariableValue::NumberCalc { op, left, right } => format!("{} {} {}", num_operand(left), op.symbol(), num_operand(right)),
         }
     }
 
@@ -210,6 +316,7 @@ impl VariableValue {
             VariableValue::Alias(a) => vec![a],
             VariableValue::ColorAlpha { variable, .. } => vec![variable],
             VariableValue::ColorMix { from, to, .. } => from.variable().into_iter().chain(to.variable()).collect(),
+            VariableValue::NumberCalc { left, right, .. } => left.variable().into_iter().chain(right.variable()).collect(),
             _ => Vec::new(),
         }
     }
@@ -220,6 +327,7 @@ impl VariableValue {
             VariableValue::Alias(a) => vec![a],
             VariableValue::ColorAlpha { variable, .. } => vec![variable],
             VariableValue::ColorMix { from, to, .. } => from.variable_mut().into_iter().chain(to.variable_mut()).collect(),
+            VariableValue::NumberCalc { left, right, .. } => left.variable_mut().into_iter().chain(right.variable_mut()).collect(),
             _ => Vec::new(),
         }
     }
@@ -417,13 +525,34 @@ impl Variables {
     pub const RESOLVE_LIMIT: usize = 32;
 
     /// Resolve `id` in `modes` (collection → chosen mode; default mode otherwise), following aliases
-    /// and evaluating colour calculations (bounded, cycles and over-deep graphs return None).
+    /// and evaluating variable calculations (bounded, cycles and over-deep graphs return None).
     pub fn resolve(&self, id: &str, modes: &BTreeMap<CollectionId, ModeId>) -> Option<VariableValue> {
         self.resolve_memo(id, modes, &mut BTreeMap::new())
     }
 
-    /// `val`, a value of `var` shown in `mode`, as a format without colour calculations writes it:
-    /// a calculation becomes the colour it evaluates to there (other collections in their default
+    /// Returns `(reaches_any_calc, reaches_number_calc)` for `val` following alias chains in `modes`
+    /// (other collections in their default modes).
+    pub fn reaches_calc(&self, val: &VariableValue, modes: &BTreeMap<CollectionId, ModeId>) -> (bool, bool) {
+        let mut cur = val;
+        let mut seen = BTreeSet::new();
+        loop {
+            match cur {
+                VariableValue::NumberCalc { .. } => return (true, true),
+                VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return (true, false),
+                VariableValue::Alias(a) => {
+                    if !seen.insert(a.as_str()) {
+                        return (false, false);
+                    }
+                    let Some(next) = self.value_in(a, modes) else { return (false, false) };
+                    cur = next;
+                }
+                _ => return (false, false),
+            }
+        }
+    }
+
+    /// `val`, a value of `var` shown in `mode`, as a format without variable calculations writes it:
+    /// a calculation becomes the plain value it evaluates to there (other collections in their default
     /// modes), anything else stays as given. None: the calculation doesn't resolve.
     pub fn flattened(&self, var: &Variable, mode: &str, val: &VariableValue) -> Option<VariableValue> {
         self.flattened_as(&var.id, &var.collection, mode, val)
@@ -432,7 +561,7 @@ impl Variables {
     /// [`Self::flattened`] for a value of variable `id` in `collection`, which need not exist yet.
     pub fn flattened_as(&self, id: &str, collection: &str, mode: &str, val: &VariableValue) -> Option<VariableValue> {
         match val {
-            VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => {
+            VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
                 // `id` is in flight from the start, so a calculation that reads it back resolves to
                 // nothing, as it would through `resolve`.
                 let mut done = BTreeMap::from([(id.to_string(), None)]);
@@ -442,34 +571,17 @@ impl Variables {
         }
     }
 
-    /// Values as an export without colour calculations writes them, references included: see
+    /// Values as an export without calculations writes them, references included: see
     /// [`Flattener::value`].
     pub fn flattener(&self) -> Flattener<'_> {
-        let mut out = BTreeSet::new();
-        for var in &self.variables {
-            let Some(coll) = self.collection_by_id(&var.collection) else { continue };
-            if coll.modes.iter().any(|m| var.value_or_first(&m.id).is_some_and(|v| self.flattened(var, &m.id, v).is_none())) {
-                out.insert(var.id.as_str());
-            }
-        }
-        // Then every alias that leads to one, back along alias chains.
-        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for var in &self.variables {
-            for value in var.values.values() {
-                if let VariableValue::Alias(target) = value {
-                    readers.entry(target.as_str()).or_default().push(var.id.as_str());
-                }
-            }
-        }
-        let mut stack: Vec<&str> = out.iter().copied().collect();
-        while let Some(id) = stack.pop() {
-            for reader in readers.get(id).into_iter().flatten() {
-                if out.insert(reader) {
-                    stack.push(reader);
-                }
-            }
-        }
-        Flattener { vars: self, unreferenceable: out }
+        Flattener::new(self, None)
+    }
+
+    /// Like [`Self::flattener`], for an export that only includes `exported` collection ids:
+    /// aliases pointing outside `exported` (and aliases whose target chain changes value in the
+    /// partial export) are flattened to their resolved value per mode.
+    pub fn flattener_for(&self, exported: &BTreeSet<&str>) -> Flattener<'_> {
+        Flattener::new(self, Some(exported))
     }
 
     /// The stored value of `id` in its collection's current mode (the mode chosen when it has a
@@ -524,6 +636,11 @@ impl Variables {
                 let b = self.operand_color(to, modes, done)?;
                 Some(VariableValue::Color(mix_colors(&a, &b, *t)))
             }
+            VariableValue::NumberCalc { op, left, right } => {
+                let a = self.operand_number(left, modes, done)?;
+                let b = self.operand_number(right, modes, done)?;
+                Some(VariableValue::Number(op.eval(a, b)?))
+            }
             other => Some(other.clone()),
         }
     }
@@ -543,6 +660,22 @@ impl Variables {
             },
         }
     }
+
+    /// A number operand: a finite literal, or a variable that must itself resolve to a finite number.
+    fn operand_number(
+        &self,
+        op: &NumberOperand,
+        modes: &BTreeMap<CollectionId, ModeId>,
+        done: &mut BTreeMap<String, Option<VariableValue>>,
+    ) -> Option<f64> {
+        match op {
+            NumberOperand::Literal { literal } => literal.is_finite().then_some(*literal),
+            NumberOperand::Variable { variable } => match self.resolve_memo(variable, modes, done)? {
+                VariableValue::Number(x) if x.is_finite() => Some(x),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// Linear per-channel interpolation (`t` clamped and NaN-guarded: a command validates, a crafted
@@ -550,22 +683,310 @@ impl Variables {
 /// Values as an export that leaves out what resolves to nothing writes them ([`Variables::flattener`]).
 pub struct Flattener<'v> {
     vars: &'v Variables,
-    /// Colour calculations that resolve to nothing in some mode of their collection, and every
-    /// alias that leads to one.
-    unreferenceable: BTreeSet<&'v str>,
+    /// Optional collection filter for partial exports.
+    scope: Option<BTreeSet<&'v str>>,
+    /// Sparse per-(var_id, stored_mode_id) overrides for values that were flattened or omitted.
+    /// Untouched literal and preserved-alias entries are never cloned or expanded across missing modes.
+    overrides: BTreeMap<(&'v str, &'v str), Option<VariableValue>>,
+    /// Variable IDs that lost at least one mode during export (resolved to nothing).
+    dropped_modes: BTreeSet<&'v str>,
+    /// Per-variable alias targets that mismatched in at least one mode of that variable.
+    mismatched_targets: BTreeMap<&'v str, BTreeSet<&'v str>>,
 }
 
-impl Flattener<'_> {
-    /// `val`, a value of `var` in `mode`, as [`Variables::flattened`] writes it, and an alias that
-    /// leads to a calculation some mode leaves out also as the value it shows here: a reference to
-    /// it would read nothing whenever that mode applies. None: it shows nothing in this mode.
+impl<'v> Flattener<'v> {
+    fn new(vars: &'v Variables, scope: Option<&BTreeSet<&str>>) -> Self {
+        let scope_owned: Option<BTreeSet<&'v str>> =
+            scope.map(|cols| vars.collections.iter().filter(|c| cols.contains(c.id.as_str())).map(|c| c.id.as_str()).collect());
+        let mut fl =
+            Self { vars, scope: scope_owned, overrides: BTreeMap::new(), dropped_modes: BTreeSet::new(), mismatched_targets: BTreeMap::new() };
+
+        // Collect only in-scope variables that contain at least one calculation or alias.
+        // Plain literal variables never need flattening and are never cloned or expanded.
+        let mut active: Vec<&'v Variable> = Vec::new();
+        for orig in &vars.variables {
+            if !fl.in_scope(&orig.collection) {
+                continue;
+            }
+            if orig.values.values().any(|v| v.type_of().is_none()) {
+                active.push(orig);
+            }
+        }
+        if active.is_empty() {
+            return fl;
+        }
+
+        fl.flatten_pass0(&active);
+
+        // Topological post-order over in-scope alias edges (targets before readers) so flattening
+        // decisions do not depend on `vars.variables` declaration order.
+        let active_map: BTreeMap<&'v str, &'v Variable> = active.iter().map(|&v| (v.id.as_str(), v)).collect();
+        let mut order: Vec<&'v Variable> = Vec::with_capacity(active.len());
+        let mut state: BTreeMap<&'v str, u8> = BTreeMap::new(); // 1 = visiting, 2 = done
+        for &start in &active {
+            if state.get(start.id.as_str()).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            let mut stack: Vec<(&'v Variable, usize)> = vec![(start, 0)];
+            state.insert(start.id.as_str(), 1);
+            while let Some((var, idx)) = stack.pop() {
+                let targets: Vec<&'v str> = var
+                    .values
+                    .iter()
+                    .filter_map(|(m_id, raw)| {
+                        if fl.overrides.contains_key(&(var.id.as_str(), m_id.as_str())) {
+                            return None;
+                        }
+                        match raw {
+                            VariableValue::Alias(t) => active_map.get(t.as_str()).map(|v| v.id.as_str()),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                if idx < targets.len() {
+                    stack.push((var, idx + 1));
+                    let next_id = targets[idx];
+                    if state.get(next_id).copied().unwrap_or(0) == 0
+                        && let Some(&next_var) = active_map.get(next_id)
+                    {
+                        state.insert(next_id, 1);
+                        stack.push((next_var, 0));
+                    }
+                } else {
+                    state.insert(var.id.as_str(), 2);
+                    order.push(var);
+                }
+            }
+        }
+
+        // Fixed-point pass in topological (targets-first) order.
+        let max_passes = order.len().saturating_add(1);
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for &var in &order {
+                let mut flatten_modes: Vec<&'v str> = Vec::new();
+                let mut mismatched: BTreeSet<&'v str> = BTreeSet::new();
+                let mut aliases: Vec<(&'v str, &'v str)> = Vec::new();
+                for (m_id, raw) in &var.values {
+                    if fl.overrides.contains_key(&(var.id.as_str(), m_id.as_str())) {
+                        continue;
+                    }
+                    let VariableValue::Alias(target) = raw else { continue };
+                    aliases.push((m_id.as_str(), target.as_str()));
+                    let modes = BTreeMap::from([(var.collection.clone(), m_id.clone())]);
+                    let want = vars.resolve(&var.id, &modes);
+                    let got = fl.resolve_exported(&var.id, &modes);
+                    if fl.dropped_modes.contains(target.as_str()) {
+                        flatten_modes.push(m_id.as_str());
+                    } else if got != want {
+                        flatten_modes.push(m_id.as_str());
+                        mismatched.insert(target.as_str());
+                    }
+                }
+                changed |= fl.check_fallback_modes(var, &active_map, &mut mismatched);
+                if !mismatched.is_empty() {
+                    for &(m_id, target) in &aliases {
+                        if mismatched.contains(target) && !flatten_modes.contains(&m_id) {
+                            flatten_modes.push(m_id);
+                        }
+                    }
+                    fl.mismatched_targets.entry(var.id.as_str()).or_default().extend(mismatched);
+                }
+                for m_id in flatten_modes {
+                    let modes = BTreeMap::from([(var.collection.clone(), m_id.to_string())]);
+                    let out = vars.resolve(&var.id, &modes);
+                    if out.is_none() {
+                        fl.dropped_modes.insert(var.id.as_str());
+                    }
+                    fl.overrides.insert((var.id.as_str(), m_id), out);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        fl
+    }
+
+    /// Pass 0: flatten calculations and out-of-scope aliases on stored modes, and mark
+    /// variables whose unstored fallback mode fails a calculation or out-of-scope alias.
+    fn flatten_pass0(&mut self, active: &[&'v Variable]) {
+        let vars = self.vars;
+        let eval = |orig: &'v Variable, m_id: &str, raw: &VariableValue, scope: Option<&BTreeSet<&'v str>>| {
+            let is_out = |target: &str| scope.is_some_and(|cols| vars.get_by_id(target).is_none_or(|t| !cols.contains(t.collection.as_str())));
+            match raw {
+                VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
+                    Some(vars.flattened(orig, m_id, raw))
+                }
+                VariableValue::Alias(target) if is_out(target) => {
+                    Some(vars.resolve(&orig.id, &BTreeMap::from([(orig.collection.clone(), m_id.to_string())])))
+                }
+                _ => None,
+            }
+        };
+        for &orig in active {
+            for (m_id, raw) in &orig.values {
+                if let Some(out) = eval(orig, m_id, raw, self.scope.as_ref()) {
+                    if out.is_none() {
+                        self.dropped_modes.insert(orig.id.as_str());
+                    }
+                    self.overrides.insert((orig.id.as_str(), m_id.as_str()), out);
+                }
+            }
+            if !self.dropped_modes.contains(orig.id.as_str())
+                && let Some(coll) = vars.collection_by_id(&orig.collection)
+            {
+                for m in &coll.modes {
+                    if orig.values.contains_key(&m.id) {
+                        continue;
+                    }
+                    let Some(raw) = orig.value_or_first(&m.id) else { continue };
+                    if matches!(eval(orig, &m.id, raw, self.scope.as_ref()), Some(None)) {
+                        self.dropped_modes.insert(orig.id.as_str());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inspect unstored fallback modes of `var` for dropped or mismatched alias targets without
+    /// inserting fallback entries into `overrides`. Returns true if `dropped_modes` grew.
+    fn check_fallback_modes(&mut self, var: &'v Variable, active_map: &BTreeMap<&'v str, &'v Variable>, mismatched: &mut BTreeSet<&'v str>) -> bool {
+        let only_plain_targets = var.values.values().all(|v| match v {
+            VariableValue::Alias(t) => !self.is_out_of_scope(t) && !active_map.contains_key(t.as_str()),
+            other => other.type_of().is_some(),
+        });
+        if only_plain_targets {
+            return false;
+        }
+        let Some(coll) = self.vars.collection_by_id(&var.collection) else { return false };
+        let mut changed = false;
+        for m in &coll.modes {
+            if var.values.contains_key(&m.id) {
+                continue;
+            }
+            let Some(VariableValue::Alias(target)) = var.value_or_first(&m.id) else { continue };
+            if self.is_out_of_scope(target) {
+                continue;
+            }
+            let already_mismatched =
+                mismatched.contains(target.as_str()) || self.mismatched_targets.get(var.id.as_str()).is_some_and(|s| s.contains(target.as_str()));
+            let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
+            if self.dropped_modes.contains(target.as_str()) || already_mismatched {
+                if !self.dropped_modes.contains(var.id.as_str()) && self.vars.resolve(&var.id, &modes).is_none() {
+                    self.dropped_modes.insert(var.id.as_str());
+                    changed = true;
+                }
+            } else {
+                let want = self.vars.resolve(&var.id, &modes);
+                if self.resolve_exported(&var.id, &modes) != want {
+                    mismatched.insert(target.as_str());
+                    if want.is_none() && self.dropped_modes.insert(var.id.as_str()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn in_scope(&self, coll: &str) -> bool {
+        self.scope.as_ref().is_none_or(|cols| cols.contains(coll))
+    }
+
+    fn is_out_of_scope(&self, target: &str) -> bool {
+        self.scope.is_some() && self.vars.get_by_id(target).is_none_or(|t| !self.in_scope(&t.collection))
+    }
+
+    /// Look up the effective exported value of `id` in `modes` without cloning `Variables`.
+    fn exported_value_in(&self, id: &str, modes: &BTreeMap<CollectionId, ModeId>) -> Option<VariableValue> {
+        let var = self.vars.get_by_id(id)?;
+        if !self.in_scope(&var.collection) {
+            return None;
+        }
+        let coll = self.vars.collection_by_id(&var.collection)?;
+        let pick_mode = |m: &str| -> Option<Option<VariableValue>> {
+            if let Some(ov) = self.overrides.get(&(var.id.as_str(), m)) {
+                return ov.clone().map(Some);
+            }
+            var.values.get(m).cloned().map(Some)
+        };
+        if let Some(chosen) = modes.get(&coll.id)
+            && let Some(val) = pick_mode(chosen)
+        {
+            return val;
+        }
+        if let Some(def) = coll.default_mode()
+            && let Some(val) = pick_mode(def)
+        {
+            return val;
+        }
+        for (m_id, raw) in &var.values {
+            if let Some(ov) = self.overrides.get(&(var.id.as_str(), m_id.as_str())) {
+                if let Some(v) = ov {
+                    return Some(v.clone());
+                }
+            } else {
+                return Some(raw.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_exported(&self, id: &str, modes: &BTreeMap<CollectionId, ModeId>) -> Option<VariableValue> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut cur_id = id.to_string();
+        for _ in 0..Variables::RESOLVE_LIMIT {
+            if !seen.insert(cur_id.clone()) {
+                return None;
+            }
+            match self.exported_value_in(&cur_id, modes)? {
+                VariableValue::Alias(next) => cur_id = next,
+                other => return Some(other),
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn override_count(&self) -> usize {
+        self.overrides.len()
+    }
+
+    /// Like [`Variables::flattened`], also resolving aliases whose target dropped a mode or would
+    /// resolve to a different value in the exported graph.
     pub fn value(&self, var: &Variable, mode: &str, val: &VariableValue) -> Option<VariableValue> {
+        if let Some(ov) = self.overrides.get(&(var.id.as_str(), mode)) {
+            return ov.clone();
+        }
         match self.vars.flattened(var, mode, val)? {
-            VariableValue::Alias(target) if self.unreferenceable.contains(target.as_str()) => {
-                self.vars.resolve(&var.id, &BTreeMap::from([(var.collection.clone(), mode.to_string())]))
+            VariableValue::Alias(target) => {
+                if self.is_out_of_scope(&target)
+                    || self.dropped_modes.contains(target.as_str())
+                    || self.mismatched_targets.get(var.id.as_str()).is_some_and(|s| s.contains(target.as_str()))
+                {
+                    return self.vars.resolve(&var.id, &BTreeMap::from([(var.collection.clone(), mode.to_string())]));
+                }
+                // For an implicit (non-stored) fallback mode, verify against the exported graph.
+                if !var.values.contains_key(mode) {
+                    let modes = BTreeMap::from([(var.collection.clone(), mode.to_string())]);
+                    let want = self.vars.resolve(&var.id, &modes);
+                    if self.resolve_exported(&var.id, &modes) != want {
+                        return want;
+                    }
+                }
+                Some(VariableValue::Alias(target))
             }
             other => Some(other),
         }
+    }
+
+    /// Convenience wrapper for partial exports when the caller constructed [`Variables::flattener`]
+    /// instead of [`Variables::flattener_for`].
+    pub fn value_exported(&self, var: &Variable, mode: &str, val: &VariableValue, exported: &BTreeSet<&str>) -> Option<VariableValue> {
+        self.vars.flattener_for(exported).value(var, mode, val)
     }
 }
 

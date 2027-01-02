@@ -341,6 +341,9 @@ pub(crate) fn referenced(doc: &Document, bound: &BTreeSet<String>, styles: &BTre
                 figcraft_doc::VariableValue::Alias(other) => todo.push(other.clone()),
                 figcraft_doc::VariableValue::ColorAlpha { variable, .. } => todo.push(variable.clone()),
                 figcraft_doc::VariableValue::ColorMix { from, to, .. } => todo.extend(from.variable().into_iter().chain(to.variable()).cloned()),
+                figcraft_doc::VariableValue::NumberCalc { left, right, .. } => {
+                    todo.extend(left.variable().into_iter().chain(right.variable()).cloned())
+                }
                 _ => {}
             }
         }

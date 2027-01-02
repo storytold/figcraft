@@ -434,3 +434,388 @@ fn the_calculation_button_works_from_the_keyboard() {
     assert!(matches!(value(&u, "accent"), VariableValue::ColorMix { .. }), "{:?}", value(&u, "accent"));
     assert!(editing(&u), "the editor opened");
 }
+
+/// The Local variables window open on a Radius collection with `radius/control` = 8,
+/// `radius/focus` = 12, and `space/pad` = 2.
+fn number_window() -> Ui {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Radius"})).unwrap();
+    for (n, v) in [("radius/control", 8.0), ("radius/focus", 12.0), ("space/pad", 2.0)] {
+        s.execute("variable.create", &json!({"collection": "Radius", "name": n, "type": "number", "value": v})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.app.ui.variables = Some(Default::default());
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    u
+}
+
+fn shows_number(u: &Ui, name: &str) -> f64 {
+    let doc = u.app.session.doc().unwrap();
+    match doc.variables.resolve(&doc.variables.get(name).unwrap().id, &Default::default()) {
+        Some(VariableValue::Number(x)) => x,
+        other => panic!("{name} shows {other:?}"),
+    }
+}
+
+#[test]
+fn typing_a_number_formula_in_value_field_creates_edits_and_detaches_calculation() {
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut u = number_window();
+    // Click `radius/focus`'s value cell ("12") and type `{radius/control} + 4`.
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let cell = text_center(&shapes, "12");
+    click(&mut u, cell);
+    u.frame(vec![Event::Text("{radius/control} + 4".into())]);
+    press(&mut u, Key::Enter);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let ctrl_id = id_of(&u, "radius/control");
+    assert_eq!(
+        value(&u, "radius/focus"),
+        VariableValue::NumberCalc {
+            op: NumberCalcOp::Add,
+            left: NumberOperand::Variable { variable: ctrl_id.clone() },
+            right: NumberOperand::Literal { literal: 4.0 },
+        }
+    );
+    assert_eq!(shows_number(&u, "radius/focus"), 12.0);
+
+    // Changing `radius/control` updates the resolved readout shown in the cell.
+    u.app.session.execute("variable.set", &json!({"variable": "radius/control", "value": 12})).unwrap();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(shows_number(&u, "radius/focus"), 16.0);
+
+    // AccessKit exposes the formula field as TextInput named with variable + mode and showing the
+    // formula and resolved value.
+    let field = node(&mut u, "radius/focus formula field", |n| {
+        n.role() == Role::TextInput
+            && n.label().is_some_and(|l| l.starts_with("radius/focus"))
+            && n.value().is_some_and(|v| v.contains("{radius/control} + 4") && v.contains("= 16"))
+    });
+
+    // Pressing Enter without edits changes nothing and adds no undo step.
+    click(&mut u, field);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    // Edit the formula to `{radius/control} * 2`.
+    click(&mut u, field);
+    u.frame(vec![Event::Text("{radius/control} * 2".into())]);
+    press(&mut u, Key::Enter);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(
+        value(&u, "radius/focus"),
+        VariableValue::NumberCalc {
+            op: NumberCalcOp::Mul,
+            left: NumberOperand::Variable { variable: ctrl_id },
+            right: NumberOperand::Literal { literal: 2.0 },
+        }
+    );
+    assert_eq!(shows_number(&u, "radius/focus"), 24.0);
+
+    // Undo restores the previous `+ 4` calculation in one step.
+    undo(&mut u);
+    assert_eq!(shows_number(&u, "radius/focus"), 16.0);
+
+    // Hovering and clicking Detach calculation turns it back into the resolved plain number.
+    u.frame(vec![Event::PointerMoved(field)]);
+    let detach = node(&mut u, "Detach calculation button", |n| n.label() == Some("Detach calculation"));
+    click(&mut u, detach);
+    assert_eq!(value(&u, "radius/focus"), VariableValue::Number(16.0));
+}
+
+#[test]
+fn invalid_number_formula_in_value_field_reports_error_and_leaves_value_intact() {
+    let mut u = number_window();
+    let before = value(&u, "radius/focus");
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let cell = text_center(&shapes, "12");
+
+    // Self-referential loop is refused by the engine and surfaced in `last_error`.
+    click(&mut u, cell);
+    u.frame(vec![Event::Text("{radius/focus} + 4".into())]);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(value(&u, "radius/focus"), before);
+    let error = u.app.ui.last_error.clone().unwrap_or_default();
+    assert!(error.contains("the number calculation would refer back to itself"), "{error}");
+
+    // Division by zero is refused cleanly.
+    u.app.ui.last_error = None;
+    click(&mut u, cell);
+    u.frame(vec![Event::Text("{radius/control} / 0".into())]);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(value(&u, "radius/focus"), before);
+    let error = u.app.ui.last_error.clone().unwrap_or_default();
+    assert!(error.contains("divides by zero"), "{error}");
+}
+
+#[test]
+fn number_formula_cell_works_from_keyboard_and_converts_back_to_plain_number() {
+    let mut u = number_window();
+    let focus_id = id_of(&u, "radius/focus");
+    let mode = u.app.session.doc().unwrap().variables.get("radius/focus").unwrap().values.keys().next().unwrap().clone();
+    u.app
+        .session
+        .execute(
+            "variable.set",
+            &json!({"variable": focus_id, "mode": mode, "value": {"calc": {"op": "add", "args": [{"variable": "radius/control"}, {"literal": 4}]}}}),
+        )
+        .unwrap();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let cell_id = egui::Id::unique(("var_cell", &focus_id, &mode)).with("numcalc").with("click");
+    u.ctx.memory_mut(|m| m.request_focus(cell_id));
+    u.frame(vec![]);
+    // Escape during editing cancels and returns focus to the cell without changing the value.
+    press(&mut u, Key::Enter);
+    u.frame(vec![Event::Text("99".into())]);
+    press(&mut u, Key::Escape);
+    u.frame(vec![]);
+    assert!(matches!(value(&u, "radius/focus"), VariableValue::NumberCalc { .. }));
+    assert!(u.ctx.memory(|m| m.has_focus(cell_id)), "Escape returns focus to the cell");
+
+    // Typing a plain number replaces the calculation with a plain number.
+    u.frame(vec![Event::Text("20".into())]);
+    press(&mut u, Key::Enter);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(value(&u, "radius/focus"), VariableValue::Number(20.0));
+}
+
+#[test]
+fn editing_a_number_formula_keeps_literal_precision_and_scientific_notation() {
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut u = number_window();
+    let ctrl_id = id_of(&u, "radius/control");
+    let focus_id = id_of(&u, "radius/focus");
+    let mode = u.app.session.doc().unwrap().variables.get("radius/focus").unwrap().values.keys().next().unwrap().clone();
+    // 0.125 displays rounded to 0.13 in the cell, but editing must seed lossless 0.125.
+    u.app
+        .session
+        .execute(
+            "variable.set",
+            &json!({"variable": focus_id, "mode": mode, "value": {"calc": {"op": "add", "args": [{"variable": ctrl_id}, {"literal": 0.125}]}}}),
+        )
+        .unwrap();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let field =
+        node(&mut u, "radius/focus formula field", |n| n.role() == Role::TextInput && n.label().is_some_and(|l| l.starts_with("radius/focus")));
+    // Opening the editor seeds the lossless literal; pressing Enter unchanged adds no undo step.
+    click(&mut u, field);
+    let active = nodes(&mut u, |n| {
+        n.role() == Role::TextInput && n.label().is_some_and(|l| l.starts_with("radius/focus")) && n.value() == Some("{radius/control} + 0.125")
+    });
+    assert_eq!(active.len(), 1, "editor seeded lossless 0.125");
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(
+        value(&u, "radius/focus"),
+        VariableValue::NumberCalc {
+            op: NumberCalcOp::Add,
+            left: NumberOperand::Variable { variable: ctrl_id.clone() },
+            right: NumberOperand::Literal { literal: 0.125 },
+        }
+    );
+    // Confirm pressing Enter unchanged pushed no undo step: one undo reverts straight to plain 12.
+    undo(&mut u);
+    assert_eq!(value(&u, "radius/focus"), VariableValue::Number(12.0), "unchanged Enter added no undo step");
+    u.app.session.execute("edit.redo", &json!({})).unwrap();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+
+    // Editing only the operator (`+` -> `-`) keeps the exact 0.125 literal intact.
+    click(&mut u, field);
+    press(&mut u, Key::Home);
+    // "{radius/control} +" is 18 characters; move past `+`, backspace it, type `-`.
+    for _ in 0..18 {
+        press(&mut u, Key::ArrowRight);
+    }
+    press(&mut u, Key::Backspace);
+    u.frame(vec![Event::Text("-".into())]);
+    press(&mut u, Key::Enter);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(
+        value(&u, "radius/focus"),
+        VariableValue::NumberCalc {
+            op: NumberCalcOp::Sub,
+            left: NumberOperand::Variable { variable: ctrl_id.clone() },
+            right: NumberOperand::Literal { literal: 0.125 },
+        }
+    );
+
+    // Small literals (0.001, which rounds to "0" in 2-decimal display) and scientific notation
+    // (1e-4) also round-trip losslessly.
+    click(&mut u, field);
+    u.frame(vec![Event::Text("{radius/control} + 1e-4".into())]);
+    press(&mut u, Key::Enter);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(
+        value(&u, "radius/focus"),
+        VariableValue::NumberCalc {
+            op: NumberCalcOp::Add,
+            left: NumberOperand::Variable { variable: ctrl_id.clone() },
+            right: NumberOperand::Literal { literal: 1e-4 },
+        }
+    );
+    click(&mut u, field);
+    let active_small = nodes(&mut u, |n| {
+        n.role() == Role::TextInput && n.label().is_some_and(|l| l.starts_with("radius/focus")) && n.value() == Some("{radius/control} + 0.0001")
+    });
+    assert_eq!(active_small.len(), 1, "editor seeded lossless 0.0001 instead of rounded 0");
+    press(&mut u, Key::Escape);
+    u.frame(vec![]);
+}
+
+#[test]
+fn editing_a_number_formula_keeps_exact_operand_identity_with_colliding_and_escaped_names() {
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "A"})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "B"})).unwrap();
+    let a_x = s.execute("variable.create", &json!({"collection": "A", "name": "x", "type": "number", "value": 10})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a_xb = s.execute("variable.create", &json!({"collection": "A", "name": "x (B)", "type": "number", "value": 20})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a_weird = s.execute("variable.create", &json!({"collection": "A", "name": "weird}a\\b", "type": "number", "value": 30})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_x = s.execute("variable.create", &json!({"collection": "B", "name": "x", "type": "number", "value": 40})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let target = s.execute("variable.create", &json!({"collection": "A", "name": "target", "type": "number", "value": 0})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mode = s.doc().unwrap().variables.get_by_id(&target).unwrap().values.keys().next().unwrap().clone();
+    // Also add "B/x" in A so plain "x", "x (B)", and "B/x" all resolve to variables in A,
+    // forcing B's "x" to round-trip through the explicit `\id:<id>` token.
+    let a_slash = s.execute("variable.create", &json!({"collection": "A", "name": "B/x", "type": "number", "value": 50})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.app.ui.variables = Some(Default::default());
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+
+    // For each tricky operand, set `target = {operand} + 1`, edit only the trailing `1` -> `2` in
+    // the UI formula editor, and confirm the operand id did not drift and resolves to base + 2.
+    for (label, operand_id, want_sum) in [
+        ("literal x (B) in A", &a_xb, 22.0),
+        ("literal B/x in A", &a_slash, 52.0),
+        ("x in B forced to \\id:<id>", &b_x, 42.0),
+        ("x in A", &a_x, 12.0),
+        ("name with brace and backslash", &a_weird, 32.0),
+    ] {
+        u.app
+            .session
+            .execute(
+                "variable.set",
+                &json!({"variable": target, "mode": mode, "value": {"calc": {"op": "add", "args": [{"variable": operand_id}, {"literal": 1}]}}}),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let field = node(&mut u, "target formula field", |n| n.role() == Role::TextInput && n.label().is_some_and(|l| l.starts_with("target")));
+        click(&mut u, field);
+        press(&mut u, Key::End);
+        press(&mut u, Key::Backspace);
+        u.frame(vec![Event::Text("2".into())]);
+        press(&mut u, Key::Enter);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert_eq!(
+            value(&u, "target"),
+            VariableValue::NumberCalc {
+                op: NumberCalcOp::Add,
+                left: NumberOperand::Variable { variable: operand_id.clone() },
+                right: NumberOperand::Literal { literal: 2.0 },
+            },
+            "{label}: operand identity drifted"
+        );
+        assert_eq!(shows_number(&u, "target"), want_sum, "{label}");
+    }
+}
+
+#[test]
+fn detach_calculation_is_reachable_and_activatable_by_keyboard_without_hover() {
+    let mut u = number_window();
+    let focus_id = id_of(&u, "radius/focus");
+    let mode = u.app.session.doc().unwrap().variables.get("radius/focus").unwrap().values.keys().next().unwrap().clone();
+    u.app
+        .session
+        .execute(
+            "variable.set",
+            &json!({"variable": focus_id, "mode": mode, "value": {"calc": {"op": "add", "args": [{"variable": "radius/control"}, {"literal": 4}]}}}),
+        )
+        .unwrap();
+    // Move pointer away from the window so nothing is hovered.
+    u.frame(vec![Event::PointerMoved(pos2(0.0, 0.0))]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+
+    // Even with zero pointer hover, Detach calculation is exposed in AccessKit as a Button.
+    let detach_nodes = nodes(&mut u, |n| n.role() == Role::Button && n.label() == Some("Detach calculation"));
+    assert_eq!(detach_nodes.len(), 1, "Detach calculation button is in AccessKit without hover");
+
+    // Tabbing from the formula cell reaches the Detach calculation button, and Enter detaches it.
+    let cell_id = egui::Id::unique(("var_cell", &focus_id, &mode)).with("numcalc").with("click");
+    let detach_id = egui::Id::unique(("var_cell", &focus_id, &mode)).with("detach");
+    u.ctx.memory_mut(|m| m.request_focus(cell_id));
+    u.frame(vec![]);
+    press(&mut u, Key::Tab);
+    u.frame(vec![]);
+    assert!(u.ctx.memory(|m| m.has_focus(detach_id)), "Tab moved focus from formula field to Detach calculation");
+    press(&mut u, Key::Enter);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(value(&u, "radius/focus"), VariableValue::Number(12.0), "Enter detached calculation to plain number");
+
+    // Undo and verify Space also activates the focused Detach calculation button.
+    undo(&mut u);
+    assert!(matches!(value(&u, "radius/focus"), VariableValue::NumberCalc { .. }));
+    u.ctx.memory_mut(|m| m.request_focus(cell_id));
+    u.frame(vec![]);
+    press(&mut u, Key::Tab);
+    u.frame(vec![]);
+    assert!(u.ctx.memory(|m| m.has_focus(detach_id)));
+    press(&mut u, Key::Space);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(value(&u, "radius/focus"), VariableValue::Number(12.0), "Space detached calculation to plain number");
+}

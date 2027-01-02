@@ -1379,3 +1379,184 @@ fn a_one_sided_border_is_hit_across_its_width() {
     assert_eq!(hit(50.0, 50.0), Some(r));
     assert_eq!(hit(1.0, 59.0), None);
 }
+
+#[test]
+fn number_calculations_follow_modes_aliases_and_composition() {
+    let num_var = |id: &str, name: &str, values: &[(&str, VariableValue)]| Variable {
+        id: id.into(),
+        name: name.into(),
+        collection: "c1".into(),
+        kind: VariableType::Number,
+        values: values.iter().map(|(m, v)| ((*m).into(), v.clone())).collect(),
+        description: String::new(),
+        scopes: None,
+        hidden_from_publishing: false,
+        extends: None,
+        overrides: Default::default(),
+        code_syntax: Default::default(),
+    };
+    let nvar = |id: &str| NumberOperand::Variable { variable: id.into() };
+    let nlit = |x: f64| NumberOperand::Literal { literal: x };
+    let calc = |op, left, right| VariableValue::NumberCalc { op, left, right };
+
+    let mut v = Variables::default();
+    v.collections.push(Collection {
+        id: "c1".into(),
+        name: "Radius".into(),
+        modes: vec![Mode { id: "compact".into(), name: "Compact".into() }, Mode { id: "comfy".into(), name: "Comfy".into() }],
+        extends: None,
+    });
+    v.variables.push(num_var("control", "radius/control", &[("compact", VariableValue::Number(8.0)), ("comfy", VariableValue::Number(12.0))]));
+    v.variables.push(num_var("pad", "space/pad", &[("compact", VariableValue::Number(2.0)), ("comfy", VariableValue::Number(4.0))]));
+    v.variables.push(num_var("alias_ctrl", "radius/alias", &[("compact", VariableValue::Alias("control".into()))]));
+    v.variables.push(num_var("focus", "radius/focus", &[("compact", calc(NumberCalcOp::Add, nvar("control"), nlit(4.0)))]));
+    v.variables.push(num_var("inner", "radius/inner", &[("compact", calc(NumberCalcOp::Sub, nvar("focus"), nvar("pad")))]));
+    v.variables.push(num_var("double", "radius/double", &[("compact", calc(NumberCalcOp::Mul, nvar("alias_ctrl"), nlit(2.0)))]));
+    v.variables.push(num_var("half", "radius/half", &[("compact", calc(NumberCalcOp::Div, nvar("control"), nlit(2.0)))]));
+    v.variables.push(num_var(
+        "zero_div",
+        "radius/bad",
+        &[("compact", calc(NumberCalcOp::Div, nvar("control"), nlit(2.0))), ("comfy", calc(NumberCalcOp::Div, nvar("control"), nlit(0.0)))],
+    ));
+    v.variables.push(num_var("zero_alias", "radius/bad-alias", &[("compact", VariableValue::Alias("zero_div".into()))]));
+
+    let mode = |m: Option<&str>| -> std::collections::BTreeMap<String, String> {
+        m.map(|m| std::collections::BTreeMap::from([("c1".to_string(), m.to_string())])).unwrap_or_default()
+    };
+    let resolve_num = |id: &str, m: Option<&str>| match v.resolve(id, &mode(m)) {
+        Some(VariableValue::Number(x)) => Some(x),
+        None => None,
+        other => panic!("{id} resolved to {other:?}"),
+    };
+    assert_eq!(resolve_num("focus", None), Some(12.0));
+    assert_eq!(resolve_num("focus", Some("comfy")), Some(16.0));
+    assert_eq!(resolve_num("inner", None), Some(10.0));
+    assert_eq!(resolve_num("inner", Some("comfy")), Some(12.0));
+    assert_eq!(resolve_num("double", None), Some(16.0));
+    assert_eq!(resolve_num("double", Some("comfy")), Some(24.0));
+    assert_eq!(resolve_num("half", None), Some(4.0));
+    assert_eq!(resolve_num("half", Some("comfy")), Some(6.0));
+    assert_eq!(resolve_num("zero_div", Some("compact")), Some(4.0));
+    assert_eq!(resolve_num("zero_div", Some("comfy")), None, "divide by zero returns None");
+
+    // Flattener marks a calculation that fails in any mode (and aliases to it) unreferenceable.
+    let fl = v.flattener();
+    let alias_var = v.get_by_id("zero_alias").unwrap();
+    let alias_val = alias_var.value_or_first("compact").unwrap();
+    assert_eq!(fl.value(alias_var, "compact", alias_val), Some(VariableValue::Number(4.0)));
+    assert_eq!(fl.value(alias_var, "comfy", alias_val), None);
+
+    // Display formatting and references.
+    let focus_val = &v.get_by_id("focus").unwrap().values["compact"];
+    assert_eq!(focus_val.display_with(&|id| v.get_by_id(id).unwrap().name.clone()), "{radius/control} + 4");
+    let double_val = &v.get_by_id("double").unwrap().values["compact"];
+    assert_eq!(double_val.display_with(&|id| v.get_by_id(id).unwrap().name.clone()), "{radius/alias} × 2");
+    assert_eq!(v.get_by_id("inner").unwrap().values["compact"].references(), vec!["focus", "pad"]);
+    assert_eq!(focus_val.type_of(), None);
+
+    // Crafted cycles, overflow, negative zero, and the 32-variable limit terminate cleanly.
+    assert_eq!(NumberCalcOp::Mul.eval(0.0, -1.0).map(f64::to_bits), Some(0.0_f64.to_bits()));
+    assert_eq!(NumberCalcOp::Mul.eval(1e308, 10.0), None);
+    assert_eq!(NumberCalcOp::Div.eval(1.0, -0.0), None);
+    v.variables.push(num_var("loop1", "loop1", &[("compact", calc(NumberCalcOp::Add, nvar("loop2"), nlit(1.0)))]));
+    v.variables.push(num_var("loop2", "loop2", &[("compact", calc(NumberCalcOp::Add, nvar("loop1"), nlit(1.0)))]));
+    assert_eq!(v.resolve("loop1", &Default::default()), None);
+
+    // Sparse document with many modes and plain strings must not expand missing modes in Flattener.
+    let mut sparse = Variables {
+        collections: vec![Collection {
+            id: "c-sparse".into(),
+            name: "Sparse".into(),
+            modes: (0..1000).map(|i| Mode { id: format!("m-{i}"), name: format!("M{i}") }).collect(),
+            extends: None,
+        }],
+        variables: (0..100)
+            .map(|i| Variable {
+                id: format!("s-{i}"),
+                name: format!("s-{i}"),
+                collection: "c-sparse".into(),
+                kind: VariableType::String,
+                values: BTreeMap::from([("m-0".into(), VariableValue::String("x".repeat(10_000)))]),
+                description: String::new(),
+                scopes: None,
+                hidden_from_publishing: false,
+                code_syntax: BTreeMap::new(),
+                extends: None,
+                overrides: Default::default(),
+            })
+            .collect(),
+    };
+    sparse.variables.push(Variable {
+        id: "s-alias".into(),
+        name: "s-alias".into(),
+        collection: "c-sparse".into(),
+        kind: VariableType::String,
+        values: BTreeMap::from([("m-0".into(), VariableValue::Alias("s-0".into()))]),
+        description: String::new(),
+        scopes: None,
+        hidden_from_publishing: false,
+        code_syntax: BTreeMap::new(),
+        extends: None,
+        overrides: Default::default(),
+    });
+    let sparse_fl = sparse.flattener();
+    assert_eq!(sparse_fl.override_count(), 0, "sparse plain variables and plain aliases must not materialize fallback modes");
+}
+
+#[test]
+fn flattener_checks_unstored_fallback_modes_for_calcs_and_aliases() {
+    let mk_var = |id: &str, coll: &str, values: &[(&str, VariableValue)]| Variable {
+        id: id.into(),
+        name: id.into(),
+        collection: coll.into(),
+        kind: VariableType::Number,
+        values: values.iter().map(|(m, v)| ((*m).into(), v.clone())).collect(),
+        description: String::new(),
+        scopes: None,
+        hidden_from_publishing: false,
+        extends: None,
+        overrides: Default::default(),
+        code_syntax: Default::default(),
+    };
+    let div_by_divisor = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Literal { literal: 10.0 },
+        right: NumberOperand::Variable { variable: "divisor".into() },
+    };
+    let v = Variables {
+        collections: vec![
+            Collection {
+                id: "A".into(),
+                name: "A".into(),
+                modes: vec![Mode { id: "Light".into(), name: "Light".into() }, Mode { id: "Dark".into(), name: "Dark".into() }],
+                extends: None,
+            },
+            Collection { id: "B".into(), name: "B".into(), modes: vec![Mode { id: "Default".into(), name: "Default".into() }], extends: None },
+            Collection { id: "C".into(), name: "C".into(), modes: vec![Mode { id: "One".into(), name: "One".into() }], extends: None },
+        ],
+        variables: vec![
+            // Declare readers before targets to exercise topological ordering.
+            mk_var("direct_alias", "B", &[("Default", VariableValue::Alias("ratio".into()))]),
+            mk_var("trans_alias", "B", &[("Default", VariableValue::Alias("mid_alias".into()))]),
+            mk_var("consumer_alias", "B", &[("Default", VariableValue::Alias("consumer".into()))]),
+            mk_var("divisor", "A", &[("Light", VariableValue::Number(2.0)), ("Dark", VariableValue::Number(0.0))]),
+            mk_var("ratio", "A", &[("Light", div_by_divisor.clone())]),
+            mk_var("mid_alias", "A", &[("Light", VariableValue::Alias("ratio".into()))]),
+            mk_var("c_calc", "C", &[("One", div_by_divisor)]),
+            mk_var("consumer", "A", &[("Light", VariableValue::Alias("c_calc".into()))]),
+        ],
+    };
+
+    let fl = v.flattener();
+    for id in ["direct_alias", "trans_alias", "consumer_alias"] {
+        let var = v.get_by_id(id).unwrap();
+        let raw = var.value_or_first("Default").unwrap();
+        assert_eq!(fl.value(var, "Default", raw), Some(VariableValue::Number(5.0)), "{id}");
+    }
+    for id in ["ratio", "mid_alias", "consumer"] {
+        let var = v.get_by_id(id).unwrap();
+        let fallback = var.value_or_first("Dark").unwrap();
+        assert_eq!(fl.value(var, "Light", &var.values["Light"]), Some(VariableValue::Number(5.0)), "{id} in Light");
+        assert_eq!(fl.value(var, "Dark", fallback), None, "{id} in Dark");
+    }
+}

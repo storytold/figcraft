@@ -586,7 +586,7 @@ fn literal_field(ui: &mut Ui, id: Id, cur: &VariableValue, w: f32) -> Option<Var
         VariableValue::String(s) => widgets::text_field(ui, id, s, w, tr("Text")).filter(|n| n != s).map(VariableValue::String),
         VariableValue::Easing(e) => crate::panels::proto_panel::easing_dropdown(ui, *e, w, false).filter(|n| n != e).map(VariableValue::Easing),
         // References are picked, not typed; calculations can't be expression values.
-        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
+        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => None,
     }
 }
 

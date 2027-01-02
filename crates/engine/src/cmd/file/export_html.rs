@@ -184,9 +184,13 @@ const NAV_SCRIPT: &str = concat!(
 /// `a` an operator and its arguments) evaluate as `proto.evaluate` does: undefined is no value.
 const VAR_SCRIPT: &str = concat!(
     "const M={},md=(p,c)=>p.f[c]??M[c]??p.b[c];",
-    "const rv=(id,mo,n)=>{const v=V[id],c=v&&C[v.c];if(!c||c.d==null||n>32)return;const m=mo(v.c);",
+    "const rv=(id,mo,st=new Map(),vis=new Set())=>{if(st.has(id))return st.get(id);const v=V[id],c=v&&C[v.c];",
+    "if(!c||c.d==null||vis.has(id)||st.size+vis.size>=32)return;const m=mo(v.c);",
     "const e=v.v.find(x=>x[0]===m)||v.v.find(x=>x[0]===c.d)||v.v[0];if(!e||e[1]===null)return;",
-    "return typeof e[1]==='object'?rv(e[1].a,mo,n+1):e[1]};",
+    "let r=e[1];if(typeof r==='object'){vis.add(id);if('a'in r)r=rv(r.a,mo,st,vis);else{",
+    "const x=r.x&&typeof r.x==='object'?rv(r.x.r,mo,st,vis):r.x,y=r.y&&typeof r.y==='object'?rv(r.y.r,mo,st,vis):r.y;",
+    "r=typeof x==='number'&&typeof y==='number'?ap(r.c,[x,y]):undefined;if(r===0)r=0}vis.delete(id)}",
+    "st.set(id,r);return r};",
     // Numbers as text as the presenter writes them: big ones in full, never with an exponent.
     "const big=x=>{const[m,e]=String(Math.abs(x)).split('e+');if(!e)return''+x;const[i,f='']=m.split('.');return(x<0?'-':'')+i+f+'0'.repeat(e-f.length)};",
     "const tx=x=>typeof x==='string'?x:typeof x==='boolean'?''+x:typeof x!=='number'?undefined:",
@@ -206,9 +210,9 @@ const VAR_SCRIPT: &str = concat!(
     "case'and':return B&&a.length?a.every(x=>x):undefined;case'or':return B&&a.length?a.some(x=>x):undefined;",
     "case'not':return a.length===1&&typeof a[0]==='boolean'?!a[0]:undefined;",
     "case'negate':return a.length!==1?undefined:typeof a[0]==='number'?-a[0]:typeof a[0]==='boolean'?!a[0]:undefined}};",
-    "const ev=(e,p,d)=>{if(!e||d>32)return;const mo=c=>md(p,c);if('v'in e)return e.v??undefined;if('r'in e)return rv(e.r,mo,0);",
+    "const ev=(e,p,d)=>{if(!e||d>32)return;const mo=c=>md(p,c);if('v'in e)return e.v??undefined;if('r'in e)return rv(e.r,mo);",
     "if('mo'in e){const c=C[e.mo];return c&&c.n.length?(c.n.find(x=>x[0]===mo(e.mo))||c.n[0])[1]:undefined}",
-    "if('im'in e){const v=V[e.im[0]],c=v&&C[v.c];if(!c||!c.n.some(x=>x[0]===e.im[1]))return;return rv(e.im[0],k=>k===v.c?e.im[1]:mo(k),0)}",
+    "if('im'in e){const v=V[e.im[0]],c=v&&C[v.c];if(!c||!c.n.some(x=>x[0]===e.im[1]))return;return rv(e.im[0],k=>k===v.c?e.im[1]:mo(k))}",
     // As in `proto.evaluate`, one operation's text operands hold at most 1 MiB of UTF-8 together.
     "const a=[];let n=0;for(const x of e.a||[]){const y=ev(x,p,d+1);if(y===undefined)return;",
     "if(typeof y==='string'){for(const c of y){const u=c.codePointAt(0);n+=u<128?1:u<2048?2:u<65536?3:4}if(n>1048576)return}a.push(y)}return ap(e.o,a)};",
@@ -553,8 +557,8 @@ impl Programs<'_> {
                 .values
                 .iter()
                 .map(|(m, x)| {
-                    if let VariableValue::Alias(a) = x {
-                        todo.push(a.clone());
+                    for r in x.references() {
+                        todo.push(r.clone());
                     }
                     json!([m, plain(x)])
                 })
@@ -582,14 +586,28 @@ impl Programs<'_> {
     }
 }
 
-/// A value the script holds: numbers, text and booleans as they are, an alias as `{a}`, a colour
-/// as null.
+/// A value the script holds: numbers, text and booleans as they are, an alias as `{a}`, a number
+/// calculation as `{c, x, y}`, and a colour as null.
 fn plain(v: &VariableValue) -> Value {
     match v {
         VariableValue::Number(n) if n.is_finite() => json!(n),
         VariableValue::String(s) => json!(s),
         VariableValue::Boolean(b) => json!(b),
         VariableValue::Alias(a) => json!({"a": a}),
+        VariableValue::NumberCalc { op, left, right } => {
+            let op_name = match op {
+                figcraft_doc::NumberCalcOp::Add => "add",
+                figcraft_doc::NumberCalcOp::Sub => "subtract",
+                figcraft_doc::NumberCalcOp::Mul => "multiply",
+                figcraft_doc::NumberCalcOp::Div => "divide",
+            };
+            let opd = |o: &figcraft_doc::NumberOperand| match o {
+                figcraft_doc::NumberOperand::Variable { variable } => json!({"r": variable}),
+                figcraft_doc::NumberOperand::Literal { literal } if literal.is_finite() => json!(literal),
+                figcraft_doc::NumberOperand::Literal { .. } => Value::Null,
+            };
+            json!({"c": op_name, "x": opd(left), "y": opd(right)})
+        }
         _ => Value::Null,
     }
 }

@@ -960,6 +960,8 @@ mod variables_import_shapes_tests;
 #[cfg(test)]
 mod variables_io_tests;
 #[cfg(test)]
+mod variables_number_calc_tests;
+#[cfg(test)]
 mod variant_adoption_tests;
 #[cfg(test)]
 mod variant_binding_import_tests;

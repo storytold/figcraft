@@ -258,6 +258,7 @@ impl<'d> Exporter<'d> {
                 self.warn("extended variable collections were written as collections of their own");
             }
         }
+        let flattener = doc.variables.flattener();
         for v in &doc.variables.variables {
             let ids = (self.var_ids.get(v.id.as_str()), self.set_ids.get(v.collection.as_str()));
             let (Some(&local), Some(&set), Some(c)) = (ids.0, ids.1, doc.variables.collections.iter().find(|c| c.id == v.collection)) else {
@@ -270,14 +271,17 @@ impl<'d> Exporter<'d> {
             };
             let mut values = Vec::new();
             for m in &c.modes {
-                let (Some(mode), Some(val)) = (self.mode_ids.get(&(c.id.as_str(), m.id.as_str())), v.values.get(&m.id)) else { continue };
-                // The Figma binary has no encoding FigCraft writes for calculations: the colour
-                // they show in this mode goes out as a plain colour value.
-                let Some(val) = doc.variables.flattened(v, &m.id, val) else {
+                let (Some(mode), Some(val)) = (self.mode_ids.get(&(c.id.as_str(), m.id.as_str())).copied(), v.values.get(&m.id)) else { continue };
+                // The Figma binary has no encoding FigCraft writes for calculations: the value
+                // they show in this mode goes out as a plain value.
+                let Some(flat) = flattener.value(v, &m.id, val) else {
                     self.warn(crate::CALCULATIONS_LEFT_OUT);
                     continue;
                 };
-                let (ty, value) = match &val {
+                if matches!(flat, VariableValue::Number(_)) && doc.variables.reaches_calc(val, &BTreeMap::from([(c.id.clone(), m.id.clone())])).1 {
+                    self.warn(crate::NUMBER_CALCULATIONS_FLATTENED);
+                }
+                let (ty, value) = match &flat {
                     VariableValue::Color(x) => ("COLOR", ("colorValue", color(*x))),
                     VariableValue::Number(x) => ("FLOAT", ("floatValue", fl(*x))),
                     // NULs can't be stored in a string.
@@ -293,10 +297,10 @@ impl<'d> Exporter<'d> {
                         }
                     },
                     // `flattened` leaves none: this format has no shape for a calculation.
-                    VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                    VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => continue,
                 };
                 let data = o(vec![("value", o(vec![value])), ("dataType", e(ty)), ("resolvedDataType", e(resolved))]);
-                values.push(o(vec![("modeID", guid(AUX, *mode)), ("variableData", data)]));
+                values.push(o(vec![("modeID", guid(AUX, mode)), ("variableData", data)]));
             }
             let mut f = head(local, "VARIABLE", &v.name);
             f.extend([

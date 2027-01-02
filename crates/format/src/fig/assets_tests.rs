@@ -413,6 +413,308 @@ fn colour_calculations_are_written_as_the_colour_they_show() {
     assert_eq!(shown, ["#FFFFFF80", "#DF6060"]);
 }
 
+/// A number calculation has no encoding here: it is written as the number it shows in each mode,
+/// and one that can't resolve (divide by zero, missing operand) is left out with a warning.
+#[test]
+fn number_calculations_are_written_as_the_number_they_show() {
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut doc = themed();
+    let v_ctrl = var(
+        "v-ctrl",
+        "radius/control",
+        "c-theme",
+        VariableType::Number,
+        &[("m-light", VariableValue::Number(8.0)), ("m-dark", VariableValue::Number(12.0))],
+    );
+    let add = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "v-ctrl".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let div0 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Variable { variable: "v-ctrl".into() },
+        right: NumberOperand::Literal { literal: 0.0 },
+    };
+    doc.variables.variables.push(v_ctrl);
+    doc.variables.variables.push(var("v-focus", "radius/focus", "c-theme", VariableType::Number, &[("m-light", add.clone()), ("m-dark", add)]));
+    doc.variables.variables.push(var("v-broken-num", "radius/broken", "c-theme", VariableType::Number, &[("m-light", div0)]));
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    assert!(back.variables.get("radius/broken").is_none_or(|v| v.values.is_empty()), "left out, not written as something else");
+    let theme = back.variables.collections.iter().find(|c| c.name == "Theme").unwrap();
+    let focus = back.variables.get("radius/focus").unwrap();
+    let shown: Vec<f64> = theme
+        .modes
+        .iter()
+        .map(|m| match focus.values.get(&m.id) {
+            Some(VariableValue::Number(x)) => *x,
+            other => panic!("{}: {other:?}", m.name),
+        })
+        .collect();
+    assert_eq!(shown, [12.0, 16.0]);
+
+    // A document with only resolvable number calculations still reports flattening (without the
+    // left-out warning).
+    doc.variables.variables.retain(|v| v.id != "v-broken-num");
+    let (_, clean_warnings) = export(&doc, None).unwrap();
+    assert!(clean_warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{clean_warnings:?}");
+    assert!(clean_warnings.iter().all(|w| w != crate::CALCULATIONS_LEFT_OUT), "{clean_warnings:?}");
+}
+
+/// The calculation's own collection sees only the default Light value of base.
+fn calculation_aliases() -> Document {
+    use VariableValue::{Alias, Number};
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut doc = themed();
+    doc.variables.collections.extend([
+        Collection {
+            id: "c-mid".into(),
+            name: "Intermediate".into(),
+            modes: vec![Mode { id: "m-mid".into(), name: "Default".into() }],
+            extends: None,
+        },
+        Collection { id: "c-copy".into(), name: "Consumer".into(), modes: vec![Mode { id: "m-copy".into(), name: "Default".into() }], extends: None },
+    ]);
+    let calc = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "base".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let theme = |id, light, dark| var(id, id, "c-theme", VariableType::Number, &[("m-light", light), ("m-dark", dark)]);
+    let alias = |id, target: &str| theme(id, Alias(target.into()), Alias(target.into()));
+    doc.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        theme("plain", Number(100.0), Number(200.0)),
+        var("calc", "calc", "c-space", VariableType::Number, &[("m-only", calc)]),
+        var("mid", "mid", "c-mid", VariableType::Number, &[("m-mid", Alias("calc".into()))]),
+        alias("direct", "calc"),
+        alias("indirect", "mid"),
+        theme("mixed", Alias("plain".into()), Alias("calc".into())),
+        var("copy", "copy", "c-copy", VariableType::Number, &[("m-copy", Alias("direct".into()))]),
+        var("copy_mixed", "copy_mixed", "c-copy", VariableType::Number, &[("m-copy", Alias("mixed".into()))]),
+    ]);
+    doc
+}
+
+#[test]
+fn variable_exports_keep_source_modes_through_included_and_excluded_calculations() {
+    let doc = calculation_aliases();
+    let vars = &doc.variables;
+    let theme = vars.collection("Theme").unwrap();
+    let consumer = vars.collection("Consumer").unwrap();
+    for (name, other) in [("direct", "Spacing"), ("indirect", "Intermediate")] {
+        let collections = [theme, vars.collection(other).unwrap(), consumer];
+        let rest = crate::rest::export_variables(vars, &collections);
+        assert_eq!(rest["meta"]["variables"][name]["valuesByMode"], json!({"m-light": 14.0, "m-dark": 24.0}), "{name}");
+        // Upstream alias to the already-per-mode Theme.direct stays an alias so Dark still sees 24.
+        assert_eq!(
+            rest["meta"]["variables"]["copy"]["valuesByMode"]["m-copy"],
+            json!({"type": "VARIABLE_ALIAS", "id": "direct"}),
+            "{name}: copy must remain an alias to Theme.direct"
+        );
+        // Unrelated plain alias in Light mode of mixed stays an alias while Dark flattens calc.
+        assert_eq!(
+            rest["meta"]["variables"]["mixed"]["valuesByMode"]["m-light"],
+            json!({"type": "VARIABLE_ALIAS", "id": "plain"}),
+            "{name}: plain alias in another mode must remain intact"
+        );
+        assert_eq!(rest["meta"]["variables"]["mixed"]["valuesByMode"]["m-dark"], json!(24.0), "{name}");
+
+        let (tokens, _) = crate::dtcg::export(vars, &collections, doc.color_profile, Some("Dark"), &|_| true);
+        let token = &tokens["Theme"][name];
+        assert_eq!(token["$value"], 24.0, "{name}");
+        assert_eq!(token["$extensions"][crate::dtcg::EXTENSION]["modes"], json!({"Light": 14.0, "Dark": 24.0}), "{name}");
+        assert_eq!(tokens["Consumer"]["copy"]["$value"], "{Theme.direct}", "{name}");
+        assert_eq!(tokens["Theme"]["mixed"]["$extensions"][crate::dtcg::EXTENSION]["modes"]["Light"], "{Theme.plain}", "{name}");
+        assert_eq!(tokens["Theme"]["mixed"]["$extensions"][crate::dtcg::EXTENSION]["modes"]["Dark"], 24.0, "{name}");
+    }
+}
+
+#[test]
+fn variable_aliases_to_flattened_or_omitted_calculations_keep_source_modes_in_fig() {
+    let mut doc = calculation_aliases();
+    let nodes = written(&doc);
+    // The intermediate alias sees the same default as its target, so it can stay a reference.
+    let mid = &named(&nodes, "mid")["variableDataValues"]["entries"][0]["variableData"];
+    assert_eq!(mid["value"]["alias"]["guid"], named(&nodes, "calc")["guid"]);
+    // Upstream alias to Theme.direct stays a reference, so switching Theme to Dark reads 24.
+    let copy = &named(&nodes, "copy")["variableDataValues"]["entries"][0]["variableData"];
+    assert_eq!(copy["value"]["alias"]["guid"], named(&nodes, "direct")["guid"]);
+    // Plain alias in Light mode of mixed stays a reference while Dark flattens the calculation.
+    let mixed = &named(&nodes, "mixed")["variableDataValues"]["entries"];
+    assert_eq!(mixed[0]["variableData"]["value"]["alias"]["guid"], named(&nodes, "plain")["guid"]);
+    assert_eq!(mixed[1]["variableData"]["value"]["floatValue"], 24.0);
+    for name in ["direct", "indirect"] {
+        let entries = &named(&nodes, name)["variableDataValues"]["entries"];
+        assert_eq!(entries[0]["variableData"]["value"]["floatValue"], 14.0, "{name}");
+        assert_eq!(entries[1]["variableData"]["value"]["floatValue"], 24.0, "{name}");
+    }
+
+    // The calculation now fails in its only mode, but still resolves from Dark.
+    let base = doc.variables.variables.iter_mut().find(|v| v.id == "base").unwrap();
+    base.values.insert("m-light".into(), VariableValue::Alias("missing".into()));
+    let nodes = written(&doc);
+    let dark = &named(&nodes, "Theme")["variableSetModes"][1]["id"];
+    for name in ["direct", "indirect"] {
+        let entries = named(&nodes, name)["variableDataValues"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{name}");
+        assert_eq!(entries[0]["modeID"], *dark);
+        assert_eq!(entries[0]["variableData"]["value"]["floatValue"], 24.0);
+    }
+    // Plain alias in Light mode of mixed still survives even when Dark's target is unreferenceable,
+    // and Consumer.copy_mixed stays an alias to mixed so switching Theme to Dark reads 24.
+    let mixed = named(&nodes, "mixed")["variableDataValues"]["entries"].as_array().unwrap();
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0]["variableData"]["value"]["alias"]["guid"], named(&nodes, "plain")["guid"]);
+    assert_eq!(mixed[1]["variableData"]["value"]["floatValue"], 24.0);
+    let copy_mixed = named(&nodes, "copy_mixed")["variableDataValues"]["entries"].as_array().unwrap();
+    assert_eq!(copy_mixed.len(), 1);
+    assert_eq!(copy_mixed[0]["variableData"]["value"]["alias"]["guid"], named(&nodes, "mixed")["guid"]);
+}
+
+#[test]
+fn variable_exports_preserve_multimode_alias_chains_and_flatten_partial_non_calc_chains() {
+    use VariableValue::{Alias, Number};
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    // 1. Multi-mode target chain: A.calc = 14/24, B.mid = (Light: Alias(A.calc), Dark: 99),
+    //    A.copy = (Light: Alias(B.mid), Dark: Alias(B.mid)). Export keeps both aliases intact.
+    let mut doc = themed();
+    doc.variables.collections.push(Collection {
+        id: "c-b".into(),
+        name: "B".into(),
+        modes: vec![Mode { id: "m-b-light".into(), name: "Light".into() }, Mode { id: "m-b-dark".into(), name: "Dark".into() }],
+        extends: None,
+    });
+    let calc = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "base".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let theme = |id, light, dark| var(id, id, "c-theme", VariableType::Number, &[("m-light", light), ("m-dark", dark)]);
+    doc.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        theme("a_calc", calc.clone(), calc),
+        var("b_mid", "b_mid", "c-b", VariableType::Number, &[("m-b-light", Alias("a_calc".into())), ("m-b-dark", Number(99.0))]),
+        theme("a_copy", Alias("b_mid".into()), Alias("b_mid".into())),
+    ]);
+    let vars = &doc.variables;
+    let colls = [vars.collection("Theme").unwrap(), vars.collection("B").unwrap()];
+    let rest = crate::rest::export_variables(vars, &colls);
+    assert_eq!(rest["meta"]["variables"]["a_calc"]["valuesByMode"], json!({"m-light": 14.0, "m-dark": 24.0}));
+    assert_eq!(
+        rest["meta"]["variables"]["b_mid"]["valuesByMode"],
+        json!({"m-b-light": {"type": "VARIABLE_ALIAS", "id": "a_calc"}, "m-b-dark": 99.0})
+    );
+    assert_eq!(
+        rest["meta"]["variables"]["a_copy"]["valuesByMode"],
+        json!({"m-light": {"type": "VARIABLE_ALIAS", "id": "b_mid"}, "m-dark": {"type": "VARIABLE_ALIAS", "id": "b_mid"}})
+    );
+    let nodes = written(&doc);
+    let a_copy = named(&nodes, "a_copy")["variableDataValues"]["entries"].as_array().unwrap();
+    let b_mid_guid = &named(&nodes, "b_mid")["guid"];
+    assert_eq!(a_copy[0]["variableData"]["value"]["alias"]["guid"], *b_mid_guid);
+    assert_eq!(a_copy[1]["variableData"]["value"]["alias"]["guid"], *b_mid_guid);
+
+    // 2. Inverse partial export without calculations: B.pass -> A.base (B excluded),
+    //    C.mid -> B.pass (included), A.result -> C.mid (included) must keep Light=10, Dark=20.
+    let mut partial = themed();
+    partial.variables.collections.push(Collection {
+        id: "c-mid".into(),
+        name: "Mid".into(),
+        modes: vec![Mode { id: "m-mid".into(), name: "Default".into() }],
+        extends: None,
+    });
+    partial.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        var("pass", "pass", "c-space", VariableType::Number, &[("m-only", Alias("base".into()))]),
+        var("mid", "mid", "c-mid", VariableType::Number, &[("m-mid", Alias("pass".into()))]),
+        theme("result", Alias("mid".into()), Alias("mid".into())),
+    ]);
+    let pv = &partial.variables;
+    let partial_colls = [pv.collection("Theme").unwrap(), pv.collection("Mid").unwrap()];
+    let rest_p = crate::rest::export_variables(pv, &partial_colls);
+    assert_eq!(rest_p["meta"]["variables"]["mid"]["valuesByMode"], json!({"m-mid": 10.0}));
+    assert_eq!(rest_p["meta"]["variables"]["result"]["valuesByMode"], json!({"m-light": 10.0, "m-dark": 20.0}));
+
+    // 3. Variable declaration order independence: A.copy precedes A.bridge in `variables`,
+    //    where B.calc = A.base + 4, A.bridge -> B.calc, B.mid = (Light: A.bridge, Dark: 99),
+    //    A.copy -> B.mid. A.bridge flattens to 14/24 while B.mid and A.copy stay live aliases.
+    let mut ordered = themed();
+    ordered.variables.collections.push(Collection {
+        id: "c-b".into(),
+        name: "B".into(),
+        modes: vec![Mode { id: "m-b-light".into(), name: "Light".into() }, Mode { id: "m-b-dark".into(), name: "Dark".into() }],
+        extends: None,
+    });
+    let calc2 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "base".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    ordered.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        theme("a_copy", Alias("b_mid".into()), Alias("b_mid".into())),
+        var("b_mid", "b_mid", "c-b", VariableType::Number, &[("m-b-light", Alias("a_bridge".into())), ("m-b-dark", Number(99.0))]),
+        theme("a_bridge", Alias("b_calc".into()), Alias("b_calc".into())),
+        var("b_calc", "b_calc", "c-space", VariableType::Number, &[("m-only", calc2)]),
+    ]);
+    let ov = &ordered.variables;
+    let o_colls = [ov.collection("Theme").unwrap(), ov.collection("B").unwrap(), ov.collection("Spacing").unwrap()];
+    let rest_o = crate::rest::export_variables(ov, &o_colls);
+    assert_eq!(rest_o["meta"]["variables"]["a_bridge"]["valuesByMode"], json!({"m-light": 14.0, "m-dark": 24.0}));
+    assert_eq!(
+        rest_o["meta"]["variables"]["b_mid"]["valuesByMode"],
+        json!({"m-b-light": {"type": "VARIABLE_ALIAS", "id": "a_bridge"}, "m-b-dark": 99.0})
+    );
+    assert_eq!(
+        rest_o["meta"]["variables"]["a_copy"]["valuesByMode"],
+        json!({"m-light": {"type": "VARIABLE_ALIAS", "id": "b_mid"}, "m-dark": {"type": "VARIABLE_ALIAS", "id": "b_mid"}})
+    );
+}
+
+#[test]
+fn dtcg_export_omits_unstored_fallback_calc_failures_and_flattens_aliases() {
+    use VariableValue::{Alias, Number};
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut doc = Document::new("DTCG fallback");
+    doc.variables.collections.extend([
+        Collection {
+            id: "c-a".into(),
+            name: "A".into(),
+            modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
+            extends: None,
+        },
+        Collection { id: "c-b".into(), name: "B".into(), modes: vec![Mode { id: "default".into(), name: "Default".into() }], extends: None },
+    ]);
+    let div_by_divisor = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Literal { literal: 10.0 },
+        right: NumberOperand::Variable { variable: "divisor".into() },
+    };
+    doc.variables.variables.extend([
+        var("divisor", "divisor", "c-a", VariableType::Number, &[("light", Number(2.0)), ("dark", Number(0.0))]),
+        var("ratio", "ratio", "c-a", VariableType::Number, &[("light", div_by_divisor)]),
+        var("mid", "mid", "c-a", VariableType::Number, &[("light", Alias("ratio".into()))]),
+        var("alias", "alias", "c-b", VariableType::Number, &[("default", Alias("ratio".into()))]),
+        var("trans", "trans", "c-b", VariableType::Number, &[("default", Alias("mid".into()))]),
+    ]);
+    let vars = &doc.variables;
+    let colls = [vars.collection("A").unwrap(), vars.collection("B").unwrap()];
+    let (tokens, _) = crate::dtcg::export(vars, &colls, doc.color_profile, Some("Dark"), &|_| true);
+    assert!(tokens["A"].get("ratio").is_none(), "{tokens}");
+    assert!(tokens["A"].get("mid").is_none(), "{tokens}");
+    assert_eq!(tokens["B"]["alias"]["$value"], json!(5.0));
+    assert_eq!(tokens["B"]["trans"]["$value"], json!(5.0));
+    assert!(!tokens.to_string().contains("{A."), "no dangling alias: {tokens}");
+}
+
 /// A style of each kind linked from a layer, and one that nothing uses.
 fn styled() -> Document {
     let mut doc = Document::new("Styled");

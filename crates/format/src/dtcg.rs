@@ -28,7 +28,7 @@ const REM_PX: f64 = 16.0;
 /// (a collection without it, and every collection when `None`, in its default mode) and every
 /// mode's value is listed under `$extensions`. Colours are in `profile`, the file's colour profile.
 /// `unitless`: a number variable written as a plain number rather than a px dimension (opacity,
-/// font weight). Colour calculations are written as the colour they show; the warnings name what
+/// font weight). Variable calculations are written as the value they show; the warnings name what
 /// was left out.
 pub fn export(
     vars: &Variables,
@@ -37,8 +37,8 @@ pub fn export(
     mode: Option<&str>,
     unitless: &dyn Fn(&Variable) -> bool,
 ) -> (Value, Vec<String>) {
-    let flattener = vars.flattener();
-    let exported: HashSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
+    let exported: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
+    let flattener = vars.flattener_for(&exported);
     let mut root = Map::new();
     let mut warnings = Vec::new();
     for c in colls {
@@ -55,15 +55,15 @@ pub fn export(
                 warnings.push(format!("`{}` was left out: design tokens have no easing type", v.name));
                 continue;
             }
-            let value_in = |m: &Mode| -> Option<Value> {
-                let flat = flattener.value(v, &m.id, v.value_or_first(&m.id)?)?;
+            let mut flattened_calc = false;
+            let mut value_in = |m: &Mode| -> Option<Value> {
+                let raw_val = v.value_or_first(&m.id)?;
                 // A reference out of the file's tokens would dangle: it is written as what it shows.
-                let flat = match flat {
-                    VariableValue::Alias(t) if vars.get_by_id(&t).is_none_or(|t| !exported.contains(t.collection.as_str())) => {
-                        vars.resolve(&v.id, &BTreeMap::from([(c.id.clone(), m.id.clone())]))?
-                    }
-                    other => other,
-                };
+                let flat = flattener.value(v, &m.id, raw_val)?;
+                let modes = BTreeMap::from([(c.id.clone(), m.id.clone())]);
+                if matches!(flat, VariableValue::Number(_)) && vars.reaches_calc(raw_val, &modes).1 {
+                    flattened_calc = true;
+                }
                 token_value(vars, &flat, unitless(v), profile)
             };
             let Some(value) = value_in(shown) else {
@@ -87,6 +87,9 @@ pub fn export(
             let mut ext = Map::new();
             if c.modes.len() > 1 {
                 let modes: Map<String, Value> = c.modes.iter().filter_map(|m| Some((m.name.clone(), value_in(m)?))).collect();
+                if modes.len() < c.modes.len() {
+                    warnings.push(format!("`{}` was left out in one or more modes: it has no value that resolves", v.name));
+                }
                 ext.insert("modes".into(), Value::Object(modes));
             }
             if let Some(scopes) = &v.scopes {
@@ -102,6 +105,8 @@ pub fn export(
             }
             if !insert(&mut group, &token_path(&v.name), Value::Object(token)) {
                 warnings.push(format!("`{}` was left out: another variable's name writes the same token or group", v.name));
+            } else if flattened_calc {
+                warnings.push(format!("`{}` was written as a plain number: calculations aren't preserved in this export", v.name));
             }
         }
         root.insert(key, Value::Object(group));
@@ -142,7 +147,7 @@ fn insert(group: &mut Map<String, Value>, path: &[String], token: Value) -> bool
     true
 }
 
-/// A variable value as a token's `$value` (`None`: a colour calculation, which is flattened first).
+/// A variable value as a token's `$value` (`None`: a calculation, which is flattened first).
 fn token_value(vars: &Variables, val: &VariableValue, unitless: bool, profile: ColorProfile) -> Option<Value> {
     Some(match val {
         VariableValue::Color(c) => color_value(*c, profile),
@@ -157,7 +162,9 @@ fn token_value(vars: &Variables, val: &VariableValue, unitless: bool, profile: C
             let path: Vec<String> = std::iter::once(segment(&c.name)).chain(token_path(&t.name)).collect();
             json!(format!("{{{}}}", path.join(".")))
         }
-        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return None,
+        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
+            return None;
+        }
     })
 }
 
