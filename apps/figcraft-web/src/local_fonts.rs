@@ -22,6 +22,8 @@ thread_local! {
     static ASKED: Cell<bool> = const { Cell::new(false) };
     /// A font's bytes came since the last frame: auto-sizing text fits them.
     static LOADED: Cell<bool> = const { Cell::new(false) };
+    /// Fonts asked for whose bytes haven't come yet.
+    static COMING: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The browser can list the fonts installed on this computer, and the page hasn't asked yet.
@@ -80,6 +82,7 @@ pub fn load_wanted(ctx: &egui::Context) {
     for id in figcraft_text::take_wanted_local_fonts() {
         let Some(font) = FONTS.with(|f| f.borrow().get(id).cloned()) else { continue };
         let ctx = ctx.clone();
+        COMING.with(|c| c.set(c.get() + 1));
         wasm_bindgen_futures::spawn_local(async move {
             // A font that can't be read is dropped (its text keeps the fallback).
             let bytes = read(&font).await.unwrap_or_else(|e| {
@@ -89,6 +92,7 @@ pub fn load_wanted(ctx: &egui::Context) {
             if figcraft_text::load_local_font(id, bytes).is_some() {
                 LOADED.with(|l| l.set(true));
             }
+            COMING.with(|c| c.set(c.get() - 1));
             ctx.request_repaint();
         });
     }
@@ -102,6 +106,11 @@ async fn read(font: &JsValue) -> Result<Vec<u8>, JsValue> {
     }
     let buf = JsFuture::from(blob.array_buffer()).await?;
     Ok(Uint8Array::new(&buf).to_vec())
+}
+
+/// Fonts are being read: text set in one would be measured in another until it comes.
+pub fn coming() -> bool {
+    COMING.with(Cell::get) > 0
 }
 
 /// A font's bytes came since the last call.

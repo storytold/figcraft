@@ -234,7 +234,9 @@ fn refit_measures_stale_text_boxes_again() {
     assert_eq!(width(&s, a), want_a);
     assert_eq!(width(&s, fixed), 7.0);
     // Nothing stale: nothing changes.
+    let steps = s.ds().unwrap().history.undo.len();
     assert!(refitted(&s.execute("text.refit", &json!({})).unwrap()).is_empty());
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps, "nothing to fit is no edit");
     assert!(s.execute("text.refit", &json!({"ids": ["nope"]})).is_err());
     // An `ids` that isn't a list is refused, not taken as the whole document.
     stale(&mut s, a, 9.0);
@@ -416,7 +418,7 @@ fn a_stand_in_refits_every_open_document_and_its_undo_states() {
     s.execute("file.new", &json!({})).unwrap();
     assert_ne!(s.active, first);
     let b = text(&mut s, missing_family);
-    s.execute("text.refit", &json!({})).unwrap();
+    s.execute("text.create", &json!({"text": "after", "x": 0, "y": 300})).unwrap();
     let second = s.active;
     let fits = |s: &Session, id| {
         let n = s.doc().unwrap().node(id).unwrap();
@@ -456,7 +458,7 @@ fn a_stand_in_refits_every_open_document_and_its_undo_states() {
     assert!(fits(&s, a));
     s.active = second;
     let undone = s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(undone["undone"], json!(true), "the tab's own refit, not the stand-in");
+    assert_eq!(undone["undone"], json!(true), "the tab's own edit, not the stand-in");
     assert!(fits(&s, b));
     assert_eq!(figcraft_text::find_face(missing_family, "Regular").map(|f| f.family.clone()).as_deref(), Some(target));
     s.execute("edit.redo", &json!({})).unwrap();

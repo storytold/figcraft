@@ -499,6 +499,13 @@ pub fn refit(doc: &mut Document, under: Option<&[NodeId]>, families: Option<&[St
     ids
 }
 
+/// Measure the text [`refit`] would, which asks for each browser font it draws in
+/// ([`figcraft_text::take_wanted_local_fonts`]): text on a page not shown yet has asked for none,
+/// and until they come it would be fitted to a fallback.
+pub fn ask_for_fonts(doc: &Document) {
+    stale(doc, None, None);
+}
+
 /// The layers [`refit`] would resize, without changing anything.
 fn stale(doc: &Document, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
     let want: Option<BTreeSet<String>> = families.map(|f| f.iter().map(|x| figcraft_text::stand_in_key(x)).collect());
@@ -668,8 +675,12 @@ fn to_refit(s: &Session, families: &[String]) -> Vec<NodeId> {
     }
 }
 
-/// [`refit`] in the open document, if there is one.
+/// [`refit`] in the open document, if there is one. With nothing to fit the document isn't touched:
+/// taking it to edit would already make an undo step of it.
 pub(crate) fn refit_open(s: &mut Session, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
+    if s.doc().is_ok_and(|doc| stale(doc, under, families).is_empty()) {
+        return Vec::new();
+    }
     match s.doc_mut() {
         Ok(doc) => refit(doc, under, families),
         Err(_) => Vec::new(),

@@ -218,7 +218,7 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.listen(cc.egui_ctx.clone());
                     }
-                    Ok(Box::new(WebShell { fig, host: app_bridge, document, prototype, workspace }))
+                    Ok(Box::new(WebShell { fig, host: app_bridge, document, prototype, workspace, to_refit: Vec::new() }))
                 }),
             )
             .await;
@@ -419,6 +419,8 @@ struct WebShell {
     prototype: Option<crate::embed_messages::Bridge>,
     /// Workspace mode: new files go to the page's server (`crate::workspace`).
     workspace: Option<crate::workspace::Workspace>,
+    /// The open files (their `uid`) to fit to the fonts that came, each when it is shown.
+    to_refit: Vec<u64>,
 }
 
 impl eframe::App for WebShell {
@@ -503,11 +505,24 @@ impl eframe::App for WebShell {
         {
             bridge.shown(self.fig.ui.present.as_ref());
         }
-        // The fonts on this computer that text asked for this frame are read; once one is in,
-        // auto-sizing text measured in a fallback fits it.
+        // The fonts on this computer that text asked for this frame are read; once none is still
+        // coming, auto-sizing text measured in a fallback fits them, in files opened meanwhile too.
         crate::local_fonts::load_wanted(ui.ctx());
-        if crate::local_fonts::take_loaded() {
-            self.fig.run("text.refit", serde_json::json!({}));
+        if !crate::local_fonts::coming() && crate::local_fonts::take_loaded() {
+            self.to_refit = self.fig.session.docs.iter().map(|d| d.uid).collect();
+        }
+        if !crate::local_fonts::coming()
+            && let Ok(shown) = self.fig.session.ds()
+            && let Some(i) = self.to_refit.iter().position(|uid| *uid == shown.uid)
+        {
+            // Its other pages may use fonts nothing has asked for yet: the file waits for those
+            // too, whether they can be read or not.
+            figcraft_engine::fonts::ask_for_fonts(shown.document_itself());
+            crate::local_fonts::load_wanted(ui.ctx());
+            if !crate::local_fonts::coming() {
+                self.to_refit.swap_remove(i);
+                self.fig.run("text.refit", serde_json::json!({}));
+            }
         }
         // The page can go away, or stop, before the next frame: it must know of this one's edits.
         if let Some(document) = &self.document {
