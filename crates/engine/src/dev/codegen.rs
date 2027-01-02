@@ -1752,6 +1752,27 @@ mod tests {
         assert!(compose.contains("addOval(") && !compose.contains("CircleShape"), "{compose}");
     }
 
+    /// An `OvalBorder` with a side clips its decoration's image to the line's inner edge, so a photo
+    /// under a see-through line is painted by a borderless oval of its own.
+    #[test]
+    fn an_ellipse_keeps_its_photo_under_a_see_through_stroke() {
+        let mut s = Session::new();
+        let (id, _) = photo_under_overlay(&mut s, "ellipse", figcraft_color::ImageScaleMode::Fill);
+        for opacity in [0.5, 1.0] {
+            let n = s.doc_mut().unwrap().node_mut(id).unwrap();
+            n.fills.truncate(2);
+            let mut line = figcraft_color::Paint::solid(Color::BLACK);
+            line.opacity = opacity;
+            n.strokes = vec![line];
+            n.stroke.weight = 8.0;
+            let code = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
+            let (photo, line) = (at(&code, "DecorationImage("), at(&code, "OvalBorder(side: "));
+            let between = &code[photo..line];
+            assert_eq!(between.contains("ShapeDecoration("), opacity < 1.0, "{code}");
+            assert_eq!(code.matches("OvalBorder(side: ").count(), 1, "{code}");
+        }
+    }
+
     #[test]
     fn one_solid_fill_is_unchanged_in_native_code() {
         let mut hidden = figcraft_color::Paint::solid(Color::BLACK);

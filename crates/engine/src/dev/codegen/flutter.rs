@@ -219,9 +219,15 @@ struct Painted {
 /// Opens a `DecoratedBox` for each fill under the top one, the bottom fill outermost, and returns
 /// what is left for the `Container`. The outermost box carries the drop shadow: a decoration paints
 /// its shadow first, so on the `Container` it would lie over the lower fills.
+///
+/// An image under an ellipse's see-through stroke gets a box even as the top fill: an `OvalBorder`
+/// with a side clips the image to the line's inner edge, and it would be missing under the line.
 fn flutter_fill_boxes(doc: &Document, n: &Node, depth: &mut usize, close: &mut Vec<String>, out: &mut String) -> Painted {
     let mut parts = flutter_fill_parts(doc, n);
-    let top = parts.pop();
+    let clipped = matches!(n.kind, NodeKind::Ellipse { .. })
+        && stroke_color(n).is_some_and(|c| c.a < 1.0)
+        && parts.last().is_some_and(|p| p.starts_with("image: "));
+    let top = if clipped { None } else { parts.pop() };
     let shadow = parts.is_empty();
     for (at, part) in parts.iter().enumerate() {
         let (pad, inner) = (flutter_indent(*depth), flutter_indent(*depth + 1));
