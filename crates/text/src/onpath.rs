@@ -36,6 +36,11 @@ impl OnPath {
         Some(Self { origin: tp.start() * line.length() - shift, line, flip: tp.flip, baseline })
     }
 
+    /// How many bytes the flattened path takes: as many points as its curves need, however short its data.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::heap(&self.line.points) + crate::heap(&self.line.lengths)
+    }
+
     /// The point on the path `along` units from its start (flipped: from its end) and the
     /// direction there. `None` past an open path's ends.
     fn at(&self, along: f64) -> Option<(Point, Vec2)> {

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use figcraft_doc::color::{Color, ColorStop, Gradient, GradientKind, ImageScaleMode, Paint, PaintKind};
-use figcraft_doc::{LetterSpacing, Mention, TextData, TextStyle};
+use figcraft_doc::color::{Color, ColorStop, Gradient, GradientKind, ImagePaint, ImageRendition, ImageScaleMode, Paint, PaintKind};
+use figcraft_doc::{LetterSpacing, Mention, TextData, TextPath, TextStyle};
 
 use crate::{
     BUCKET_MAX, Cached, LONG_TEXT, LayoutCache, Shard, TextLayout, clear_layout_cache, fingerprint, layout_cached, layout_generation, weight,
@@ -148,7 +148,7 @@ fn a_layout_that_is_not_kept_pushes_nothing_out() {
 }
 
 #[test]
-fn what_a_texts_paints_hold_counts() {
+fn a_gradients_stops_count() {
     let weigh = |edit: &dyn Fn(&mut TextStyle)| {
         let mut t = TextData::new("sample");
         edit(&mut t.style);
@@ -159,18 +159,67 @@ fn what_a_texts_paints_hold_counts() {
         g.stops = vec![g.stops[0]; stops];
         vec![Paint { kind: PaintKind::Gradient(g), ..Paint::solid(Color::BLACK) }]
     };
-    let image = |alt: usize| {
-        let mut p = Paint::image("hash", ImageScaleMode::Fill);
-        if let PaintKind::Image(i) = &mut p.kind {
-            i.alt = "a".repeat(alt);
-        }
-        vec![p]
-    };
     let mention = |fills| Some(Box::new(Mention { fills: Some(fills), ..Default::default() }));
     let stops = 10_000 * size_of::<ColorStop>();
     assert!(weigh(&|s| s.fills = Some(gradient(10_000))) > weigh(&|s| s.fills = Some(gradient(0))) + stops / 2, "a gradient's stops");
-    assert!(weigh(&|s| s.fills = Some(image(10_000))) > weigh(&|s| s.fills = Some(image(0))) + 5_000, "an image's description");
     assert!(weigh(&|s| s.mention = mention(gradient(10_000))) > weigh(&|s| s.mention = mention(gradient(0))) + stops / 2, "what a mention replaced");
+}
+
+#[test]
+fn what_a_path_was_flattened_to_counts() {
+    // The same path, drawn small and large: as long to write, but not as many points.
+    let weigh = |d: &str| {
+        let mut t = TextData::new("sample");
+        t.path = Some(Box::new(TextPath { d: d.into(), ..Default::default() }));
+        let points = figcraft_geom::measure::polylines(&t.path.as_ref().unwrap().path()).unwrap()[0].points.len();
+        (weight(&t, &crate::layout(&t, None, None)), points * size_of::<[f64; 3]>())
+    };
+    let ((small, _), (large, points)) = (weigh("M0 0C0 1e1 1e1 1e1 1e1 0"), weigh("M0 0C0 1e7 1e7 1e7 1e7 0"));
+    assert!(points > 100_000 && large > small + points / 2, "{large} against {small}, with {points} bytes of points");
+}
+
+#[test]
+fn every_name_a_text_holds_counts() {
+    fn image(s: &mut TextStyle, edit: impl Fn(&mut ImagePaint)) {
+        let mut p = Paint::image("hash", ImageScaleMode::Fill);
+        if let PaintKind::Image(i) = &mut p.kind {
+            edit(i);
+        }
+        s.fills = Some(vec![p]);
+    }
+    fn mention(s: &mut TextStyle, m: Mention) {
+        s.mention = Some(Box::new(m));
+    }
+    type Edit = fn(&mut TextData, String);
+    let names: [(&str, Edit); 14] = [
+        ("characters", |t, s| t.characters = s),
+        ("feature", |t, s| t.features = [(s, true)].into()),
+        ("path", |t, s| t.path = Some(Box::new(TextPath { d: s, ..Default::default() }))),
+        ("font", |t, s| t.style.font_family = s),
+        ("font style", |t, s| t.style.font_style = s),
+        ("link", |t, s| t.style.link = Some(s)),
+        ("text style", |t, s| t.style.style_id = Some(s)),
+        ("axis", |t, s| t.style.variations = [(s, 1.0)].into()),
+        ("image", |t, s| image(&mut t.style, |i| i.image = s.clone())),
+        ("description", |t, s| image(&mut t.style, |i| i.alt = s.clone())),
+        ("rendition", |t, s| {
+            image(&mut t.style, |i| {
+                i.rendition = Some(Box::new(ImageRendition { original: s.clone(), filters: Default::default(), image: String::new() }))
+            });
+        }),
+        ("mention", |t, s| mention(&mut t.style, Mention { name: s, ..Default::default() })),
+        ("mention's font style", |t, s| mention(&mut t.style, Mention { font_style: s, ..Default::default() })),
+        ("mention's axis", |t, s| mention(&mut t.style, Mention { variations: [(s, 1.0)].into(), ..Default::default() })),
+    ];
+    let missed = names.iter().filter(|(_, edit)| {
+        let weigh = |len: usize| {
+            let mut t = TextData::default();
+            edit(&mut t, "a".repeat(len));
+            weight(&t, &TextLayout::default())
+        };
+        weigh(10_000) < weigh(1) + 9_000
+    });
+    assert_eq!(missed.map(|(name, _)| *name).collect::<Vec<_>>(), [""; 0]);
 }
 
 #[test]

@@ -27,7 +27,7 @@ pub use fontdb::{
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
 
-use figcraft_doc::color::{Paint, PaintKind};
+use figcraft_doc::color::{ImageRendition, Paint, PaintKind};
 use figcraft_doc::{Node, NodeKind, TextAlignV, TextAutoResize};
 
 /// One cached layout: the exact text and box it was made for.
@@ -103,38 +103,44 @@ impl Shard {
     }
 }
 
+/// How many bytes a list has room for.
+fn heap<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
 /// About how many bytes a cached layout and its text take.
 fn weight(t: &figcraft_doc::TextData, l: &TextLayout) -> usize {
     use std::collections::BTreeMap;
-    fn heap<T>(v: &Vec<T>) -> usize {
-        v.capacity() * size_of::<T>()
-    }
-    // A node has room for 11 settings and is at least half full; their names are short.
+    // A node has room for 11 settings and is at least half full.
     fn map<T>(m: &BTreeMap<String, T>) -> usize {
-        m.len().div_ceil(6) * (11 * size_of::<(String, T)>() + 128)
+        m.len().div_ceil(6) * (11 * size_of::<(String, T)>() + 128) + m.keys().map(String::len).sum::<usize>()
     }
-    // Rough: 64 bytes for the names of an image. A gradient's stops and a description can be long.
     fn paint(p: &Paint) -> usize {
-        64 + match &p.kind {
+        match &p.kind {
             PaintKind::Gradient(g) => heap(&g.stops),
-            PaintKind::Image(i) => i.alt.len(),
+            PaintKind::Image(i) => {
+                let rendition = i.rendition.as_ref().map_or(0, |r| size_of::<ImageRendition>() + r.original.len() + r.image.len());
+                i.image.len() + i.alt.len() + rendition
+            }
             PaintKind::Solid { .. } | PaintKind::Pattern(_) => 0,
         }
     }
     fn paints(f: &Option<Vec<Paint>>) -> usize {
         f.as_ref().map_or(0, |f| heap(f) + f.iter().map(paint).sum::<usize>())
     }
-    // Rough: 64 bytes for the names of its font.
+    fn mention(m: &figcraft_doc::Mention) -> usize {
+        size_of::<figcraft_doc::Mention>() + m.name.len() + m.font_style.len() + paints(&m.fills) + map(&m.variations)
+    }
     fn style(s: &figcraft_doc::TextStyle) -> usize {
-        let mention = s.mention.as_ref().map_or(0, |m| size_of::<figcraft_doc::Mention>() + m.name.len() + paints(&m.fills) + map(&m.variations));
-        64 + paints(&s.fills) + mention + map(&s.variations) + s.link.as_ref().map_or(0, String::len) + s.style_id.as_ref().map_or(0, String::len)
+        let names = s.font_family.len() + s.font_style.len() + s.link.as_ref().map_or(0, String::len) + s.style_id.as_ref().map_or(0, String::len);
+        // Rough: 64 bytes for how its decoration looks.
+        64 + names + paints(&s.fills) + s.mention.as_deref().map_or(0, mention) + map(&s.variations)
     }
     let styles = std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).chain(&l.styles).map(style).sum::<usize>();
     let text = t.characters.len() + heap(&t.runs) + heap(&t.paragraphs) + map(&t.features);
     let breaks = t.saved_breaks.as_ref().map_or(0, |b| heap(&b.starts));
-    // A path's flattened points, per byte of its data.
-    let path = t.path.as_ref().map_or(0, |p| p.d.len().saturating_mul(24));
-    // And an entry's place in the maps.
+    let path = t.path.as_ref().map_or(0, |p| p.d.len()) + l.on_path.as_ref().map_or(0, OnPath::heap_bytes);
+    // And an entry's place in the maps. (The faces are the font list's.)
     let entry = size_of::<Cached>() + size_of::<TextLayout>() + 128;
     entry + text + styles + breaks + path + heap(&l.glyphs) + heap(&l.lines) + heap(&l.decorations) + heap(&l.styles)
 }
