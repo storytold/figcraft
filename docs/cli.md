@@ -185,7 +185,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android] [--sheet]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -290,12 +290,20 @@ are identical.
   the file's output intent, so viewers and print software know which colours the CMYK stands for;
   it describes the conversion, not a press, so still proof against your printer's profile.
 
+`--sheet` with a folder also writes the contact sheets of
+[`run --preview`](#--preview-dir-see-the-result-in-the-same-call) into it (`_sheet.png`, twelve frames
+each) and lists the layout problems on stderr. They show the same frames with the same numbers: every
+visible top-level frame of the document in reading order, also those in sections and on other pages,
+which the export writes no file for. With `--page` they show that page's frames, numbered as in the
+whole document. It doesn't go with `--node`, `--layout` or an output that is one file.
+
 For `--node`, a layer ID can refer to any page. For a layer name, the CLI looks for a
 case-sensitive exact match on the chosen page, then an exact match elsewhere in the document.
 If neither exists, it uses the first case-insensitive substring match on the chosen page.
 
 ```sh
 figcraft-cli export app.figcraft -o exports/ --scale 2
+figcraft-cli export app.figcraft -o exports/ --sheet
 figcraft-cli export app.figcraft -o hero.svg --node "Hero"
 figcraft-cli export app.figcraft -o screens.pdf --page "Screens"
 figcraft-cli export app.figcraft -o poster.pdf --node "Poster" --bleed 3mm --crop-marks --cmyk
@@ -341,7 +349,7 @@ figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --librar
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
+### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict] [--preview <dir>]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
 
@@ -387,6 +395,49 @@ by earlier steps, such as a `file.saveAs` step with a path, remain on disk.
 ```
 
 `--out` saves the result by extension like `convert`.
+
+#### `--preview <dir>`: see the result in the same call
+
+Once the script is through and `--out` is saved, `--preview` draws what it made into a folder
+(created if needed) and lists the layout problems, so one call replaces `run`, `export` and opening
+the pages one by one. It writes:
+
+- a picture of every visible top-level frame on every page, numbered in reading order
+  (`01-Cover.png`, `02-Prices.png`…), at 1x or smaller so no side passes 2576 px. A page without
+  frames is one picture;
+- contact sheets, `_sheet.png` and for more than twelve frames `_sheet-2.png`, `_sheet-3.png`…: the
+  frames small, each with its number and name. Frames with layout problems have a red edge and a
+  count.
+
+A sheet is at most 1568 px on its long side and about 1.2 megapixels. That is the most the smaller
+vision models read; they scale down anything larger, which would blur the small text. Twelve frames
+fit on that with headings still readable (a 40 px heading on a 1440 × 900 screen, 24 px on an A4
+page); smaller text needs the frame's own picture.
+
+```text
+$ figcraft-cli run build.json --out shop.figcraft --preview look
+…
+wrote shop.figcraft
+wrote 12 page picture(s) to look
+wrote look/_sheet.png (1540×708, pages 1-12)
+layout problems on 2 of 12 checked page(s)
+  4 "Prices", "Plan / Title": Text runs out of the frame "Plan": 38px past the right edge
+  9 "Contact", "Hours": Overlaps the text "Address" by 120×14px
+```
+
+The list, on stderr, names the page's number and name, the layer inside it and the problem, 40 at
+most. It holds what the `layout.*` rules of `design.audit` find (text cut off, outside its frame or on
+other text, clipped layers; rules the file turned off stay off) and characters that draw with an empty box because no font has them. Problems
+don't change the exit code. The check stops after 10 seconds and a `note:` line says which pages it
+didn't reach; other `note:` lines name what no picture shows (layers outside every frame, frames
+past the first 200).
+
+A script that fails writes no preview. When the folder can't be written, the command exits 1; a file
+saved with `--out` stays. Files of an earlier preview are replaced only where the names are the same,
+so give a changed set of pages a fresh folder. A picture never replaces the script, the
+`--in` or `--out` file or a file a step read or wrote: the preview is then refused. With automation roots, the folder must be in a write
+root. In a script or over MCP, `design.sheet` returns a sheet as data, and the MCP tool
+`screenshot {sheet: true}` returns it as an image.
 
 Script formats: a JSON array of `{"command": id, "params": {...}}`, an object
 `{"commands": [...]}`, or JSON lines (one step per line; blank lines and `//` lines are skipped).

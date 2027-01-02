@@ -1,13 +1,13 @@
 //! The file subcommands: info, export, convert, render and run.
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId, NodeKind, PdfImageQuality, PrintSettings, VdCompat};
 use figcraft_engine::{BatchScope, BatchStep, Session};
 use serde_json::{Value, json};
 
-use crate::{CliError, CliResult, Io};
+use crate::{CliError, CliResult, Io, preview};
 
 /// A document's or plugin's text as a terminal should show it: control characters escaped, and
 /// everything else (quotes, backslashes in paths) left as it is.
@@ -49,7 +49,7 @@ fn image_format(e: &str) -> Option<ExportFormat> {
 /// writing through it to its target -- a change of behaviour for anyone whose output path is a
 /// link, and nothing to do with confinement. Inside a root the staged write is the right one:
 /// `Roots::check` has already refused a link that leads out of the root.
-fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
+pub(crate) fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
     if let Some(dir) = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
         figcraft_engine::file_access::create_dir_all(dir).map_err(|e| CliError::Failed(e.to_string()))?;
     }
@@ -295,7 +295,7 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
 /// The file name a layer exports to: the app's rule ([`figcraft_engine::cmd::file::safe_file_name`],
 /// so `/` becomes `_` too), without leading or trailing spaces and dots, at most 100 characters
 /// and 200 bytes (file systems allow 255, and a number and the extension still fit).
-fn sanitize(name: &str) -> String {
+pub(crate) fn sanitize(name: &str) -> String {
     let s = figcraft_engine::cmd::file::safe_file_name(name);
     let s = s.trim_matches(|c: char| c == '.' || c.is_whitespace());
     let cap = |s: &str| s.char_indices().take(100).take_while(|(i, c)| i + c.len_utf8() <= 200).map(|(_, c)| c).collect::<String>();
@@ -318,6 +318,8 @@ pub struct Target {
     pub strict: bool,
     /// An app project's folder layout (`file.exportLayers`): flat, flutter, ios or android.
     pub layout: Option<String>,
+    /// Also write contact sheets of the exported layers into the folder.
+    pub sheet: bool,
 }
 
 /// What a folder export writes: `target`, else the page's top-level frames, else its top-level layers.
@@ -342,6 +344,11 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "jam" | "penpot"))
     {
         return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
+    }
+    // A sheet sums up a folder of pictures; these formats write one file.
+    let one_file = |e: &str| image_format(e).is_some() || matches!(e, "fig" | "jam" | "penpot" | "mp4" | "webm");
+    if t.sheet && (one_file(&ext(out)) || t.format.as_deref().is_some_and(|f| image_format(&f.to_ascii_lowercase()).is_none())) {
+        return Err(CliError::Usage("--sheet goes with a folder of exported frames: give --out a folder and --format an image format".into()));
     }
     let doc = load(file, io)?;
     // `.fig`: the whole file.
@@ -439,10 +446,18 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     if ids.is_empty() {
         return Err(CliError::Failed("the page is empty: nothing to export".into()));
     }
+    // The frames and numbers of `run --preview`; with --page, that page's.
+    let sheet = t.sheet.then(|| preview::shown(&doc, t.page.is_some().then_some(page), io));
     let (mut pending, mut left_out) = (Vec::new(), Vec::new());
     let mut used = std::collections::BTreeSet::new();
+    // A frame named like a sheet gets another name, so neither file replaces the other.
+    if let Some((shown, _)) = &sheet
+        && fmt == ExportFormat::Png
+    {
+        used.extend(preview::sheet_stems(shown.len()));
+    }
     let mut next_suffix: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for id in ids {
+    for &id in &ids {
         let base = sanitize(doc.node(id).map(|n| n.name.as_str()).unwrap_or("layer"));
         let base_lower = base.to_lowercase();
         let next = next_suffix.entry(base_lower).or_insert(1);
@@ -476,6 +491,10 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
             write(&path, &bytes)?;
             outln!(io, "{path}");
         }
+    }
+    if let Some((shown, loose)) = sheet {
+        // As the exported files show them.
+        preview::sheets(&doc.for_export(), shown, loose, out, &[file.into()], io)?;
     }
     Ok(0)
 }
@@ -599,6 +618,20 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
 pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
+    run_script_then(script, input, out, strict, |_, _, _| Ok(()), io)
+}
+
+/// [`run_script`], and `then` once the result is saved, with the session it ran in and the files the
+/// run was given or its steps read or wrote, which `then` must not replace; a script that failed doesn't
+/// get there.
+pub fn run_script_then(
+    script: &str,
+    input: Option<&str>,
+    out: Option<&str>,
+    strict: bool,
+    then: impl FnOnce(&Session, &[PathBuf], &mut Io) -> CliResult<()>,
+    io: &mut Io,
+) -> CliResult<i32> {
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
@@ -618,14 +651,17 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     // them reports work that was rolled back.
     let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let mut failed_at = 0;
-    let outcome = s.grouped(&format!("run {script}"), |s| {
-        for (i, step) in steps.iter().enumerate() {
-            failed_at = i;
-            s.batch_step(&mut scope, &step.command, &step.params)?;
-            s.ui_requests.clear();
-        }
-        Ok(())
+    let (outcome, mut used) = figcraft_engine::file_access::recorded(|| {
+        s.grouped(&format!("run {script}"), |s| {
+            for (i, step) in steps.iter().enumerate() {
+                failed_at = i;
+                s.batch_step(&mut scope, &step.command, &step.params)?;
+                s.ui_requests.clear();
+            }
+            Ok(())
+        })
     });
+    used.extend(std::iter::once(script).chain(input).chain(out).map(PathBuf::from));
     if let Err(e) = outcome {
         let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
         let i = failed_at;
@@ -656,6 +692,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         }
         errln!(io, "wrote {out}");
     }
+    then(&s, &used, io)?;
     Ok(0)
 }
 
@@ -799,6 +836,7 @@ mod tests {
             vd_compat: VdCompat::default(),
             strict: false,
             layout: layout.map(str::to_string),
+            sheet: false,
         };
         let out = dir.join("new").join("motion.webm");
         assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &target(None, None), io!()).unwrap(), 0);
@@ -938,6 +976,7 @@ mod tests {
             vd_compat: VdCompat::default(),
             strict: false,
             layout: None,
+            sheet: false,
         };
         assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &t, io!()).unwrap(), 0);
         assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
@@ -979,6 +1018,7 @@ mod tests {
                 vd_compat: VdCompat::default(),
                 strict: false,
                 layout: None,
+                sheet: false,
             };
             assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &t, io!()).unwrap(), 0);
             let go = std::sync::atomic::AtomicBool::new(false);
@@ -1017,6 +1057,7 @@ mod tests {
             vd_compat: VdCompat::default(),
             strict: false,
             layout: None,
+            sheet: false,
         };
         assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &target(None), io!()).unwrap(), 0);
         assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");

@@ -12,6 +12,7 @@ mod audit;
 pub mod contrast;
 mod fix;
 mod rules;
+pub mod sheet;
 
 #[cfg(test)]
 mod contrast_tests;
@@ -36,6 +37,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], minSeverity?: low|medium|high (default low), preset?: recommended|strict|accessibility (default: the file's), modes?: {collection: mode} (resolve bound colours in these variable modes; the contrast check uses them), limit?: 1000-1000000 (nodes before the report says truncated; default 50000)} → {preset, grid, modes?, scope, score, counts: {high, medium, low}, byRule: {rule: count}, nodes, limit, findings: [{rule, severity, node, path, message, fixable, suggestion?}], truncated, unchecked: [{rule, reason, layers?}], note?}  reads the design and reports the AI-slop tells; changes nothing (unchecked names the rules the run could not check: truncated, or a measure cap; note says when only the selection or `ids` were checked)",
             false,
             audit_cmd
+        ),
+        spec!(
+            "design.sheet",
+            "Contact sheet",
+            "{ids?: [layer ids] (default: every visible top-level frame of the document, and a page without frames whole), sheet?: 1-n (default 1; twelve pages a sheet)} → {format: \"png\", sheet, sheets, width, height, pages: [{number, id, name}], findings: [{page, rule, node, path, message}], checked, note?, data: base64}  the pages small, numbered and named on one picture, sized so a model reads it without scaling it down; pages with layout problems (text cut off, outside its frame or on other text, clipped layers, characters no font has) are marked and the problems listed by page number (note says what wasn't checked or shown); changes nothing",
+            false,
+            sheet::sheet_cmd
         ),
         spec!(
             "design.fix",

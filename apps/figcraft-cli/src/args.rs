@@ -173,6 +173,11 @@ pub struct ExportArgs {
     /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/). <OUT> is a folder
     #[arg(long, value_name = "flat|flutter|ios|android", value_parser = layout, conflicts_with_all = ["format", "scale"])]
     pub layout: Option<String>,
+    /// Also write the contact sheets of `run --preview` into the folder (_sheet.png, twelve frames
+    /// each): every frame of the document, or of --page, with the layout problems marked and listed
+    /// on stderr
+    #[arg(long, conflicts_with_all = ["layout", "node"])]
+    pub sheet: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -265,6 +270,11 @@ pub struct RunArgs {
     /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long, requires = "out")]
     pub strict: bool,
+    /// Then write a picture of every top-level frame (01-Name.png) and numbered contact sheets
+    /// (_sheet.png, twelve frames each) into this folder, and list layout problems on stderr. A
+    /// script that fails writes none
+    #[arg(long, value_name = "DIR")]
+    pub preview: Option<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
