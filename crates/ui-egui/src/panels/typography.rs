@@ -281,7 +281,7 @@ pub(crate) fn live(app: &mut FigApp, label: &str, cmd: &str, params: Value, done
 pub(crate) fn field_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, f32) -> R) -> R {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(110.0, FIELD_H), egui::Label::new(egui::RichText::new(label).font(regular(11.0)).color(t.text)));
+        ui.add_sized(vec2(110.0, FIELD_H), crate::controls::Caption::new(egui::RichText::new(label).font(regular(11.0)).color(t.text)));
         add(ui, ui.available_width())
     })
     .inner
@@ -541,8 +541,10 @@ mod variable_tests {
         // #2338: Type settings ▸ Details ▸ Position, for the selected layer, then for the selected
         // chars while editing.
         let mut p = settings_panel();
-        // The tab is a clickable label: its text is the node's value.
-        let tab = p.nodes.iter().find(|n| n.value() == Some("Details") || n.label() == Some("Details")).expect("the Details tab");
+        let basics = p.nodes.iter().find(|n| n.role() == egui::accesskit::Role::Tab && n.label() == Some("Basics")).expect("the Basics tab");
+        assert_eq!((basics.is_selected(), basics.value()), (Some(true), None));
+        let tab = p.nodes.iter().find(|n| n.role() == egui::accesskit::Role::Tab && n.label() == Some("Details")).expect("the Details tab");
+        assert_eq!((tab.is_selected(), tab.value()), (Some(false), None));
         let r = tab.bounds().expect("bounds");
         p.click(Pos2::new(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32));
         p.frame(vec![]);

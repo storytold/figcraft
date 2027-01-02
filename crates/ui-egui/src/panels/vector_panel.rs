@@ -87,7 +87,6 @@ fn width_point(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
             point_field(app, "vector.edit.widthPoint", e, |v| json!({"index": i, "side": side, "width": v.max(0.0)}));
         }
     });
-    ui.add_space(8.0);
 }
 
 /// Draw the selected points' position, dimensions, corner radius, mirroring and per-point
@@ -131,7 +130,6 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
     });
     // The rest edits the active layer's points.
     if pts.is_empty() {
-        ui.add_space(8.0);
         return;
     }
     if let Some(b) = vectoredit::transform::point_box(doc, ve).filter(|b| b.points.len() > 1) {
@@ -207,7 +205,6 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
             }
         });
     });
-    ui.add_space(8.0);
 }
 
 /// The value every item shares, if they all share one.

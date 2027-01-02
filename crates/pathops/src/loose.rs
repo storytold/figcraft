@@ -4,8 +4,9 @@
 //! other segments are stroked on their centre at the same weight, so every line of the network
 //! reads equally thick.
 
+pub(crate) use figcraft_doc::FillRows as Rows;
 use figcraft_doc::{StrokeAlign, StrokeProps, VectorNetwork, WindingRule};
-use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, ParamCurveDeriv as _, Point, Rect, Shape as _, Vec2};
+use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, Point, Rect, Shape as _};
 
 /// Where a segment lies relative to the network's fill.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     // Every segment in the loops once: the outline, when the loops say what is filled (one loop,
     // or the even-odd rule). Under the non-zero rule a loop inside another may bound nothing.
     let by_loops = even_odd || net.regions.iter().map(|r| r.loops.len()).sum::<usize>() <= 1;
-    if by_loops && loop_uses(net).iter().all(|u| u % 2 == 1) {
+    if by_loops && net.loop_uses().iter().all(|u| u % 2 == 1) {
         return None;
     }
     // Rounded points are drawn in on the whole network: a part of it would round other points.
@@ -38,7 +39,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     let fill = net.fill_path();
     // A segment is placed by what is filled beside its middle, a little way off to either side:
     // the loops alone don't say (a loop inside another of the same direction bounds nothing).
-    let uses = loop_uses(net);
+    let uses = net.loop_uses();
     // Each region's own outline and fill rule, by the segments in it, when there are several.
     let regions: Vec<Option<(BezPath, bool)>> = if net.regions.len() > 1 {
         (0..net.regions.len()).map(|r| net.region_path(r).map(|p| (p, net.regions[r].winding == WindingRule::EvenOdd))).collect()
@@ -62,37 +63,18 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         (0..net.segments.len())
             .map(|i| {
                 let Some(c) = net.cubic(i) else { return Place::Beyond };
-                let (at, mut along) = (c.eval(0.5), c.deriv().eval(0.5).to_vec2());
-                if along.hypot2() == 0.0 {
-                    along = c.p3 - c.p0;
-                }
-                let across = Vec2::new(-along.y, along.x).normalize();
                 let used = uses.get(i).copied().unwrap_or(0);
-                // How far off: a small share of the numbers the point is written in to begin
-                // with, and less until the two sides differ as the loops say they must (by one
-                // winding for each time the segment is in a loop, so odd or even with them).
-                // A step that reaches past a thin shape's other edge doesn't, and is shortened.
-                let length = (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot();
-                let mut off = at.x.abs().max(at.y.abs()).max(length) * PROBE;
-                for _ in 0..PROBES {
-                    let side = across * off;
-                    if !side.is_finite() || at + side == at {
-                        break;
-                    }
-                    let (one, other) = (rows.winding(at + side), rows.winding(at - side));
-                    if (one - other).rem_euclid(2) as usize == used % 2 {
-                        return match (filled(one), filled(other)) {
-                            (true, true) if used % 2 == 1 && own_edge(i, at + side, at - side) => Place::Covered,
-                            (true, true) => Place::Within,
-                            (false, false) => Place::Beyond,
-                            _ => Place::Edge,
-                        };
-                    }
-                    off /= 4.0;
+                if let Some([(a, one), (b, other)]) = rows.probe(c, used) {
+                    return match (filled(one), filled(other)) {
+                        (true, true) if used % 2 == 1 && own_edge(i, a, b) => Place::Covered,
+                        (true, true) => Place::Within,
+                        (false, false) => Place::Beyond,
+                        _ => Place::Edge,
+                    };
                 }
                 // No step tells: by the loops, as below.
                 match used {
-                    0 if filled(rows.winding(at)) => Place::Within,
+                    0 if filled(rows.winding(c.eval(0.5))) => Place::Within,
                     0 => Place::Beyond,
                     u if u % 2 == 1 => Place::Edge,
                     _ => Place::Within,
@@ -286,83 +268,4 @@ fn trimmed(
             lines.extend(centred(&part(&|i| places.get(i) == Some(&Place::Beyond)), w).elements().iter().copied());
             lines
         })
-}
-
-/// How far beside a segment's middle the fill is asked at first, as a share of the larger of the
-/// middle's coordinates and the segment's length: well above what a winding number is worked out
-/// to (about 1e-16 of the coordinates).
-const PROBE: f64 = 1e-7;
-
-/// How often that step is shortened to a quarter, at most, before the loops decide.
-const PROBES: usize = 12;
-
-/// Segments looked at, at most, to place a network's segments by the fill beside them.
-const MAX_LOOKS: usize = 50_000_000;
-
-/// A fill's segments by the rows they cross, for the winding number at many points: a point
-/// looks at the segments of its row only. (Asking the path itself goes through all of it for
-/// every point: a network of many shapes times its own size.)
-pub(crate) struct Rows {
-    top: f64,
-    height: f64,
-    rows: Vec<BezPath>,
-}
-
-impl Rows {
-    /// The rows for `asks` points, or `None` when they would look at more than [`MAX_LOOKS`]
-    /// segments between them. The rows hold eight times the fill's segments at most: there are
-    /// fewer rows where segments are tall and would be in many of them.
-    pub(crate) fn new(fill: &BezPath, asks: usize) -> Option<Self> {
-        let bounds = fill.bounding_box();
-        let spans: Vec<(f64, f64)> = fill.segments().map(|s| s.bounding_box()).map(|b| (b.y0, b.y1)).collect();
-        let mut count = (spans.len() as f64).sqrt().ceil().clamp(1.0, 4096.0) as usize;
-        let (height, held) = loop {
-            let height = bounds.height() / count as f64;
-            let held: usize = spans.iter().map(|(a, z)| row(bounds.y0, height, count, *z) - row(bounds.y0, height, count, *a) + 1).sum();
-            if held <= spans.len().saturating_mul(8) || count == 1 {
-                break (height, held);
-            }
-            count /= 2;
-        };
-        if (held / count).saturating_mul(asks) > MAX_LOOKS {
-            return None;
-        }
-        let mut rows = vec![BezPath::new(); count];
-        for seg in fill.segments() {
-            let b = seg.bounding_box();
-            for r in row(bounds.y0, height, count, b.y0)..=row(bounds.y0, height, count, b.y1) {
-                if let Some(r) = rows.get_mut(r) {
-                    r.move_to(seg.start());
-                    r.push(seg.as_path_el());
-                }
-            }
-        }
-        Some(Self { top: bounds.y0, height, rows })
-    }
-
-    /// The winding number of the fill at `p`: the sum over the segments level with it.
-    pub(crate) fn winding(&self, p: Point) -> i32 {
-        self.rows.get(row(self.top, self.height, self.rows.len(), p.y)).map_or(0, |r| r.winding(p))
-    }
-}
-
-/// The row `y` is in, of `count` rows of `height` from `top` down.
-fn row(top: f64, height: f64, count: usize, y: f64) -> usize {
-    if !(height > 0.0 && y.is_finite()) {
-        return 0;
-    }
-    (((y - top) / height).floor().max(0.0) as usize).min(count.saturating_sub(1))
-}
-
-/// How often each segment is in the loops of the regions.
-fn loop_uses(net: &VectorNetwork) -> Vec<usize> {
-    let mut uses = vec![0usize; net.segments.len()];
-    for lp in net.regions.iter().flat_map(|r| &r.loops) {
-        for i in lp {
-            if let Some(u) = uses.get_mut(*i) {
-                *u += 1;
-            }
-        }
-    }
-    uses
 }

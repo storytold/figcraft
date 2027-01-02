@@ -10,6 +10,7 @@
 //! colour variables to bind (this file's, then each enabled library's).
 //! Opened from a Selection colors row ([`open_for_colors`]) it acts on that row's paints instead.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{
@@ -604,7 +605,7 @@ fn menu_button(ui: &mut Ui, label: &str) -> Response {
 /// A dim caption on the popover, at its start edge.
 fn caption(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
-    widgets::at_start(ui, |ui| ui.label(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
+    widgets::at_start(ui, |ui| ui.caption(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
 }
 
 /// The folder part of a style name ("Brand/Blue/500" → "Brand/Blue"), empty at the top level.
@@ -1465,7 +1466,7 @@ fn font_family_menu(ui: &Ui, doc: &Document, id: &str, def: &TextStyle, family_r
             crate::variable_ui::open_style(ui, id, "fontFamily", VariableType::String, family_resp.rect.left_bottom());
             ui.close();
         } else {
-            ui.separator();
+            ui.rule();
         }
         picked
     };
@@ -1489,7 +1490,7 @@ fn font_style_menu(id: &str, def: &TextStyle, style_resp: &Response, out: &mut F
             ui.close();
             return;
         }
-        ui.separator();
+        ui.rule();
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             for s in figcraft_text::family_styles(&def.font_family) {
                 let mark = if def.font_style == s { "✓ " } else { "   " };
@@ -1729,10 +1730,11 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // of its fields, or in a menu the editor opened, keep it open.
     let picker_rect =
         app.ui.picker.as_ref().filter(|t| matches!(t, PickerTarget::Style { .. })).and(ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())));
+    let stop_rect = app.ui.stop_picker_popover.as_ref().map(|p| p.rect).filter(|r| r.is_positive());
     let variables = crate::variable_ui::picker_rect(ctx);
-    let holds: Vec<Rect> = picker_rect.into_iter().chain(variables).collect();
+    let holds: Vec<Rect> = picker_rect.into_iter().chain(stop_rect).chain(variables).collect();
     let was_open = ctx.data(|d| d.get_temp::<bool>(variables_open_id())).unwrap_or(false);
-    let escape = variables.is_some() || picker_rect.is_some() || was_open;
+    let escape = variables.is_some() || picker_rect.is_some() || stop_rect.is_some() || was_open;
     let closed = pop.show(ctx, Open::At(pos2(x, y)), Hold { rects: &holds, escape }, |ui| {
         if p.edit.is_some() {
             editor(ui, &doc, &mut p, &mut out);
@@ -1848,7 +1850,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             commit_edit(app, e);
         }
         if matches!(app.ui.picker, Some(PickerTarget::Style { .. })) {
-            app.ui.picker = None;
+            crate::colorpicker::close(app);
         }
         ctx.data_mut(|d| {
             d.remove::<(String, String)>(binding_return_id());

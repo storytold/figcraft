@@ -155,6 +155,95 @@ fn deep_boolean_nesting_stops_at_the_outline_depth_limit() {
 }
 
 #[test]
+fn segment_stroke_overlapping_opposite_ribbons_still_contribute_to_a_boolean() {
+    use figcraft_doc::{Brush, Segment, SegmentStroke, StrokeAlign, VectorNetwork, Vertex};
+    use figcraft_geom::Point;
+    let mut d = Document::new("ribbons");
+    let page = d.first_page().unwrap();
+    let b = d.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 150.0, 20.0).unwrap();
+    let mut net = VectorNetwork {
+        // The twist at 3/4 of one ribbon winds against the twist at 1/4 of the other.
+        vertices: [0.0, 100.0, 50.0, 150.0].map(|x| Vertex::new(x, 10.0)).to_vec(),
+        segments: vec![Segment::line(0, 1), Segment::line(2, 3)],
+        regions: Vec::new(),
+    };
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: None });
+    let v = d.create(b, NodeKind::Vector { network: net.into() }, "opposite", 0.0, 0.0, 150.0, 20.0).unwrap();
+    let n = d.get_mut(v).unwrap();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::WHITE)];
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.weight = 10.0;
+    n.stroke.brush = Some(Brush::new("ribbon"));
+    let p = Point::new(75.0, 11.0);
+    let n = d.node(v).unwrap();
+    let on_canvas = crate::draw::segment_areas(n).unwrap().filter(|(area, _)| area.winding(p) != 0).count();
+    assert_eq!(on_canvas, 2, "both visible ribbons cover this point");
+    assert_ne!(outline(&d, b).winding(p), 0);
+    assert_ne!(crate::stroke_fill(&d, n).unwrap().0.winding(p), 0);
+}
+
+#[test]
+fn segment_stroke_boolean_uses_the_effective_region_fill() {
+    use figcraft_doc::{SegmentStroke, StrokeAlign, VectorNetwork};
+    use figcraft_geom::Point;
+
+    let mut doc = Document::new("Region overrides");
+    let page = doc.first_page().unwrap();
+    let b = doc.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(80.0, 0.0), Point::new(80.0, 80.0), Point::new(0.0, 80.0)], true);
+    net.regions[0].fills = Some(vec![Paint::solid(Color::BLACK)]);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::WHITE), weight: Some(12.0) });
+    let id = doc.create(b, NodeKind::Vector { network: net.into() }, "Path", 10.0, 10.0, 80.0, 80.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes.clear();
+    n.stroke.align = StrokeAlign::Center;
+    let inside = Point::new(50.0, 50.0);
+    let outside = Point::new(50.0, 6.0);
+    let filled = outline(&doc, b);
+    assert_ne!(filled.winding(inside), 0, "a region can paint the interior on its own");
+    assert_eq!(filled.winding(outside), 0);
+
+    let n = doc.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::BLACK)];
+    let NodeKind::Vector { network } = &mut n.kind else { panic!() };
+    network.regions[0].fills = Some(Vec::new());
+    let band = outline(&doc, b);
+    assert_eq!(band.winding(inside), 0, "the region suppresses the layer fill");
+    assert_ne!(band.winding(outside), 0, "only the painted edge contributes");
+    assert_eq!(band.winding(Point::new(90.0, 50.0)), 0);
+}
+
+#[test]
+fn segment_stroke_only_boolean_operand_uses_just_the_visible_edge_at_its_own_weight() {
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+
+    let mut doc = Document::new("one visible edge");
+    let page = doc.first_page().unwrap();
+    let b = doc.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(80.0, 0.0), Point::new(80.0, 80.0)], false);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: Some(12.0) });
+    let v = doc.create(b, NodeKind::Vector { network: net.into() }, "stroke", 10.0, 10.0, 80.0, 80.0).unwrap();
+    let n = doc.get_mut(v).unwrap();
+    n.fills.clear();
+    n.strokes.clear();
+    n.stroke.weight = 2.0;
+    let path = outline(&doc, b);
+    assert_ne!(path.winding(Point::new(50.0, 15.0)), 0, "six pixels on either side of the visible edge");
+    assert_eq!(path.winding(Point::new(90.0, 50.0)), 0, "no layer paint on the vertical edge");
+    let n = doc.get_mut(v).unwrap();
+    n.strokes = vec![Paint::solid(Color::TRANSPARENT)];
+    assert_eq!(outline(&doc, b).winding(Point::new(90.0, 50.0)), 0, "transparent inherited paint adds no ink");
+    doc.get_mut(v).unwrap().strokes[0].opacity = 0.5;
+    assert_ne!(outline(&doc, b).winding(Point::new(90.0, 50.0)), 0, "translucent paint restores the band");
+    let NodeKind::Vector { network } = &mut doc.get_mut(v).unwrap().kind else { panic!("expected a vector operand") };
+    network.segments[0].stroke.as_mut().unwrap().weight = Some(2.0);
+    assert_eq!(outline(&doc, b).winding(Point::new(50.0, 15.0)), 0, "an edge edit invalidates the result");
+}
+
+#[test]
 fn stroke_only_boolean_operands_keep_their_holes() {
     use figcraft_doc::StrokeAlign;
     use figcraft_geom::Point;

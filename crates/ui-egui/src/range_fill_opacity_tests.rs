@@ -491,8 +491,8 @@ fn control_at(u: &mut Ui, name: &str, role: Role) -> Pos2 {
 
 /// Type `before` into the range's opacity field, then in one frame deliver `with` and click the
 /// control named `name` with `role`; back on the text's file and page, check that characters 1..4
-/// took 50% in one undo step.
-fn type_and_navigate(name: &str, role: Role, before: &str, with: Vec<Event>) {
+/// took 50% in one undo step (`committed`), or kept their opacity with no step.
+fn type_and_navigate(name: &str, role: Role, before: &str, with: Vec<Event>, committed: bool) {
     let mut s = Session::new();
     let first = s.page().unwrap();
     s.execute("page.add", &json!({"name": "Other"})).unwrap();
@@ -517,6 +517,11 @@ fn type_and_navigate(name: &str, role: Role, before: &str, with: Vec<Event>) {
     // Back to the text's file and page: undo takes back the steps of the page shown.
     u.app.session.execute("doc.switch", &json!({"index": 0})).unwrap();
     u.app.session.execute("page.select", &json!({"id": first})).unwrap();
+    if !committed {
+        assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "{name}: nothing to commit");
+        assert_eq!(u.app.session.undo_depth().0, steps, "{name}: no undo step");
+        return;
+    }
     assert!((paint_at(&u, t, 1).opacity - 0.5).abs() < 1e-6, "{name}: the characters typed for: {:?}", paint_at(&u, t, 1));
     assert_eq!(paint_at(&u, t, 4).opacity, 1.0, "{name}: only those");
     // A page added ends the text's editing session and is a step of its own; the session is
@@ -534,18 +539,28 @@ fn type_and_navigate(name: &str, role: Role, before: &str, with: Vec<Event>) {
 fn opening_another_page_file_or_tab_commits_the_typed_opacity() {
     let targets = [("Other", Role::ListBoxOption), ("Prototype", Role::Tab), ("Other file", Role::Tab), ("Add new page", Role::Button)];
     for (name, role) in targets {
-        type_and_navigate(name, role, "50%", vec![]);
+        type_and_navigate(name, role, "50%", vec![], true);
     }
 }
 
 #[test]
 fn typing_in_the_frame_of_the_click_away_is_committed_too() {
-    type_and_navigate("Other file", Role::Tab, "5", vec![Event::Text("0".into())]);
+    type_and_navigate("Other file", Role::Tab, "5", vec![Event::Text("0".into())], true);
     // A correction: 55, Backspace, 0.
     let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    type_and_navigate("Other file", Role::Tab, "55", vec![key(Key::Backspace, Modifiers::NONE), Event::Text("0".into())]);
+    type_and_navigate("Other file", Role::Tab, "55", vec![key(Key::Backspace, Modifiers::NONE), Event::Text("0".into())], true);
     // 550: the first digit selected and cut.
-    type_and_navigate("Other file", Role::Tab, "550", vec![key(Key::Home, Modifiers::NONE), key(Key::ArrowRight, Modifiers::SHIFT), Event::Cut]);
+    type_and_navigate(
+        "Other file",
+        Role::Tab,
+        "550",
+        vec![key(Key::Home, Modifiers::NONE), key(Key::ArrowRight, Modifiers::SHIFT), Event::Cut],
+        true,
+    );
+    // 550 deleted by word (Ctrl on Windows and Linux, Option on macOS), or to the line's start (Cmd).
+    for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::MAC_CMD] {
+        type_and_navigate("Other file", Role::Tab, "550", vec![key(Key::Backspace, modifiers)], false);
+    }
 }
 
 #[test]
@@ -562,6 +577,8 @@ fn replaying_typing_edits_at_the_caret_and_selection() {
     let all = key(Key::A, Modifiers::COMMAND);
     assert_eq!(replay("12", Some((1, 1)), &[key(Key::ArrowLeft, Modifiers::NONE), text("3"), all, text("9")]).unwrap(), "9");
     assert_eq!(replay("12", None, &[text("3"), key(Key::Escape, Modifiers::NONE)]), None, "Escape drops the edit");
+    assert_eq!(replay("55%", Some((0, 0)), &[key(Key::Delete, Modifiers::CTRL)]).unwrap(), "%", "Delete by word");
+    assert_eq!(replay("55%", Some((2, 2)), &[key(Key::Delete, Modifiers::MAC_CMD)]).unwrap(), "55", "Delete to the line's end");
 }
 
 #[test]
@@ -619,6 +636,32 @@ fn edits_made_elsewhere_during_a_scrub(batched: bool) {
         u.app.session.execute("edit.undo", &json!({})).unwrap();
         assert!(!red(&paint_at(&u, t, 1)), "and so has the colour");
     }
+}
+
+/// A batch mid-drag gives the 25% and 60% parts one paint, merging them: each still takes the
+/// drag from its own opacity as the drag began, in the batch's colour.
+#[test]
+fn parts_merged_by_an_edit_during_a_mixed_scrub_keep_their_own_starting_opacity() {
+    let (mut u, t) = edited_mixed_opacity();
+    let (centre, _) = range_opacity(&mut u);
+    let from = pos2(centre.x - 22.0, centre.y);
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(from), press(true, from)]);
+    u.frame(vec![Event::PointerMoved(pos2(from.x - 10.0, from.y))]);
+    let blue = json!([{"type": "solid", "color": "#0000FF"}]);
+    let commands: Vec<_> = [(3, 5), (5, 8)]
+        .map(|(start, end)| json!({"command": "text.style", "params": {"id": t, "start": start, "end": end, "textFills": blue}}))
+        .into();
+    u.app.session.execute("command.batch", &json!({"commands": commands})).unwrap();
+    let to = pos2(from.x - 30.0, from.y);
+    u.frame(vec![Event::PointerMoved(to)]);
+    u.frame(vec![press(false, to)]);
+    u.frame(vec![]);
+    let (a, b) = (paint_at(&u, t, 3), paint_at(&u, t, 6));
+    let is_blue = |p: &Paint| matches!(p.kind, figcraft_color::PaintKind::Solid { color } if (color.r, color.g, color.b) == (0.0, 0.0, 1.0));
+    assert!(is_blue(&a) && is_blue(&b), "the batch's paint stays: {a:?} {b:?}");
+    assert!(a.opacity < 0.25 && b.opacity < 0.6, "both move down: {} {}", a.opacity, b.opacity);
+    assert!(((0.25 - a.opacity) - (0.6 - b.opacity)).abs() < 1e-4, "each from its own: {} {}", a.opacity, b.opacity);
 }
 
 /// Whether character `i` of text `t` has fills of its own rather than the layer's.

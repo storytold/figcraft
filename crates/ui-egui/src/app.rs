@@ -161,14 +161,7 @@ impl FigApp {
             }
             self.ui.ui_scale = plan;
         }
-        let dark = match self.session.prefs.theme.as_str() {
-            "dark" => true,
-            // The active visuals were set by us last frame (possibly for a manual theme). Read the
-            // integration's OS theme; winit reports none on Linux and the BSDs, where the platform
-            // services' colour scheme answers instead. Without either, keep the light fallback.
-            "system" => ctx.system_theme().map(|t| t == egui::Theme::Dark).or_else(|| self.services.system_dark()).unwrap_or(false),
-            _ => false,
-        };
+        let dark = self.resolve_dark(ctx);
         self.ui.dark = dark;
         // New files take the theme's page colour (existing pages keep theirs).
         self.session.set_ui_dark(dark);
@@ -180,6 +173,19 @@ impl FigApp {
         theme::apply_with(ctx, tokens, self.reduce_motion());
         if self.worker.is_none() {
             self.worker = Some(render_worker::Worker::new(ctx.clone()));
+        }
+    }
+
+    /// Resolve whether the interface should draw in dark mode from the theme preference,
+    /// the integration's OS theme, and the platform colour-scheme service.
+    pub(crate) fn resolve_dark(&self, ctx: &egui::Context) -> bool {
+        match self.session.prefs.theme.as_str() {
+            "dark" => true,
+            // The active visuals were set by us last frame (possibly for a manual theme). Read the
+            // integration's OS theme; winit reports none on Linux and the BSDs, where the platform
+            // services' colour scheme answers instead. Without either, keep the light fallback.
+            "system" => ctx.system_theme().map(|t| t == egui::Theme::Dark).or_else(|| self.services.system_dark()).unwrap_or(false),
+            _ => false,
         }
     }
 
@@ -511,23 +517,19 @@ impl FigApp {
                 let (x, grows) = edge(ui, true, left_w);
                 edges.push(("left", x, left_w, grows));
             }
-            side(true, "left_panel")
-                .resizable(false)
-                .exact_size(left_w)
-                .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
-                .show(ui, |ui| {
-                    let label = match self.ui.left_tab {
-                        _ if self.ui.versions.open => i18n::tr("Version history"),
-                        LeftTab::File => i18n::tr("Layers"),
-                        LeftTab::Assets => i18n::tr("Assets"),
-                        LeftTab::Plugins => i18n::tr("Plugins"),
-                        LeftTab::Agent => i18n::tr("Agent"),
-                        LeftTab::Icons => i18n::tr("Icons"),
-                        LeftTab::Shapes => i18n::tr("More shapes"),
-                    };
-                    a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
-                    self.above_toolbar(ui, bar, layers::left_panel)
-                });
+            side(true, "left_panel").resizable(false).exact_size(left_w).frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
+                let label = match self.ui.left_tab {
+                    _ if self.ui.versions.open => i18n::tr("Version history"),
+                    LeftTab::File => i18n::tr("Layers"),
+                    LeftTab::Assets => i18n::tr("Assets"),
+                    LeftTab::Plugins => i18n::tr("Plugins"),
+                    LeftTab::Agent => i18n::tr("Agent"),
+                    LeftTab::Icons => i18n::tr("Icons"),
+                    LeftTab::Shapes => i18n::tr("More shapes"),
+                };
+                a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
+                self.above_toolbar(ui, bar, layers::left_panel)
+            });
         }
         self.ui.right_panel_rect = None;
         self.ui.proto_editor_rect = None;

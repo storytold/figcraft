@@ -2,6 +2,7 @@
 //! behaviour, overlay settings and prototype settings. Every edit runs a `proto.*` command or
 //! `node.set`.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::Paint;
 use figcraft_doc::proto::{
@@ -644,7 +645,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     if sel.is_empty() {
         open_editor(ui.ctx(), None);
         flows_overview(app, ui, &doc, page);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         settings(app, ui, &doc, page);
         return;
     }
@@ -663,7 +664,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     // Flow starting point (top-level frames).
     if doc.top_level_frame(first) == Some(first) {
         flow_section(app, ui, &doc, page, first);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     let mixed = sel.iter().any(|i| doc.node(*i).map(|n| &n.interactions) != Some(&node.interactions));
     if mixed {
@@ -671,7 +672,6 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     } else {
         interactions(app, ui, &doc, page, &node);
     }
-    widgets::separator(ui);
     scroll_section(app, ui, &doc, &sel, &node);
     crate::proto_media::playback_section(app, ui, &doc, &sel);
 }
@@ -694,7 +694,7 @@ fn mixed_interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeI
         widgets::label(ui, tr("Mixed interactions: click + to replace them"), t.text_secondary);
     });
     row(ui, 28.0, |ui| {
-        if ui.add(egui::Button::new(egui::RichText::new(tr("Remove all")).font(regular(11.0)))).clicked() {
+        if ui.add(crate::controls::Action::new(egui::RichText::new(tr("Remove all")).font(regular(11.0)))).clicked() {
             app.run("proto.interaction.clear", json!({"ids": sel}));
         }
     });
@@ -756,7 +756,7 @@ fn flow_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, f: &pro
         let occupied = flows_of(doc, page);
         let mut destinations = visible_flow_frames(app, doc, page).filter(|id| !occupied.iter().any(|flow| flow.start == *id)).peekable();
         if destinations.peek().is_none() {
-            ui.label(tr("No available frames"));
+            ui.caption(tr("No available frames"));
         }
         let to = destinations.find(|id| doc.node(*id).is_some_and(|n| menu_item(ui, &n.name, "")));
         if let Some(to) = to {
@@ -835,13 +835,13 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
             if crate::right::menu_check(ui, settings.device == "None", tr("None"), "") {
                 pick = Some("None");
             }
-            ui.separator();
+            ui.rule();
             for d in proto::PrototypeSettings::DEVICES.iter().map(|d| d.name) {
                 if crate::right::menu_check(ui, d == settings.device, d, "") {
                     pick = Some(d);
                 }
             }
-            ui.separator();
+            ui.rule();
             if crate::right::menu_check(ui, settings.device == custom, tr(custom), "") {
                 pick = Some(custom);
             }
@@ -1136,7 +1136,7 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
             let video = figcraft_engine::cmd::proto_video::has_video(doc, node);
             for (i, l) in TRIGGERS.iter().enumerate().filter(|(i, _)| video || *i < 10) {
                 if i == 4 || i == 5 || i == 9 || i == 10 {
-                    ui.separator();
+                    ui.rule();
                 }
                 if menu_item(ui, tr(l), "") {
                     let next = trigger_of(l, &it.trigger);
@@ -1627,7 +1627,7 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
         menu_popup(&resp).show(|ui| {
             for (i, l) in TRANSITIONS.iter().enumerate() {
                 if i == 3 {
-                    ui.separator();
+                    ui.rule();
                 }
                 if menu_item(ui, tr(l), "") {
                     patch(app, node, k, json!({"transition": transition_of(l, it.transition)}));
@@ -1660,7 +1660,7 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
             if it.easing.is_spring() {
                 // A spring plays until it settles: its duration follows from its settings.
                 let ms = format!("{:.0} ms", it.easing.seconds(it.duration_ms) * 1000.0);
-                ui.label(egui::RichText::new(ms).font(regular(11.0)).color(t.text_secondary))
+                ui.caption(egui::RichText::new(ms).font(regular(11.0)).color(t.text_secondary))
                     .tip(tr("A spring plays until it settles: its mass, stiffness and damping set how long"));
             } else {
                 timing(app, ui, (node, k, it), "duration", 72.0, |app, ui| {
@@ -1730,7 +1730,7 @@ pub(crate) fn easing_dropdown(ui: &mut Ui, cur: Easing, width: f32, custom: bool
         let customs = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
         for (i, e) in Easing::ALL.iter().chain(customs.iter().filter(|_| custom)).enumerate() {
             if i == 7 || i == Easing::ALL.len() {
-                ui.separator();
+                ui.rule();
             }
             let w = ui.available_width().max(200.0);
             let (r, rr) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
@@ -1845,6 +1845,7 @@ fn scroll_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId],
     if !in_frame && !is_frame {
         return;
     }
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Scroll behavior"), &[], false);
     if in_frame {
         row(ui, 32.0, |ui| {

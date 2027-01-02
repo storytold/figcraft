@@ -14,6 +14,7 @@
 //!   (preferred ones first, then local ones and those of enabled libraries), select it, reset it
 //!   to the main's default content.
 
+use crate::controls::EditorUi as _;
 use egui::{Id, Sense, Ui, vec2};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, VariableType};
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
@@ -87,7 +88,7 @@ fn combine_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
 /// A component's description: a multi-line field, saved when it loses focus; and its documentation
 /// link, which the engine refuses unless it is a web link.
 fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, docs_url: &str) {
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::sublabels(ui, tr("Description"), None);
     if let Some(new) = widgets::multiline_field(ui, Id::unique(("comp_desc", id)), description, tr("Describe how and when to use this component"), 3)
     {
@@ -102,7 +103,6 @@ fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, 
         }
     });
     docs_link(app, ui, docs_url);
-    ui.add_space(8.0);
 }
 
 /// Opens a component's documentation link in the browser, through the platform's opener. It
@@ -124,7 +124,7 @@ pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
         let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
         icons::paint(ui.painter(), ir, Icon::Link, t.icon_secondary);
         let label = tr("View documentation");
-        let resp = ui.add(egui::Label::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text)).sense(Sense::click()));
+        let resp = ui.caption_with_sense(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text), Sense::click());
         crate::a11y::link(&resp, label);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -154,7 +154,7 @@ pub(crate) fn docs_ui(app: &mut FigApp, ui: &mut Ui, description: &str, url: &st
         let t = Tokens::get(ui.ctx());
         ui.horizontal(|ui| {
             ui.add_space(crate::widgets::PAD);
-            ui.add(egui::Label::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
+            ui.add(crate::controls::Caption::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
         });
     }
     docs_link(app, ui, url);
@@ -196,20 +196,45 @@ fn list_components(doc: &Document) -> Vec<(NodeId, String)> {
     out
 }
 
+/// A section header band aligned with [`widgets::section_header`] while preserving the
+/// accessibility heading role; returns its rect so callers can place custom trailing buttons.
+fn section_header_band(ui: &mut Ui, title: &str) -> egui::Rect {
+    let t = Tokens::get(ui.ctx());
+    let rtl = widgets::rtl(ui);
+    let w = ui.available_width();
+    let (rect, header) = ui.allocate_exact_size(vec2(w, widgets::SECTION_HEADER_H), Sense::hover());
+    crate::a11y::heading(&header, title);
+    ui.painter().text(
+        egui::pos2(widgets::flip_x(rtl, rect, rect.min.x + widgets::PAD), rect.center().y - 0.5),
+        if rtl { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER },
+        title,
+        semibold(11.0),
+        t.text,
+    );
+    widgets::mark_section_header(ui, rect.max.y);
+    rect
+}
+
+/// Place a `24×24` icon button inside a [`section_header_band`] at right-aligned `slot`
+/// (`0` = rightmost, `1` = next to the left, …).
+fn header_icon_button(ui: &mut Ui, rect: egui::Rect, slot: usize, salt: &str, icon: Icon, tip: impl AsRef<str>) -> egui::Response {
+    use crate::a11y::Tip as _;
+    let t = Tokens::get(ui.ctx());
+    let rtl = widgets::rtl(ui);
+    let x = rect.max.x - widgets::PAD_RIGHT - 24.0 - slot as f32 * 28.0;
+    let r = widgets::flip_rect(rtl, rect, egui::Rect::from_min_size(egui::pos2(x, rect.center().y - 12.0), vec2(24.0, 24.0)));
+    let resp = ui.interact(r, ui.scope_id().with(("hdr_btn", salt, slot)), Sense::click()).tip(tip);
+    if resp.hovered() {
+        ui.painter().rect_filled(r, egui::CornerRadius::same(5), t.hover);
+    }
+    icons::paint(ui.painter(), widgets::icon_glyph_rect(r), icon, t.icon);
+    resp
+}
+
 /// A section header row with a title and a "+" button; returns the button response.
 fn header_with_plus(ui: &mut Ui, title: &str, tip: &str) -> egui::Response {
-    let t = Tokens::get(ui.ctx());
-    let mut plus = None;
-    row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(title).font(semibold(11.0)).color(t.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            plus = Some(icons::button(ui, Icon::Plus, 24.0, false, tip));
-        });
-    });
-    match plus {
-        Some(p) => p,
-        None => ui.allocate_response(vec2(0.0, 0.0), Sense::hover()),
-    }
+    let rect = section_header_band(ui, title);
+    header_icon_button(ui, rect, 0, title, Icon::Plus, tip)
 }
 
 fn type_icon(d: &PropDef) -> Icon {
@@ -224,12 +249,9 @@ fn type_icon(d: &PropDef) -> Icon {
 
 /// A selected slot inside an instance: its fill menu.
 fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, name: &str, preferred: &[NodeId], only_preferred: bool) {
-    let t = Tokens::get(ui.ctx());
     let comps = local_components(app, ui, doc);
-    widgets::separator(ui);
-    row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Slot")).font(semibold(11.0)).color(t.text));
-    });
+    widgets::section_separator(ui);
+    section_header_band(ui, tr("Slot"));
     row(ui, 32.0, |ui| {
         prop_label(ui, name, Icon::Slot);
         let w = ui.available_width().max(60.0);
@@ -325,7 +347,7 @@ fn name_width(ui: &Ui, default_w: f32, max: f32) -> f32 {
 /// edited on the set, which the section's button selects (#2346).
 fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &Node, set: NodeId) {
     let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if widgets::section_header(ui, tr("Current variant"), &[(Icon::ComponentSet, tr("Select component set"))], false) == Some(0) {
         app.run("select.set", json!({"ids": [set]}));
     }
@@ -382,7 +404,7 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             prop_label(ui, &k, type_icon(&d));
             let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
             let shown = widgets::elide(ui, &value, w);
-            let resp = ui.label(egui::RichText::new(&shown).font(crate::theme::regular(11.0)).color(t.text));
+            let resp = ui.caption(egui::RichText::new(&shown).font(crate::theme::regular(11.0)).color(t.text));
             // The name is painted: read the two together.
             crate::a11y::label(&resp, &format!("{k}: {value}"));
             if shown != value {
@@ -456,7 +478,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     let defs = first.map(|c| prop_list(doc, c)).unwrap_or_default();
     let variants = if is_set { variant_options(doc, owner) } else { Vec::new() };
     let comps = local_components(app, ui, doc);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let existing: Vec<String> = defs.iter().map(|(k, _)| k.clone()).chain(variants.iter().map(|(k, _)| k.clone())).collect();
     let fresh = (1..).map(|k| format!("Property {k}")).find(|n| !existing.contains(n)).unwrap_or_else(|| "Property".into());
     let plus = header_with_plus(ui, tr("Properties"), tr("Create component property"));
@@ -472,7 +494,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
         ];
         for (label, ty, default) in items {
             if ty == "instanceSwap" && default.is_null() {
-                ui.label(egui::RichText::new(tr("Instance swap (no other component)")).color(t.text_tertiary));
+                ui.caption(egui::RichText::new(tr("Instance swap (no other component)")).color(t.text_tertiary));
                 continue;
             }
             if menu_item(ui, label, "") {
@@ -872,13 +894,10 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Bind a layer inside a component to a component property.
 fn bind_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
-    let t = Tokens::get(ui.ctx());
     let Some(comp) = owning_component(doc, n.id) else { return };
     let defs = prop_list(doc, comp);
-    widgets::separator(ui);
-    row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Component property")).font(semibold(11.0)).color(t.text));
-    });
+    widgets::section_separator(ui);
+    section_header_band(ui, tr("Component property"));
     for field in bind_fields(n) {
         bind_row(app, ui, n, &defs, field);
     }
@@ -1053,15 +1072,11 @@ fn overrides_ui(app: &mut FigApp, ui: &mut Ui, n: &Node) {
     if groups.is_empty() {
         return;
     }
-    widgets::separator(ui);
-    row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Overrides")).font(semibold(11.0)).color(t.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::button(ui, Icon::Reset, 24.0, false, tr("Reset all overrides on this layer")).clicked() {
-                app.run("component.resetOverride", json!({"id": n.id}));
-            }
-        });
-    });
+    widgets::section_separator(ui);
+    let hdr = section_header_band(ui, tr("Overrides"));
+    if header_icon_button(ui, hdr, 0, "overrides_reset", Icon::Reset, tr("Reset all overrides on this layer")).clicked() {
+        app.run("component.resetOverride", json!({"id": n.id}));
+    }
     for g in groups {
         row(ui, 26.0, |ui| {
             widgets::label(ui, &group_label(&g), t.text_secondary);
@@ -1078,6 +1093,7 @@ fn group_label(g: &str) -> String {
     match g {
         "fills" => tr("Fill"),
         "strokes" => tr("Stroke"),
+        "segmentStrokes" => tr("Edge strokes"),
         "effects" => tr("Effects"),
         "opacity" => tr("Opacity & blend"),
         "visible" => tr("Visibility"),
@@ -1114,41 +1130,43 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     let comp_name = set.or(Some(*component)).and_then(|c| doc.node(c)).map(|c| c.name.clone()).unwrap_or_else(|| tr("Main component deleted").into());
     let comps = local_components(app, ui, doc);
     let nested = inside_instance(doc, id);
-    widgets::separator(ui);
-    row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(if nested { tr("Nested instance") } else { tr("Instance") }).font(semibold(11.0)).color(t.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More instance actions"));
-            menu_popup(&more).width(220.0).show(|ui| {
-                if !missing && menu_item(ui, tr("Go to main component"), crate::shortcuts::shortcut("component.goToMain").unwrap_or("")) {
-                    app.run("component.goToMain", json!({"id": id}));
-                    ui.close();
-                }
-                if !missing && menu_item(ui, tr("Push changes to main component"), "") {
-                    app.run("component.pushChanges", json!({"id": id}));
-                    ui.close();
-                }
-                if missing && !nested && menu_item(ui, tr("Restore main component"), "") {
-                    app.run("component.restoreMain", json!({"id": id}));
-                    ui.close();
-                }
-                if menu_item(ui, tr("Reset all changes"), "") {
-                    app.run("component.resetInstance", json!({"ids": [id]}));
-                    ui.close();
-                }
-                if !nested && menu_item(ui, tr("Detach instance"), "Alt+Cmd+B") {
-                    app.run("component.detach", json!({"ids": [id]}));
-                    ui.close();
-                }
-            });
-            if !nested && icons::button(ui, Icon::Detach, 24.0, false, crate::shortcuts::tip(tr("Detach instance"), "component.detach")).clicked() {
-                app.run("component.detach", json!({"ids": [id]}));
-            }
-            if icons::button(ui, Icon::Reset, 24.0, false, tr("Reset all changes")).clicked() {
-                app.run("component.resetInstance", json!({"ids": [id]}));
-            }
-        });
+    widgets::section_separator(ui);
+    let title = if nested { tr("Nested instance") } else { tr("Instance") };
+    let hdr = section_header_band(ui, title);
+    let more = header_icon_button(ui, hdr, 0, "inst_more", Icon::Dots, tr("More instance actions"));
+    menu_popup(&more).width(220.0).show(|ui| {
+        if !missing && menu_item(ui, tr("Go to main component"), crate::shortcuts::shortcut("component.goToMain").unwrap_or("")) {
+            app.run("component.goToMain", json!({"id": id}));
+            ui.close();
+        }
+        if !missing && menu_item(ui, tr("Push changes to main component"), "") {
+            app.run("component.pushChanges", json!({"id": id}));
+            ui.close();
+        }
+        if missing && !nested && menu_item(ui, tr("Restore main component"), "") {
+            app.run("component.restoreMain", json!({"id": id}));
+            ui.close();
+        }
+        if menu_item(ui, tr("Reset all changes"), "") {
+            app.run("component.resetInstance", json!({"ids": [id]}));
+            ui.close();
+        }
+        if !nested && menu_item(ui, tr("Detach instance"), "Alt+Cmd+B") {
+            app.run("component.detach", json!({"ids": [id]}));
+            ui.close();
+        }
     });
+    let reset_slot = if nested {
+        1
+    } else {
+        if header_icon_button(ui, hdr, 1, "inst_detach", Icon::Detach, crate::shortcuts::tip(tr("Detach instance"), "component.detach")).clicked() {
+            app.run("component.detach", json!({"ids": [id]}));
+        }
+        2
+    };
+    if header_icon_button(ui, hdr, reset_slot, "inst_reset", Icon::Reset, tr("Reset all changes")).clicked() {
+        app.run("component.resetInstance", json!({"ids": [id]}));
+    }
     // Main component with a swap menu, and "go to main".
     row(ui, 32.0, |ui| {
         let w = (ui.available_width() - 32.0).max(80.0);
@@ -1202,7 +1220,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             row(ui, 28.0, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::Instance, crate::theme::COMPONENT);
-                ui.label(egui::RichText::new(&cn.name).font(semibold(11.0)).color(t.text));
+                ui.caption(egui::RichText::new(&cn.name).font(semibold(11.0)).color(t.text));
             });
             instance_props(app, ui, doc, &[cn.id], &comps);
         }
@@ -1220,12 +1238,9 @@ fn instances_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     if sel.len() < 2 || !sel.iter().all(|id| matches!(doc.node(*id).map(|n| &n.kind), Some(NodeKind::Instance { .. }))) {
         return;
     }
-    let t = Tokens::get(ui.ctx());
     let comps = local_components(app, ui, doc);
-    widgets::separator(ui);
-    row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Instance")).font(semibold(11.0)).color(t.text));
-    });
+    widgets::section_separator(ui);
+    section_header_band(ui, tr("Instance"));
     instance_props(app, ui, doc, sel, &comps);
 }
 
@@ -1592,7 +1607,7 @@ fn comp_rows<T: Copy>(ui: &mut Ui, found: &CompSearch<T>, checked: &impl Fn(T) -
     let mut k = 0;
     for (heading, comps) in &found.groups {
         if let Some(h) = heading {
-            ui.label(egui::RichText::new(*h).font(semibold(11.0)).color(t.text_secondary));
+            ui.caption(egui::RichText::new(*h).font(semibold(11.0)).color(t.text_secondary));
         }
         for (c, name) in comps {
             let lit = found.hi == Some(k);

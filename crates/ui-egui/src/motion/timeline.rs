@@ -1169,7 +1169,6 @@ fn take_dropped_audio(app: &mut FigApp, ui: &Ui, page: NodeId, settings: &Timeli
     let scale = pxms(track_x, area.right(), settings.duration_ms);
     let start =
         pos.filter(|p| p.x > track_x).map_or(0.0, |p| settings.snap_to_frame(((p.x - track_x - TIME_PAD + app.ui.motion.scroll_x) / scale).max(0.0)));
-    let Some((uid, file)) = app.session.ds().ok().map(|d| (d.uid, d.doc.name.clone())) else { return };
     for f in dropped {
         let path = f.path().to_path_buf();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1180,7 +1179,8 @@ fn take_dropped_audio(app: &mut FigApp, ui: &Ui, page: NodeId, settings: &Timeli
         } else {
             Some(crate::dropped_bytes(&f, &name))
         };
-        let target = crate::pending_open::ImportTarget { uid, page, name: file.clone() };
+        let Some(target) = crate::pending_open::ImportTarget::shown(app) else { return };
+        let target = crate::pending_open::ImportTarget { page, ..target };
         app.ui.pending_opens.push(crate::pending_open::PendingOpen {
             label: name,
             params,

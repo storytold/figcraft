@@ -612,6 +612,17 @@ file is used, and when the server stops).
 
 ## Backups
 
+**Before upgrading for per-segment strokes**, keep a complete copy of the
+stopped server's data directory. This version reads existing snapshots and
+logs. A snapshot with no saved edge settings for deleted layers keeps the
+previous format. When Undo needs those settings, the snapshot has a new
+format byte. Older servers skip such files during their directory scan.
+
+To roll back, stop the server, keep the current directory intact and restore
+the pre-upgrade copy with the matching binary. Do not start an older binary
+on the live directory. The backup reflects the time it was taken. Keep the
+newer data and binary together to recover later edits.
+
 [`packaging/server/figcraft-backup.timer`](../packaging/server/figcraft-backup.timer) (installed by
 `install.sh`; `sudo systemctl enable --now figcraft-backup.timer`) does the following every night:
 it checks there is twice the data directory's size free, stops the server for the seconds the copy

@@ -412,6 +412,28 @@ fn skip_ink_breaks_under_descenders() {
     }
 }
 
+/// Text far smaller than a unit, as an import at a deep zoom makes it, keeps its lines in proportion.
+#[test]
+fn a_tiny_texts_decoration_is_a_small_copy() {
+    let Some(mut t) = text("gypsy") else { return };
+    t.style.decoration = TextDecoration::Underline;
+    for style in [DecorationStyle::Solid, DecorationStyle::Dotted, DecorationStyle::Wavy] {
+        t.style.set_look(|l| (l.style, l.skip_ink) = (style, style != DecorationStyle::Wavy));
+        let boxes = |size: f64| {
+            let mut t = t.clone();
+            t.style.font_size = size;
+            laid(&t).map(|l| l.decorations.iter().map(|d| d.path().bounding_box()).collect::<Vec<_>>())
+        };
+        let Some(large) = boxes(12.0) else { return };
+        let tiny = boxes(12.0 / 64.0).unwrap();
+        assert_eq!(tiny.len(), large.len(), "{style:?}: broken at the same places");
+        for (tiny, large) in tiny.iter().zip(large) {
+            let (w, h) = (tiny.width() * 64.0, tiny.height() * 64.0);
+            assert!((w - large.width()).abs() < 0.5 && (h - large.height()).abs() < 0.2, "{style:?}: {w} x {h}, large {large:?}");
+        }
+    }
+}
+
 #[test]
 fn decoration_shapes() {
     // Font-free: the path of each style for a 100 px line, 2 px thick.

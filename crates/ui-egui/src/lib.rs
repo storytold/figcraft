@@ -27,6 +27,7 @@ mod combo_menu;
 pub mod control;
 #[cfg(not(target_arch = "wasm32"))]
 mod control_async;
+mod controls;
 mod design_paste;
 pub mod dialogs;
 pub mod document_store;
@@ -760,6 +761,8 @@ pub struct UiState {
     pub palette_hi: usize,
     /// The palette ignores one outside click after opening (the click that opened it).
     pub palette_armed: bool,
+    /// One-shot request to focus the Assets panel search field on its next draw.
+    pub assets_search_focus: bool,
     /// Shift is held on Select matching (a menu row or the palette's highlighted row): the canvas
     /// outlines the layers it would select. Set by the menus, drawn by the canvas a frame later.
     pub match_preview: bool,
@@ -839,6 +842,10 @@ pub struct UiState {
     pub(crate) video_preview: Option<widgets::video_fill::VideoPreview>,
     /// The colour picker's popover while it is open (its place survives a drag).
     pub picker_popover: Option<popover::Popover>,
+    /// Secondary color-picker popover opened from a gradient stop swatch.
+    pub stop_picker_popover: Option<popover::Popover>,
+    /// Swatch button rect that opened the gradient stop color popover.
+    pub stop_picker_anchor: Option<egui::Rect>,
     /// The control that opened the picker, refreshed every frame it is drawn (the panel scrolls):
     /// a press in it is held out of the popover's closing, so its own click toggles the picker.
     pub picker_button: Option<egui::Rect>,
@@ -888,6 +895,7 @@ pub struct UiState {
     /// ([`pending_open::pending_opens`]), and the frames it has been drawn.
     pub pending_opens: Vec<pending_open::PendingOpen>,
     pub pending_open_frames: u8,
+    pub(crate) drop_rows: pending_open::DropRows,
     /// The latest successful file import's summary and compatibility notes.
     pub import_report: Option<import_report::Report>,
     pub(crate) fig_import_retries: std::collections::VecDeque<import_report::FigRetry>,
@@ -1066,6 +1074,7 @@ impl Default for UiState {
             palette_tab: menus::PaletteTab::All,
             palette_hi: 0,
             palette_armed: false,
+            assets_search_focus: false,
             match_preview: false,
             variant_preview: Vec::new(),
             context_menu_shown: false,
@@ -1109,6 +1118,8 @@ impl Default for UiState {
             crop_ratio: None,
             video_preview: None,
             picker_popover: None,
+            stop_picker_popover: None,
+            stop_picker_anchor: None,
             picker_button: None,
             picker_button_id: None,
             context_menu: None,
@@ -1131,6 +1142,7 @@ impl Default for UiState {
             last_error: None,
             pending_opens: Vec::new(),
             pending_open_frames: 0,
+            drop_rows: Default::default(),
             import_report: None,
             fig_import_retries: Default::default(),
             font_checks: Vec::new(),

@@ -446,6 +446,9 @@ pub(crate) fn fill_to_stroke_middle(n: &Node, path: &BezPath, rule: FillRule) ->
         .rev()
         .find(|p| p.visible && p.opacity > 0.0)
         .is_some_and(|p| p.blend == BlendMode::Normal && p.opacity >= 1.0 && matches!(p.kind, PaintKind::Solid { color } if color.a >= 1.0));
+    if matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes()) {
+        return None;
+    }
     if !(opaque && plain_stroke(n) && props.sides.is_none() && props.align != StrokeAlign::Center && n.has_visible_stroke()) {
         return None;
     }
@@ -536,11 +539,62 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
     out
 }
 
+/// Visible edge outlines and the colour that fills each one. An inherited
+/// colour keeps the layer's complete paint stack, including its style link.
+pub fn segment_areas(n: &Node) -> Option<impl Iterator<Item = (BezPath, Option<figcraft_color::Color>)>> {
+    segment_areas_with_bound_paint(n, false)
+}
+
+/// Keep regions of a bound stroke in an editable outline even if its
+/// current paint is transparent. Ordinary rendering uses [`segment_areas`].
+pub fn segment_areas_with_bound_paint(n: &Node, bound: bool) -> Option<impl Iterator<Item = (BezPath, Option<figcraft_color::Color>)>> {
+    let NodeKind::Vector { network } = &n.kind else { return None };
+    if !network.has_segment_strokes() {
+        return None;
+    }
+    let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
+    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, bound || n.has_inherited_stroke_paint());
+    Some(groups.into_iter().filter(|(_, area)| !area.elements().is_empty()).map(|(style, area)| (area, style.and_then(|s| s.color))))
+}
+
+/// The canvas and vector writers use the same areas. No layer stroke is drawn
+/// under an override, so translucent or unpainted edges stay translucent or clear.
+pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::borrow::Cow<'_, [Paint]>)>> {
+    use std::borrow::Cow;
+    Some(segment_areas(n)?.map(|(area, color)| {
+        let paints = match color {
+            Some(color) => Cow::Owned(vec![Paint::solid(color)]),
+            None => Cow::Borrowed(n.strokes.as_slice()),
+        };
+        (area, paints)
+    }))
+}
+
+/// The same visible edges for shadows, export bounds and stroke-only boolean operands.
+pub(crate) fn segment_ink(n: &Node) -> Option<BezPath> {
+    let mut parts = segment_areas(n)?.map(|(p, _)| p).peekable();
+    let first = parts.next().unwrap_or_default();
+    if parts.peek().is_none() {
+        return Some(first);
+    }
+    // The canvas fills these independently. Normalize each group before
+    // combining so opposite windings cannot cancel a painted overlap.
+    let mut area = BezPath::new();
+    for part in std::iter::once(first).chain(parts) {
+        let part = figcraft_pathops::normalize_with_rule(&part, false).unwrap_or(part);
+        area.extend(part.elements().iter().copied());
+    }
+    Some(area)
+}
+
 /// A node's painted stroke area in local coordinates with the rule to fill it by (`None` without a
 /// visible stroke or geometry). Text strokes follow its glyphs and aren't covered.
 pub fn stroke_fill(doc: &Document, n: &Node) -> Option<(Arc<BezPath>, FillRule)> {
     if !n.has_visible_stroke() {
         return None;
+    }
+    if let Some(area) = segment_ink(n) {
+        return (!area.elements().is_empty()).then(|| (Arc::new(area), FillRule::Winding));
     }
     let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
     let geom = match &n.kind {
@@ -677,6 +731,13 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
             });
             done?;
             Some((out, FillRule::Winding))
+        }
+        NodeKind::Vector { network } if stroke_only && network.has_segment_strokes() => {
+            if network.has_visible_region(&n.fills) {
+                operand_outline_at(doc, n, depth)?
+            } else {
+                segment_ink(n).map(|p| (p, FillRule::Winding))
+            }
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
             let Some((path, _)) = operand_outline_at(doc, n, depth)? else { return Ok(None) };
@@ -1254,6 +1315,12 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     composite(pix, (lx, ly), &layer, op, n.blend);
 }
 
+/// Whether the drop shadows of `n` are on the canvas before its content draws, which then lies over them; else they go
+/// under it once it is drawn.
+pub(crate) fn shadows_first(doc: &Document, n: &Node) -> bool {
+    shadows_only(n) && outline_cast(doc, n, false).is_some() || blends_through(doc, n, backdrop::has_effects(n))
+}
+
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
 /// a layer: fully opaque, with no effect but drop and inner shadows (`backdrop`: it has background
 /// blur or glass) and with paints or layers inside in a blend mode of their own, which would
@@ -1291,7 +1358,11 @@ fn backdrop_layer(ctx: &Ctx, pix: &Pixmap, n: &Node, sh: &shadow::Outline, at: (
     let ((lx, ly), (lw, lh)) = (at, size);
     let pad = backdrop::pad(n, ctx.scale);
     let p = i32::try_from(pad).unwrap_or(0);
-    let back = backdrop::backdrop(pix, ctx.under, lx.saturating_sub(p), ly.saturating_sub(p), lw + pad * 2, lh + pad * 2)?;
+    let (x, y) = (lx.saturating_sub(p), ly.saturating_sub(p));
+    let mut back = backdrop::backdrop(pix, ctx.under, x, y, lw + pad * 2, lh + pad * 2)?;
+    if ctx.masking {
+        backdrop::extend_edges(&mut back, pix, ctx.under, x, y);
+    }
     backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale })
 }
 
@@ -1645,6 +1716,14 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 if !n.has_visible_stroke() {
                     return;
                 }
+                if let Some(parts) = segment_strokes(n) {
+                    for (area, paints) in parts {
+                        if let Some(tp) = ts_path(&area) {
+                            fill_with(pix, &tp, &paints, w, h, xf, FillRule::Winding, ctx, isolates_paints(n));
+                        }
+                    }
+                    return;
+                }
                 let geom = match &n.kind {
                     NodeKind::BooleanOp { .. } => outline.as_ref().map(|(p, _)| p.clone()),
                     _ => figcraft_doc::geometry::stroke_geometry(n),
@@ -1689,11 +1768,16 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
             // Inside a mask's own pixels, a shown alpha or luminance mask draws once and masks
             // through those same pixels: drawn twice, nested ones would double at every level.
             let once = cn.show_mask && ctx.masking && cn.mask_type != figcraft_doc::MaskType::Vector;
+            let content = kids.get(run.start + 1..run.end).unwrap_or(&[]);
+            // Before the mask itself shows: its background blur and glass don't read that.
+            let mask = mask_over(ctx, pix, c, content, xf, depth, once);
             if cn.show_mask && !once {
                 draw_layer(ctx, pix, cn, xf, depth + 1);
             }
             // Everything above the mask (until the next mask) is clipped by its alpha.
-            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
+            if let Some(mask) = mask {
+                draw_masked(ctx, pix, &mask, content, xf, depth, once);
+            }
         } else {
             draw_layer(ctx, pix, cn, xf, depth + 1);
         }
@@ -1731,8 +1815,8 @@ fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf:
 }
 
 /// Mask `m` drawn as if it weren't a mask into a `w` × `h` pixmap at `xf` (a vector mask: its
-/// outline, fully opaque).
-fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize) -> Option<Pixmap> {
+/// outline, fully opaque). `ctx` has what lies under that pixmap, for the mask's background blur and glass.
+pub(crate) fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize) -> Option<Pixmap> {
     // A mask's content is drawn here, not through `draw_layer`, so a chain of masks inside
     // masks needs the nesting limit checked here too, or it runs down the stack.
     if depth > crate::MAX_EXPORT_DEPTH {
@@ -1758,7 +1842,7 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
         m2.blend = BlendMode::Normal;
         // It masks while an editor draws it as well.
         let skip: Vec<_> = ctx.skip.iter().copied().filter(|id| *id != m.id).collect();
-        draw_layer(&Ctx { under: None, skip: &skip, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
+        draw_layer(&Ctx { skip: &skip, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
     } else if needs_layer(&m2) {
         let paint = PixmapPaint { opacity: m2.opacity, ..Default::default() };
         let _held = crate::layer_budget::Held::take(w, h, 1)?;
@@ -1772,29 +1856,49 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     Some(mask_px)
 }
 
-/// With `shown`, the mask also draws under `content`, from the pixels it masks with.
-fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
+/// A mask's pixels, drawn before what it masks.
+struct Drawn {
+    /// The part of the pixmap it is drawn over that they cover.
+    area: IntRect,
+    pix: Pixmap,
+    kind: MaskType,
+    /// Their share of the budget.
+    _held: crate::layer_budget::Held,
+}
+
+/// The pixels mask `mask_id` masks `content` with, over what `pix` has so far. With `shown`, they are also what shows of
+/// the mask.
+fn mask_over(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) -> Option<Drawn> {
     // Only over the pixels the group can paint, not the whole pixmap.
-    let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
+    let area = masked_area(ctx, pix, mask_id, content, xf)?;
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
-    // The mask's pixels. A layer of its own to draw it in is counted where that is made, and is gone again before the rest.
-    let Some(_mask) = crate::layer_budget::Held::take(w, h, 1) else { return };
+    // A layer of its own to draw the mask in is counted where that is made, and is gone again before the rest.
+    let _held = crate::layer_budget::Held::take(w, h, 1)?;
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
-    let m = ctx.doc.node(mask_id);
-    let mask_px = match m {
-        Some(m) if shown => Pixmap::new(w, h).map(|mut px| {
-            draw_layer(ctx, &mut px, m, axf, depth + 1);
-            px
-        }),
-        Some(m) => mask_pixels(ctx, m, (w, h), axf, depth),
-        None => Pixmap::new(w, h),
+    // A mask's background blur and glass show what lies under it, and mask with that.
+    let beneath = Under::new(pix, (ax, ay), ctx.under);
+    let over = Ctx { under: Some(&beneath), ..*ctx };
+    let m = ctx.doc.node(mask_id)?;
+    let pix = if shown {
+        let mut px = Pixmap::new(w, h)?;
+        draw_layer(&over, &mut px, m, axf, depth + 1);
+        px
+    } else {
+        mask_pixels(&over, m, (w, h), axf, depth)?
     };
-    let Some(mask_px) = mask_px else { return };
+    let kind = if m.mask_type == figcraft_doc::MaskType::Luminance { MaskType::Luminance } else { MaskType::Alpha };
+    Some(Drawn { area, pix, kind, _held })
+}
+
+/// Draw `content` through mask `drawn`. With `shown`, the mask also draws under `content`, from the pixels it masks with.
+fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, drawn: &Drawn, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
+    let area = drawn.area;
+    let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
+    let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     // Its coverage, the content, and the pixels that goes onto.
     let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return };
     let Some(mut layer) = Pixmap::new(w, h) else { return };
-    let kind = if m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Luminance) { MaskType::Luminance } else { MaskType::Alpha };
-    let mask = Mask::from_pixmap(mask_px.as_ref(), kind);
+    let mask = Mask::from_pixmap(drawn.pix.as_ref(), drawn.kind);
     {
         let under = Under { clip: Some(&mask), ..Under::new(pix, (ax, ay), ctx.under) };
         let sub = Ctx { under: Some(&under), ..*ctx };
@@ -1805,7 +1909,7 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     // A mask applies to a pixmap of its own size: through it onto a copy of the area, put back.
     let Some(mut onto) = pix.clone_rect(area) else { return };
     if shown {
-        onto.draw_pixmap(0, 0, mask_px.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        onto.draw_pixmap(0, 0, drawn.pix.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
     onto.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
     backdrop::replace(pix, (ax, ay), &onto, None);

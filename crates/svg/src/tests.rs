@@ -56,6 +56,26 @@ fn export_vector_region_paints_independently() {
 }
 
 #[test]
+fn svg_keeps_the_segment_colour_when_simplifying_the_layer_stroke() {
+    use figcraft_doc::SegmentStroke;
+    use figcraft_geom::kurbo::Point;
+
+    let mut d = Document::new("Segment strokes");
+    let page = d.first_page().unwrap();
+    let mut network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0)], false);
+    network.segments[0].stroke = Some(SegmentStroke { color: Some(Color::from_hex("00FF00").unwrap()), weight: None });
+    let id = d.create(page, NodeKind::Vector { network: network.into() }, "Elbow", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let node = d.get_mut(id).unwrap();
+    node.fills.clear();
+    node.stroke.weight = 4.0;
+    node.strokes = vec![Paint::solid(Color::from_hex("0000FF").unwrap())];
+    for simplify_stroke in [true, false] {
+        let svg = export_svg(&d, &[id], &SvgOptions { simplify_stroke, ..Default::default() }).unwrap();
+        assert!(svg.contains("#00FF00") && svg.contains("#0000FF"), "{svg}");
+    }
+}
+
+#[test]
 fn import_rejects_garbage() {
     let mut d = Document::new("t");
     let p = d.first_page().unwrap();

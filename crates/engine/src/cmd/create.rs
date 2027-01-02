@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use super::{CommandSpec, ok};
 use crate::params::{boolean, f64_of, get, id, num, num_or, opt_id, req_targets, string};
 use crate::{EngineError, Result, Session, bad, spec};
+use beside::Row;
+
+mod beside;
 
 pub const PLACED_IMAGE_MAX_SIDE: f64 = 4096.0;
 
@@ -132,7 +135,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "frame.addBeside",
             "Add frame beside",
-            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right at its spacing (the gap to its nearest neighbour in its row, right side first, else 100) and is selected; the layers to its right that share its row move right by its width plus that gap; one undo step",
+            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: in the first clear part of its row that holds it, before the next frame, section or layer at least half its width, at the spacing of the frames around (the least gap; at most 100, unless the gaps are even and narrower than the frame) or centred with less, nothing moving. Without one it goes where the least moving makes room: each layer in its way moves right only as far as it must, the gaps further on shrinking to that spacing first, and to less only where a locked layer leaves no more. With only smaller layers on its right it goes past them; with nothing there, at the gap to its nearest neighbour on the left, else 100. What sticks out of an unclipped frame, the copy included, counts as a layer. Nothing lands on a layer of another row unless something would have to go further than the frame's width and the gap beside it; one undo step",
             true,
             add_beside
         ),
@@ -140,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// `frame.addBeside`, the "+" beside a frame on the page: a copy of it (or, `empty`, a frame of its
-/// size) to its right, its neighbours on that side pushed aside to make room.
+/// size) to its right, its neighbours on that side pushed aside where there is too little room.
 fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "frame.addBeside";
     let [id] = req_targets(CMD, s, p)?[..] else { return Err(bad(CMD, "takes one frame")) };
@@ -149,39 +152,23 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
     let page = n.parent.filter(|q| doc.node(*q).is_some_and(Node::is_page));
     let (Some(page), NodeKind::Frame) = (page, &n.kind) else { return Err(bad(CMD, "takes a frame placed directly on the page")) };
     let b = doc.world_bounds(id).ok_or_else(|| bad(CMD, "the frame has no bounds"))?;
-    // The other visible layers of its row: those that overlap it from top to bottom. Hidden ones
-    // neither set the spacing nor move.
-    let row: Vec<(NodeId, figcraft_geom::Rect)> = doc
-        .get(page)?
-        .children
-        .iter()
-        .filter(|c| **c != id && doc.node(**c).is_some_and(|n| n.visible))
-        .filter_map(|c| Some((*c, doc.world_bounds(*c)?)))
-        .filter(|(_, r)| r.y0 < b.y1 && r.y1 > b.y0)
-        .collect();
-    let right: Vec<NodeId> = row.iter().filter(|(_, r)| r.x0 >= b.x1).map(|(c, _)| *c).collect();
-    // A locked layer is never moved for another; pushing the rest past it would overlap it.
-    if right.iter().any(|c| doc.node(*c).is_some_and(|n| n.locked)) {
+    let empty = boolean(p, "empty") == Some(true);
+    let row = Row::around(doc, page, id, b, empty)?;
+    let Some(room) = row.room_beside() else {
+        // A locked layer is never moved for another; pushing the rest past it would overlap it.
         return Err(EngineError::Disabled(CMD.into(), "a locked layer to its right is in the way".into()));
-    }
-    let gap = row
-        .iter()
-        .filter_map(|(_, r)| (r.x0 >= b.x1).then_some(r.x0 - b.x1))
-        .min_by(f64::total_cmp)
-        .or_else(|| row.iter().filter_map(|(_, r)| (r.x1 <= b.x0).then_some(b.x0 - r.x1)).min_by(f64::total_cmp))
-        .unwrap_or(100.0);
-    let step = b.width() + gap;
+    };
     // A layer that stays (it starts left of the frame's right edge) but reaches into the new
     // frame's place would end up under it.
-    if row.iter().any(|(c, r)| !right.contains(c) && r.x0 < b.x1 + step && r.x1 > b.x0 + step) {
+    if row.stays_in(&room) {
         return Err(EngineError::Disabled(CMD.into(), "a layer reaching past its right edge is in the way".into()));
     }
+    let step = room.at - b.x0;
     let index = doc.index_in_parent(id).map(|i| i + 1);
     let (w, h, transform) = (n.width, n.height, n.transform);
-    let empty = boolean(p, "empty") == Some(true);
     let doc = s.doc_mut()?;
-    for c in &right {
-        super::arrange::move_world(doc, *c, step, 0.0)?;
+    for (c, by) in room.moves {
+        super::arrange::move_world(doc, c, by, 0.0)?;
     }
     // Run in this command, not through `execute`, so the push and the new frame are one undo step.
     let made = if empty {
@@ -690,6 +677,11 @@ pub fn image_to_place(bytes: Vec<u8>) -> std::result::Result<figcraft_doc::Image
 
 /// Place an image as a rectangle with an image fill (Figma's image layer).
 pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
+    place_image_scaled(s, p, |_, _| 1.0)
+}
+
+/// [`place_image`], `scale` times the image's own size where `p` gives no size.
+pub(crate) fn place_image_scaled(s: &mut Session, p: &Value, scale: impl Fn(&Session, (f64, f64)) -> f64) -> Result<Value> {
     let cmd = "image.place";
     let target = opt_id(cmd, p, "target")?;
     if let Some(id) = target {
@@ -716,12 +708,15 @@ pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let page = s.page()?;
     let parent = crate::params::opt_id(cmd, p, "parent")?.unwrap_or(page);
-    let ds = s.ds_mut()?;
-    let doc = ds.doc_mut();
+    let doc = s.doc_mut()?;
     let density = figcraft_format::pixel_density(&bytes);
     let (hash, iw, ih) = add_readable_image(doc, bytes).map_err(crate::EngineError::Other)?;
     let profile = figcraft_render::images::profile_name(&hash, doc.images.get(&hash));
     let (placed_w, placed_h) = figcraft_format::placed_size(iw, ih, density, PLACED_IMAGE_MAX_SIDE);
+    let scale = scale(s, (placed_w, placed_h));
+    let (placed_w, placed_h) = (placed_w * scale, placed_h * scale);
+    let ds = s.ds_mut()?;
+    let doc = ds.doc_mut();
     let mut at = Point::new(num_or(p, "x", 0.0), num_or(p, "y", 0.0));
     let (w, h) = match drag {
         Some(to) => {

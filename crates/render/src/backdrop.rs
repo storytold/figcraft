@@ -50,6 +50,8 @@ pub struct Under<'a> {
     /// The surface started as a copy of `pix` there and goes back in its place through `clip`
     /// (a clipping frame's children: clipping doesn't isolate them), instead of over it.
     pub replaces: bool,
+    /// `pix` shows the page around the image being rendered, past its edges, and not the layers drawn there.
+    pub around: bool,
     /// The surface under `pix`, if `pix` is itself an isolated surface.
     pub below: Option<&'a Under<'a>>,
 }
@@ -57,7 +59,7 @@ pub struct Under<'a> {
 impl<'a> Under<'a> {
     /// A surface drawn at `at` onto `pix` (itself over `below`), as is.
     pub fn new(pix: &'a Pixmap, at: (i32, i32), below: Option<&'a Under<'a>>) -> Self {
-        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, clip: None, replaces: false, below }
+        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, clip: None, replaces: false, around: false, below }
     }
 }
 
@@ -81,6 +83,40 @@ fn clip_at(p: &mut Pixmap, m: &Mask, x: i32, y: i32) {
 /// far, over everything under it.
 pub fn backdrop(pix: &Pixmap, under: Option<&Under>, x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
     onto(copy_rect(pix, x, y, w, h)?, under, x, y)
+}
+
+/// Continue `back`, the [`backdrop`] at `(x, y)` of `pix`, past the edges of the render as it is along them (nothing is
+/// drawn there): what a mask's background blur and glass read, so that they mask at those edges as they do further in.
+pub(crate) fn extend_edges(back: &mut Pixmap, pix: &Pixmap, under: Option<&Under>, x: i32, y: i32) {
+    // The lowest surface layers are drawn on is the whole render.
+    let (mut root, mut at, mut next) = (pix, (i64::from(x), i64::from(y)), under);
+    while let Some(u) = next.filter(|u| !u.around) {
+        (root, at, next) = (u.pix, (at.0 + i64::from(u.at.0), at.1 + i64::from(u.at.1)), u.below);
+    }
+    // Where it lies on `back`.
+    let span = |at: i64, len: u32, size: u32| {
+        let (a, b) = ((-at).max(0), (i64::from(len) - at).min(i64::from(size)));
+        (a < b).then_some((a as usize, b as usize))
+    };
+    let (w, h) = (back.width(), back.height());
+    let (Some((x0, x1)), Some((y0, y1))) = (span(at.0, root.width(), w), span(at.1, root.height(), h)) else { return };
+    let (w, h) = (w as usize, h as usize);
+    if (x0, x1, y0, y1) == (0, w, 0, h) {
+        return;
+    }
+    let px = back.data_mut();
+    for row in px.chunks_exact_mut(w * 4).take(y1).skip(y0) {
+        for c in 0..x0 {
+            row.copy_within(x0 * 4..x0 * 4 + 4, c * 4);
+        }
+        for c in x1..w {
+            row.copy_within(x1 * 4 - 4..x1 * 4, c * 4);
+        }
+    }
+    for r in (0..y0).chain(y1..h) {
+        let from = r.clamp(y0, y1 - 1) * w * 4;
+        px.copy_within(from..from + w * 4, r * w * 4);
+    }
 }
 
 /// The `w` × `h` pixels of `pix` at `(x, y)` (transparent past its edges).
@@ -188,8 +224,8 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
 }
 
 /// Hide node `id` and everything painted after it (later siblings up its ancestry, the later
-/// `roots` and the strokes its ancestors paint over their children): what is left is its backdrop
-/// on the page made of `roots` (in z-order).
+/// `roots`, and the strokes and shadows its ancestors paint after their children): what is left is
+/// its backdrop on the page made of `roots` (in z-order).
 pub fn hide_above(doc: &mut Document, id: NodeId, roots: &[NodeId]) {
     let mut hide: Vec<NodeId> = vec![id];
     let mut cur = id;
@@ -200,10 +236,21 @@ pub fn hide_above(doc: &mut Document, id: NodeId, roots: &[NodeId]) {
         }
         let Some(parent) = doc.node(cur).and_then(|n| n.parent) else { break };
         if let Some(p) = doc.node(parent) {
-            hide.extend(p.paint_order().skip_while(|c| *c != cur).skip(1));
+            // By mask runs: a mask lies under what it masks in a reversed auto layout too.
+            let drawn = doc.paint_runs(p).into_iter().flatten().filter_map(|i| p.children.get(i).copied());
+            hide.extend(drawn.skip_while(|c| *c != cur).skip(1));
         }
+        let shadows_first = doc.node(parent).is_some_and(|p| crate::draw::shadows_first(doc, p));
         if let Some(pn) = doc.node_mut(parent) {
-            pn.strokes.clear();
+            if !pn.strokes_under_children() {
+                pn.strokes.clear();
+            }
+            let group = matches!(pn.kind, NodeKind::Group);
+            pn.effects.retain(|e| match e.kind {
+                EffectKind::InnerShadow(_) => !group,
+                EffectKind::DropShadow(_) => shadows_first,
+                _ => true,
+            });
         }
         cur = parent;
     }
@@ -282,8 +329,39 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
 /// mode: an export places it over its own drawing of what lies under it. Nothing lies outside
 /// `keep` (page coordinates), when given. `in_mask`: as for [`crate::render_alone`].
 pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>, in_mask: bool) -> Option<Pixmap> {
-    let n = doc.node(id)?;
-    let pad = pad(n, view.scale);
+    let mut tmp = doc.clone();
+    let n = tmp.node_mut(id)?;
+    (n.is_mask, n.blend) = (false, figcraft_color::BlendMode::Normal);
+    over_backdrop(doc, roots, id, view, keep, |under| {
+        let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+        crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(under), in_mask);
+        Some(pix)
+    })
+}
+
+/// The pixels mask `id` masks with in `view`, as on the canvas, reading what lies under it as [`render_with_backdrop`] does.
+pub fn mask_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>) -> Option<Pixmap> {
+    let size = (view.width.clamp(1, 16_384), view.height.clamp(1, 16_384));
+    let xf = view.transform() * crate::parent_transform(doc, id);
+    over_backdrop(doc, roots, id, view, keep, |under| {
+        crate::with_ctx(doc, view, crate::Live::default(), Some(under), true, |ctx| {
+            crate::draw::mask_pixels(ctx, doc.node(id)?, size, xf, crate::layer_depth())
+        })
+    })
+}
+
+/// `draw` node `id` into `view` over what lies under it when `roots` are drawn (see [`render_with_backdrop`]).
+fn over_backdrop(
+    doc: &Document,
+    roots: &[NodeId],
+    id: NodeId,
+    view: &View,
+    keep: Option<Rect>,
+    draw: impl FnOnce(&Under) -> Option<Pixmap>,
+) -> Option<Pixmap> {
+    // The layers in it read what lies under it too.
+    let reading = |i: &NodeId| doc.node(*i).filter(|n| n.visible && has_effects(n)).map(|n| pad(n, view.scale));
+    let pad = doc.subtree(id).iter().filter_map(reading).max().unwrap_or(0);
     let p = f64::from(pad) / view.scale.max(1e-9);
     let around = View {
         origin: (view.origin.0 - p, view.origin.1 - p),
@@ -292,19 +370,18 @@ pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: 
         height: view.height.saturating_add(pad * 2),
     };
     let mut back = render_beneath(doc, roots, id, &around)?;
-    if let Some(k) = keep {
-        let s = view.scale;
-        let (ox, oy) = around.origin;
-        keep_inside(&mut back, Rect::new((k.x0 - ox) * s, (k.y0 - oy) * s, (k.x1 - ox) * s, (k.y1 - oy) * s));
-    }
-    let mut tmp = doc.clone();
-    tmp.node_mut(id)?.is_mask = false;
-    let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
     // The layer's top-left pixel is `pad` pixels into what lies beneath.
-    let at = i32::try_from(pad).ok()?;
-    let under = Under::new(&back, (at, at), None);
-    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), in_mask);
-    Some(pix)
+    let pad = i32::try_from(pad).ok()?;
+    let mut at = (pad, pad);
+    if let Some(k) = keep {
+        // Cut to the pixels whose middle is inside: the render ends there (see [`extend_edges`]).
+        let px = |v: f64, from: f64, len: u32| ((v - from) * view.scale - 0.5).ceil().clamp(0.0, f64::from(len)) as i32;
+        let ((ox, oy), (w, h)) = (around.origin, (back.width(), back.height()));
+        let (x0, y0, x1, y1) = (px(k.x0, ox, w), px(k.y0, oy, h), px(k.x1, ox, w), px(k.y1, oy, h));
+        back = back.clone_rect(tiny_skia::IntRect::from_ltrb(x0, y0, x1, y1)?)?;
+        at = (pad - x0, pad - y0);
+    }
+    draw(&Under::new(&back, at, None))
 }
 
 /// Clear the pixels of `p` outside `r` (pixel coordinates).

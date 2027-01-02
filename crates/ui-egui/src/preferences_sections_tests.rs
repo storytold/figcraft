@@ -14,10 +14,11 @@ const SECTIONS: [&str; 5] = ["General", "Appearance", "Canvas", "Collaboration",
 
 /// Each switch, its section and the preference it sets.
 type Switch = (&'static str, &'static str, fn(&Prefs) -> bool);
-const SWITCHES: [Switch; 17] = [
+const SWITCHES: [Switch; 18] = [
     ("Keep tool selected after use", "General", |p| p.keep_tool),
     ("New shapes use the selected layer's color", "General", |p| p.shape_color_from_selection),
     ("Import SVG assets as groups", "General", |p| p.import_assets_as_groups),
+    ("Scale imported assets to the zoom level", "General", |p| p.import_assets_at_zoom),
     ("Show new masks by default", "General", |p| p.show_new_masks),
     ("Rename duplicated layers", "General", |p| p.rename_duplicates),
     ("Use number keys for opacity", "General", |p| p.number_keys_opacity),

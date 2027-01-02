@@ -111,7 +111,7 @@ fn the_last_overlapping_region_wins() {
 fn curved_edges_count_where_the_curve_runs() {
     let mut n = VectorNetwork {
         vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(120.0, 0.0)],
-        segments: vec![Segment { a: 0, b: 1, ta: (0.0, -80.0), tb: (0.0, -80.0) }, Segment::line(1, 0)],
+        segments: vec![Segment { a: 0, b: 1, ta: (0.0, -80.0), tb: (0.0, -80.0), stroke: None }, Segment::line(1, 0)],
         regions: vec![region(vec![vec![0, 1]], WindingRule::NonZero)],
     };
     // 9. Inside the bulge, above the chord; 10. below the chord; 11. above the curve's top (-60).
@@ -130,7 +130,7 @@ fn curved_edges_count_where_the_curve_runs() {
 fn a_single_curved_segment_loop_encloses_its_area() {
     let n = VectorNetwork {
         vertices: vec![Vertex::new(0.0, 0.0)],
-        segments: vec![Segment { a: 0, b: 0, ta: (100.0, -100.0), tb: (-100.0, -100.0) }],
+        segments: vec![Segment { a: 0, b: 0, ta: (100.0, -100.0), tb: (-100.0, -100.0), stroke: None }],
         regions: vec![region(vec![vec![0]], WindingRule::NonZero)],
     };
     assert_eq!(n.region_at(p(0.0, -40.0)), Some(0));

@@ -19,6 +19,7 @@
 //! context again (a nested call deadlocks; debug builds panic after 10 s): read what they need
 //! first, as everything here does (`a11y_tests` runs every path with the tree on).
 
+use crate::controls::EditorUi as _;
 use craft_ui::runtime::overlay::{self, OpenFilter};
 use egui::accesskit::{self, Role, Toggled};
 use egui::{Context, CornerRadius, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Response, Stroke, StrokeKind, Ui};
@@ -782,19 +783,33 @@ pub(crate) fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
     })
 }
 
-/// A menu opened from the keyboard takes it (its first item); when the keyboard leaves the menu
-/// (Escape, or a pick that closes it), the control that opened it gets it back.
+/// Preferred first item when the popup menu containing `resp` opens from the keyboard.
+pub(crate) fn initial_focus(resp: &Response) {
+    resp.ctx.data_mut(|d| d.insert_temp(resp.layer_id.id.with("a11y_initial_focus"), resp.id));
+}
+
+/// A menu opened from the keyboard takes it (its preferred initial item, else its first item);
+/// when the keyboard leaves the menu (Escape, or a pick that closes it), the control that opened
+/// it gets it back.
 fn popups(app: &mut FigApp, ctx: &Context, focused: Option<Id>, widget: Option<egui::WidgetRect>) {
     let nav = &mut app.ui.nav;
     if let Some((opener, layer)) = nav.opener {
         let in_menu = widget.is_some_and(|w| w.layer_id == layer);
-        if focused.is_none() {
+        let popup_open = egui::Popup::is_id_open(ctx, layer.id);
+        if focused.is_none() || (widget.is_none() && !popup_open) {
+            // While an egui Popup is still open (for example on the first Escape inside a submenu,
+            // before the submenu handler restores focus to its parent row), keep the recorded
+            // opener so the eventual root dismissal still returns focus to the opener button.
+            if popup_open {
+                ctx.request_repaint();
+                return;
+            }
             nav.opener = None;
             if last_widget(ctx, opener).is_some() {
                 ctx.memory_mut(|m| m.request_focus(opener));
                 ctx.request_repaint();
             }
-        } else if !in_menu && first_in(ctx, layer).is_none() {
+        } else if !in_menu && !popup_open && first_in(ctx, layer).is_none() {
             nav.opener = None;
         }
         return;
@@ -814,7 +829,11 @@ fn popups(app: &mut FigApp, ctx: &Context, focused: Option<Id>, widget: Option<e
             LayerId::new(Order::Foreground, id)
         }
     };
-    if let Some(first) = first_in(ctx, layer) {
+    let preferred = ctx
+        .data(|d| d.get_temp::<Id>(layer.id.with("a11y_initial_focus")))
+        .filter(|&id| last_widget(ctx, id).is_some_and(|w| w.layer_id == layer && w.enabled && w.sense.is_focusable()));
+    if let Some(first) = preferred.or_else(|| first_in(ctx, layer)) {
+        ctx.data_mut(|d| d.remove::<Id>(layer.id.with("a11y_initial_focus")));
         ctx.memory_mut(|m| m.request_focus(first));
         nav.opener = Some((f, layer));
         ctx.request_repaint();
@@ -982,6 +1001,14 @@ pub fn heading(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Heading));
 }
 
+/// Give an indeterminate progress indicator the name of its visible status message.
+pub fn progress(resp: &Response, label: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::ProgressIndicator);
+        n.set_busy();
+    });
+}
+
 /// A status shown in place (a badge), with what it means.
 pub fn status(resp: &Response, label: &str, description: &str) {
     node(resp, label, |n| {
@@ -1069,11 +1096,20 @@ pub fn image_at(ui: &Ui, id: Id, rect: Rect, label: &str) {
 
 /// Each image fill that shows in `root` (a presented screen, a board page) as an [`image_at`] node
 /// named by its alt text, where it shows: `to_screen` places a page rectangle, `clip` is what is in
-/// view. Images without alt text are decoration and left out. What doesn't show isn't read:
+/// view. A layer whose shown images have no alt text is, with `layer_names`, one image named as the
+/// Layers panel names the layer (an unnamed one by its kind); without it they are decoration and
+/// left out. What doesn't show isn't read:
 /// hidden or fully transparent layers and what they hold, invisible or fully transparent fills,
 /// masks that only mask (and what they hold), and what clipping frames or `clip` cut away. A text's
 /// fills are what its characters show.
-pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::NodeId, clip: Rect, to_screen: impl Fn(figcraft_geom::Rect) -> Rect) {
+pub fn image_alts(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    root: figcraft_doc::NodeId,
+    clip: Rect,
+    layer_names: bool,
+    to_screen: impl Fn(figcraft_geom::Rect) -> Rect,
+) {
     // Each shown layer's clip on the page (None: nothing clips it), as the prototype hotspots work it out.
     let mut clips: std::collections::HashMap<figcraft_doc::NodeId, Option<figcraft_geom::Rect>> = std::collections::HashMap::new();
     for id in doc.subtree(root) {
@@ -1105,16 +1141,29 @@ pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::Nod
         if lists.is_empty() {
             lists.push(&n.fills);
         }
+        // The first shown image without alt text, and whether any shown image has it.
+        let (mut undescribed, mut described) = (None, false);
         for (j, fills) in lists.into_iter().enumerate() {
             for (k, f) in fills.iter().enumerate() {
                 if let figcraft_color::PaintKind::Image(img) = &f.kind
                     && f.visible
                     && f.opacity > 0.0
-                    && !img.alt.is_empty()
                 {
-                    image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, &img.alt);
+                    if img.alt.is_empty() {
+                        undescribed.get_or_insert((j, k));
+                    } else {
+                        described = true;
+                        image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, &img.alt);
+                    }
                 }
             }
+        }
+        if layer_names
+            && !described
+            && let Some((j, k)) = undescribed
+        {
+            let name = if n.name.is_empty() { tr(n.kind.label()) } else { &n.name };
+            image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, name);
         }
     }
 }
@@ -1307,6 +1356,57 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
     });
 }
 
+/// A slider over `min`..=`max` at `value` advertising AccessKit `SetValue`, `Increment`, and
+/// `Decrement` actions. Returns the new clamped value when an assistive-technology action arrives.
+pub fn slider_actions(resp: &Response, label: &str, value: f64, min: f64, max: f64, step: f64) -> Option<f64> {
+    node(resp, label, |n| {
+        n.set_role(Role::Slider);
+        n.set_min_numeric_value(min);
+        n.set_max_numeric_value(max);
+        n.set_numeric_value(value);
+        n.set_value(crate::widgets::fmt_num_local(value));
+        n.add_action(accesskit::Action::SetValue);
+        n.add_action(accesskit::Action::Increment);
+        n.add_action(accesskit::Action::Decrement);
+    });
+    let target_node = resp.id.accesskit_id();
+    let mut out = None;
+    resp.ctx.input_mut(|i| {
+        i.events.retain(|ev| {
+            let Event::AccessKitActionRequest(req) = ev else {
+                return true;
+            };
+            if req.target_node != target_node {
+                return true;
+            }
+            match req.action {
+                accesskit::Action::SetValue => {
+                    let next = match &req.data {
+                        Some(accesskit::ActionData::NumericValue(v)) => Some(*v),
+                        Some(accesskit::ActionData::Value(s)) => s.trim().parse::<f64>().ok(),
+                        _ => None,
+                    }
+                    .filter(|v| v.is_finite());
+                    if let Some(v) = next {
+                        out = Some(v.clamp(min, max));
+                    }
+                    false
+                }
+                accesskit::Action::Increment => {
+                    out = Some((out.unwrap_or(value) + step).clamp(min, max));
+                    false
+                }
+                accesskit::Action::Decrement => {
+                    out = Some((out.unwrap_or(value) - step).clamp(min, max));
+                    false
+                }
+                _ => true,
+            }
+        });
+    });
+    out
+}
+
 /// A text field showing `value`.
 pub fn text(resp: &Response, label: &str, value: &str) {
     node(resp, label, |n| {
@@ -1439,7 +1539,7 @@ impl Tip for Response {
             button(&self, tip.as_ref());
         }
         self.on_hover_ui(move |ui| {
-            ui.label(tip.as_ref());
+            ui.caption(tip.as_ref());
         })
     }
 }

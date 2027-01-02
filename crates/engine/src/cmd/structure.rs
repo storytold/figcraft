@@ -89,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.split",
             "Split vector",
-            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. A vector that is one such shape with holes becomes the solid shape with each hole inside it as a filled shape on top. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece or a hole. Layers inside instances are left alone",
             true,
             split_vector
         ),
@@ -719,7 +719,7 @@ fn append_flatten_part(
     );
 }
 
-/// Split each targeted vector into one vector layer per island (see `VectorNetwork::islands`). Every
+/// Split each targeted vector into one vector layer per piece ([`split_pieces`]). Every
 /// piece is a copy of the layer (fills, strokes, effects, name, place in the stack) holding its part
 /// of the network, its box fitted to that part, so nothing moves on screen.
 fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
@@ -731,7 +731,7 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         let n = doc.get(id)?.clone();
         let pieces = match &n.kind {
             NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => {
-                in_layer_paint_frame(network, n.width, n.height).islands()
+                split_pieces(&in_layer_paint_frame(network, n.width, n.height), &n.fills)
             }
             _ => Vec::new(),
         };
@@ -785,10 +785,29 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         split_any = true;
     }
     if !split_any {
-        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
+        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces, or one with a hole inside it".into()));
     }
     s.set_selection(out.clone());
     Ok(json!({"ids": out}))
+}
+
+/// The pieces a vector splits into: its islands or, for a single one, the shape and its holes.
+/// `layer_fills` paint the regions without fills of their own.
+fn split_pieces(network: &VectorNetwork, layer_fills: &[Paint]) -> Vec<VectorNetwork> {
+    let islands = network.islands(layer_fills);
+    if islands.len() > 1 { islands } else { network.without_holes(layer_fills) }
+}
+
+/// Turn the loops of two segments round: a region with a paint frame winds them the other way than one without.
+fn turn_loops_of_two_segments(net: &mut VectorNetwork) {
+    let segments: std::collections::BTreeSet<usize> =
+        net.regions.iter().flat_map(|r| &r.loops).filter(|lp| lp.len() == 2).flatten().copied().collect();
+    for i in segments {
+        if let Some(s) = net.segments.get_mut(i) {
+            std::mem::swap(&mut s.a, &mut s.b);
+            std::mem::swap(&mut s.ta, &mut s.tb);
+        }
+    }
 }
 
 /// `network` drawn the same, with every region painted in the frame of its layer's box
@@ -797,7 +816,8 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
 /// any asks for it); they become that one region first, as a region with a frame fills on its own.
 fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> VectorNetwork {
     let mut net = network.clone();
-    if !net.regions.is_empty() && net.regions.iter().all(|r| r.fills.is_none() && r.paint_space.is_none()) {
+    if !net.regions.is_empty() && !net.fills_by_region() {
+        turn_loops_of_two_segments(&mut net);
         let winding = if net.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { WindingRule::EvenOdd } else { WindingRule::NonZero };
         let loops = std::mem::take(&mut net.regions).into_iter().flat_map(|r| r.loops).collect();
         net.regions = vec![Region { loops, winding, ..Default::default() }];
@@ -807,6 +827,118 @@ fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> Vec
         region.paint_space = Some(RegionPaintSpace { width, height, transform });
     }
     net
+}
+
+/// Convert each colour to a region of the same outline. Inherited regions still
+/// use the layer's paints, in their original frame even when the box grows.
+fn stroke_network(doc: &Document, n: &Node) -> Option<(VectorNetwork, Rect)> {
+    use super::lists::{BoundList, list_binding};
+    // The bound stroke becomes a bound fill. Keep its region even when
+    // its current colour is transparent, so the next value can reveal it.
+    let bound =
+        n.bound.keys().any(|key| matches!(list_binding(key), Some((BoundList::Strokes, i, _)) if n.strokes.get(i).is_some_and(|p| p.visible)));
+    if let Some(parts) = figcraft_render::draw::segment_areas_with_bound_paint(n, bound) {
+        let mut net = VectorNetwork::default();
+        for (path, color) in parts {
+            let mut part = VectorNetwork::from_path(&path);
+            for r in &mut part.regions {
+                r.fills = color.map(|c| vec![Paint::solid(c)]);
+                r.paint_space = Some(RegionPaintSpace { width: n.width, height: n.height, transform: Affine::IDENTITY });
+            }
+            append_network(&mut net, part);
+        }
+        let bb = net.bounds()?;
+        net.translate(-bb.x0, -bb.y0);
+        return Some((net, bb));
+    }
+    let (area, rule) = match &n.kind {
+        // Stroked a style at a time in the layout's space and moved down after, as drawn.
+        NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(n).map(|(areas, dy)| {
+            let mut all = BezPath::new();
+            areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
+            all.apply_affine(Affine::translate((0.0, dy)));
+            (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
+        }),
+        _ => figcraft_render::stroke_fill(doc, n),
+    }?;
+    let mut path = (*area).clone();
+    // Inside/outside rings already use even-odd: interpreting their same-direction
+    // contours as non-zero would fill the hole.
+    if rule == figcraft_render::FillRule::Winding
+        && let Ok(u) = figcraft_pathops::simplify(&path)
+    {
+        path = u;
+    }
+    let bb = path.bounding_box();
+    path.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
+    let mut net = VectorNetwork::from_path(&path);
+    for r in &mut net.regions {
+        r.winding = WindingRule::EvenOdd;
+    }
+    Some((net, bb))
+}
+
+/// The new outline owns the painted edges. Only an outline made from
+/// segment strokes needs the group's compositing step below. In particular
+/// an instance keeps its inherited opacity on the original node.
+fn clear_outlined_strokes(fill: &mut Node) -> bool {
+    fill.strokes.clear();
+    let NodeKind::Vector { network } = &mut fill.kind else { return false };
+    if !network.has_segment_strokes() {
+        return false;
+    }
+    fill.styles.stroke = None;
+    for edge in &mut network.segments {
+        edge.stroke = None;
+    }
+    // A live first-paint binding would otherwise recreate the cleared stroke.
+    super::lists::remap_list_bindings(fill, super::lists::BoundList::Strokes, |_| None);
+    true
+}
+
+fn composite_binding(key: &str) -> bool {
+    matches!(key, "opacity" | "visible") || key.starts_with("effects/")
+}
+
+/// Composite a retained fill and its outline once, including where they overlap.
+fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<()> {
+    let f = doc.get_mut(fill)?;
+    let opacity = std::mem::replace(&mut f.opacity, 1.0);
+    let blend = std::mem::replace(&mut f.blend, figcraft_color::BlendMode::PassThrough);
+    let effects = std::mem::take(&mut f.effects);
+    let style = f.styles.effect.take();
+    let visible = std::mem::replace(&mut f.visible, true);
+    let locked = std::mem::take(&mut f.locked);
+    let modes = f.var_modes.clone();
+    let (bindings, keep) = std::mem::take(&mut f.bound).into_iter().partition::<std::collections::BTreeMap<_, _>, _>(|(k, _)| composite_binding(k));
+    f.bound = keep;
+    // The fill is already in group coordinates. Its box can be rotated
+    // and is usually smaller than the box fitted around the outline.
+    let (xf, width, height) = (f.transform, f.width, f.height);
+    let g = doc.get_mut(group)?;
+    (g.opacity, g.blend, g.effects, g.styles.effect, g.visible, g.locked) = (opacity, blend, effects, style, visible, locked);
+    g.var_modes = modes;
+    g.bound.extend(bindings);
+    remap_outline_blur(g, xf, width, height);
+    Ok(())
+}
+
+/// Blur endpoints are fractions of the old box. Map them through the
+/// old layer's transform relative to the new outline or its group.
+fn remap_outline_blur(target: &mut Node, xf: Affine, width: f64, height: f64) {
+    let into_target = |(x, y): (f64, f64)| {
+        let p = xf * figcraft_geom::Point::new(x * width, y * height);
+        (p.x / target.width.max(1e-12), p.y / target.height.max(1e-12))
+    };
+    for effect in &mut target.effects {
+        use figcraft_doc::EffectKind;
+        if let EffectKind::LayerBlur(b) | EffectKind::BackgroundBlur(b) = &mut effect.kind
+            && b.is_progressive()
+        {
+            b.start = into_target(b.start);
+            b.end = into_target(b.end);
+        }
+    }
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
@@ -834,32 +966,7 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let closed = figcraft_doc::geometry::is_closed(&n);
-        let Some((area, rule)) = (match &n.kind {
-            // Stroked a style at a time in the layout's space and moved down after, as drawn.
-            NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(&n).map(|(areas, dy)| {
-                let mut all = BezPath::new();
-                areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
-                all.apply_affine(Affine::translate((0.0, dy)));
-                (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
-            }),
-            _ => figcraft_render::stroke_fill(doc, &n),
-        }) else {
-            continue;
-        };
-        let mut path = (*area).clone();
-        // Simplify non-zero strokes into even-odd contours. Inside/outside rings already use
-        // even-odd: interpreting their same-direction contours as non-zero would fill the hole.
-        if rule == figcraft_render::FillRule::Winding
-            && let Ok(u) = figcraft_pathops::simplify(&path)
-        {
-            path = u;
-        }
-        let bb = path.bounding_box();
-        path.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
-        let mut net = VectorNetwork::from_path(&path);
-        for r in &mut net.regions {
-            r.winding = WindingRule::EvenOdd;
-        }
+        let Some((net, bb)) = stroke_network(doc, &n) else { continue };
         let parent = n.parent.ok_or_else(|| bad("vector.outlineStroke", "page"))?;
         let idx = doc.index_in_parent(i);
         let vid = doc.alloc_id();
@@ -869,24 +976,42 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         v.fills = n.strokes.clone();
         v.strokes.clear();
         v.styles.fill = n.styles.stroke;
+        let segmented = matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes());
+        if segmented {
+            // Regions with their own colour keep it. The rest inherit these
+            // paints, including variables bound to individual gradient stops.
+            use super::lists::{BoundList, list_binding};
+            for (key, var) in &n.bound {
+                if let Some((BoundList::Strokes, index, field)) = list_binding(key) {
+                    v.bound.insert(BoundList::Fills.key(index, field), var.clone());
+                }
+            }
+        }
         let region_fill = matches!(&n.kind, NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.as_ref().is_some_and(|fills| fills.iter().any(|f| f.visible))));
         if (n.fills.iter().any(|f| f.visible) || region_fill) && closed {
             // Keep the fill as its own layer under the outline, grouped.
             doc.insert(v, parent, idx.map(|x| x + 1))?;
             let fill_id = i;
-            {
-                let f = doc.get_mut(fill_id)?;
-                f.strokes.clear();
-            }
+            let segmented = clear_outlined_strokes(doc.get_mut(fill_id)?);
             let r = wrap(s, &json!({"ids": [fill_id, vid], "name": n.name}), "vector.outlineStroke", Wrap::Group)?;
             if let Some(g) = id_of(&r["id"]) {
+                if segmented {
+                    composite_outline(s.doc_mut()?, g, fill_id)?;
+                }
                 out.push(g);
             }
             continue;
         }
         // Standing in for the layer, the outline keeps how it is drawn and placed.
-        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects.clone(), n.styles.effect);
-        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout.clone(), n.visible, n.locked);
+        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects, n.styles.effect);
+        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout, n.visible, n.locked);
+        if segmented {
+            v.var_modes = n.var_modes;
+            v.bound.extend(n.bound.into_iter().filter(|(key, _)| composite_binding(key)));
+            // Both layers have the same parent and rotation. Only their
+            // local origins differ, even for a singular parent transform.
+            remap_outline_blur(&mut v, Affine::translate((-bb.x0, -bb.y0)), n.width, n.height);
+        }
         doc.insert(v, parent, idx.map(|x| x + 1))?;
         doc.remove(i)?;
         out.push(vid);
