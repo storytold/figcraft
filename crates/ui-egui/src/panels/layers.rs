@@ -1462,6 +1462,7 @@ fn drop_grid_layers(
     }
 
     let mut anchor_steps = Vec::new();
+    let mut masked_remaining: Option<Vec<NodeId>> = None;
     if keep_index.is_none() && stored_remaining.iter().any(|&id| doc.node(id).is_some_and(|n| n.is_mask && n.visible)) {
         // Copying panel order into paint order can move a sibling outside its mask run.
         // Retarget conflicting sibling anchors first, then pin moved (and if needed remaining)
@@ -1500,7 +1501,27 @@ fn drop_grid_layers(
             }
             slot = find_slot(&scratch);
         }
-        keep_index = Some(slot.unwrap_or(at));
+        if let Some(si) = slot {
+            keep_index = Some(si);
+        } else {
+            // Non-flow siblings sit at fixed stored indices in `grid_panel_order`. Keep untouched
+            // flow siblings in their stored order (preserving mask runs) while placing non-flow
+            // siblings at their requested `remaining` indices.
+            let mut flow_iter = stored_remaining.iter().copied().filter(|&id| is_flow_child(&scratch, id));
+            let target_remaining: Vec<NodeId> =
+                remaining.iter().map(|&id| if is_flow_child(&scratch, id) { flow_iter.next().unwrap_or(id) } else { id }).collect();
+            let matches_target = |si: usize| {
+                let mut candidate = target_remaining.clone();
+                candidate.splice(si..si, ids.iter().copied());
+                grid_panel_order(&scratch, al, &candidate) == desired
+            };
+            let Some(si) = matches_target(at).then_some(at).or_else(|| (0..=target_remaining.len()).find(|&si| matches_target(si))) else {
+                // Never commit a drop that would land on a different row than indicated.
+                return;
+            };
+            masked_remaining = Some(target_remaining);
+            keep_index = Some(si);
+        }
     }
     if !clear_ids.is_empty() {
         anchor_steps.push(json!({"command": "node.set", "params": {"ids": clear_ids, "props": {"gridColumn": null, "gridRow": null}}}));
@@ -1508,7 +1529,23 @@ fn drop_grid_layers(
 
     let mut steps = Vec::new();
     let (reparent_index, final_stored) = if let Some(si) = keep_index {
-        let mut s = stored_remaining;
+        let base_remaining = if let Some(target_remaining) = masked_remaining {
+            if stored_remaining != target_remaining {
+                let mut sim = parent.children.clone();
+                for (i, &cid) in target_remaining.iter().enumerate() {
+                    if sim.get(i) != Some(&cid) {
+                        sim.retain(|&c| c != cid);
+                        let pos = i.min(sim.len());
+                        sim.insert(pos, cid);
+                        steps.push(json!({"command": "node.reorder", "params": {"id": cid, "index": i}}));
+                    }
+                }
+            }
+            target_remaining
+        } else {
+            stored_remaining
+        };
+        let mut s = base_remaining;
         s.splice(si..si, ids.iter().copied());
         (Some(si), s)
     } else {

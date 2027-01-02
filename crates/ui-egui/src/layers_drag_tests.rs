@@ -997,6 +997,53 @@ fn dropping_into_grid_preserves_untouched_sibling_order_and_mask_runs() {
         assert_eq!(u.app.session.doc().unwrap(), &before);
     }
 
+    // 0c. Same-grid move past a hidden sibling: stored [M, A, H, B] (automatic visible mask M,
+    // A anchored at col 0 row 1, hidden H, automatic B -> panel [M, B, H, A]). Dragging B below H
+    // requests [M, H, B, A] and must land there while keeping A, H, and B inside M's mask run.
+    {
+        let mut s = Session::new();
+        let grid = id(s
+            .execute(
+                "node.create",
+                &json!({"type": "frame", "name": "GridSameMoveMask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+            )
+            .unwrap());
+        let m = rect(&mut s, Some(grid), "M", 0, json!({"isMask": true}));
+        let a = rect(&mut s, Some(grid), "A", 80, json!({"gridColumn": 0, "gridRow": 1}));
+        let h = rect(&mut s, Some(grid), "H", 160, json!({"visible": false}));
+        let b = rect(&mut s, Some(grid), "B", 240, json!({}));
+        s.execute("select.none", &json!({})).unwrap();
+
+        let mut u = Ui::new(s);
+        u.app.ui.expanded.insert(grid);
+        u.frame(vec![]);
+        assert_eq!(u.app.session.doc().unwrap().node(grid).unwrap().children, vec![m, a, h, b]);
+        assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, b, h, a]);
+
+        let before = u.app.session.doc().unwrap().clone();
+        let undo_before = u.app.session.undo_depth().0;
+        let (b_pos, below_h) = (u.row_at(b), u.row_at(h) + vec2(0.0, 6.0));
+        u.drag_to(b_pos, below_h);
+        u.button(below_h, false);
+        assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+        assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, h, b, a]);
+        assert_eq!(grid_reading_cells(&u, grid), vec![(m, 0, 0), (b, 0, 1), (a, 1, 0)]);
+        let doc = u.app.session.doc().unwrap();
+        let frame = doc.node(grid).unwrap();
+        assert!(
+            doc.paint_runs(frame).into_iter().any(|run| {
+                let slice = &frame.children[run];
+                slice.first() == Some(&m) && slice.contains(&a) && slice.contains(&h) && slice.contains(&b)
+            }),
+            "A, H, and B must remain inside M's mask run: {:?}",
+            frame.children
+        );
+
+        u.app.run("edit.undo", json!({}));
+        u.frame(vec![]);
+        assert_eq!(u.app.session.doc().unwrap(), &before);
+    }
+
     // 1. Append unrelated D below C: untouched [A, B, C] stays in stored order so A still masks B.
     let undo_before = u.app.session.undo_depth().0;
     let (d_pos, below_c) = (u.row_at(d), u.row_at(c) + vec2(0.0, 6.0));
