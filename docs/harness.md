@@ -227,7 +227,9 @@ offers a few example requests, or the connection choices when nothing is connect
   most, sent as PNG, six per request at most. API-key models get them as image blocks (a model
   whose *reads images* is off is told they were left out); Claude Code reads them from a
   `stream-json` message on its input; Codex and OpenCode get files (`--image`, `--file`) written
-  under `agent-chats/cli/attachments/`.
+  under `agent-chats/cli/attachments/`. Each image in the composer shows its name and size before
+  conversion. Hover to read a long name in full. Tab to the remove button and press Enter to
+  leave the image out of the request.
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
   *Try again* on a failed turn. A request typed while the agent works is queued above the composer
   (removable) and sent when the turn ends; a failed turn holds the queue. A request queued in
