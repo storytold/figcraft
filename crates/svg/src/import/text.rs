@@ -312,16 +312,49 @@ fn align(a: TextAnchor) -> TextAlignH {
     }
 }
 
+/// For a plain, uniform horizontal chunk, its central anchor is halfway between
+/// the font's ascent and descent edges, not the centre of the glyph ink.
+fn central_baseline_offset(t: &usvg::Text, block: &[Line], lay: &figcraft_text::TextLayout) -> Option<f64> {
+    let [line] = block else { return None };
+    let [(_, _, span, _)] = line.spans.as_slice() else { return None };
+    if t.chunks().len() != 1
+        || t.writing_mode() != usvg::WritingMode::LeftToRight
+        || span.dominant_baseline() != usvg::DominantBaseline::Central
+        || !matches!(span.alignment_baseline(), usvg::AlignmentBaseline::Auto | usvg::AlignmentBaseline::Baseline)
+        || span.baseline_shift().iter().any(|shift| *shift != usvg::BaselineShift::Baseline)
+        || span.small_caps()
+        || t.dx().iter().skip(1).any(|&delta| delta != 0.0)
+        || t.dy().iter().skip(1).any(|&delta| delta != 0.0)
+        || span.text_length().is_some()
+        || lay.truncated
+        || lay.lines.len() != 1
+    {
+        return None;
+    }
+    // Use the face actually laid out, rather than usvg's stand-in or a guessed font size.
+    let glyph = lay.glyphs.first()?;
+    if lay.glyphs.iter().any(|g| g.rtl || !Arc::ptr_eq(&g.face, &glyph.face) || g.size != glyph.size) {
+        return None;
+    }
+    let face = &glyph.face;
+    if !face.upem.is_finite() || face.upem <= 0.0 {
+        return None;
+    }
+    let offset = (face.ascent - face.descent) * 0.5 * glyph.size / face.upem;
+    offset.is_finite().then_some(offset)
+}
+
 /// The text layer for `block` (lines sharing an anchor, x and pitch).
 fn layer(cx: &mut Ctx, t: &usvg::Text, block: &[Line], m: Affine, s: f64, world: Affine, parent: NodeId) {
     let Some(first) = block.first() else { return };
     let mut td = text_data(block, s);
     td.align_h = align(first.anchor);
-    // Placed by its layout (runs included): the anchor on x, the first baseline on y.
+    // Preserve the horizontal anchor and the supported vertical alignment point.
     let lay = figcraft_text::layout(&td, None, None);
     let (w, h) = (lay.width.ceil().max(1.0), lay.height.max(1.0));
     let baseline = lay.lines.first().map_or(0.0, |l| l.baseline);
-    let transform = m * Affine::translate((s * first.x - anchor_k(first.anchor) * w, s * first.y - baseline));
+    let vertical_offset = central_baseline_offset(t, block, &lay).unwrap_or(0.0);
+    let transform = m * Affine::translate((s * first.x - anchor_k(first.anchor) * w, s * first.y - baseline + vertical_offset));
     add_layer(cx, TextLayer { source: t, block, data: td, transform, size: (w, h), world, scale: s, parent });
 }
 
