@@ -1695,7 +1695,7 @@ fn publish_to_server_replay_stamps_tokens_from_uploaded_archive() {
 
 #[test]
 fn publish_to_server_rejects_nonzero_expected_base_version_before_upload() {
-    use crate::live::{Event as LiveEvent, HostOptions, LiveLink, NetRequest, Presence, SessionInfo};
+    use crate::live::{Event as LiveEvent, HostOptions, LiveLink, NetRequest, Presence, PublishOptions, Published, SessionInfo};
     use figcraft_collab::message::ClientMsg;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1713,6 +1713,10 @@ fn publish_to_server_rejects_nonzero_expected_base_version_before_upload() {
         fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
             Vec::new()
         }
+        fn upload(&mut self, _: PublishOptions) -> std::result::Result<Published, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("upload reached".into())
+        }
         fn background(&mut self, _: u64, req: NetRequest) -> bool {
             if matches!(req, NetRequest::Upload(_)) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -1725,12 +1729,29 @@ fn publish_to_server_rejects_nonzero_expected_base_version_before_upload() {
     let mut s = Session::new();
     s.live.install(Box::new(CountUploads(uploads.clone())));
     ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}));
+
+    // Nonzero expectedBaseVersion is rejected before issuing any Upload request (sync and background).
     let err = s
         .execute("library.publishToServer", &json!({"server": "http://127.0.0.1:47900", "key": "secret", "expectedBaseVersion": 1}))
         .unwrap_err()
         .to_string();
     assert!(err.contains("expectedBaseVersion"), "{err}");
     assert_eq!(uploads.load(Ordering::SeqCst), 0, "must not upload a server file on incompatible base version");
+
+    let bg_err = s
+        .start_background("library.publishToServer", json!({"server": "http://127.0.0.1:47900", "key": "secret", "expectedBaseVersion": 1}))
+        .unwrap_err()
+        .to_string();
+    assert!(bg_err.contains("expectedBaseVersion"), "{bg_err}");
+    assert_eq!(uploads.load(Ordering::SeqCst), 0, "background path must not upload on incompatible base version");
+
+    // Control: expectedBaseVersion == 0 reaches LiveLink::upload() and increments the counter.
+    let ctrl_err = s
+        .execute("library.publishToServer", &json!({"server": "http://127.0.0.1:47900", "key": "secret", "expectedBaseVersion": 0}))
+        .unwrap_err()
+        .to_string();
+    assert!(ctrl_err.contains("upload reached"), "{ctrl_err}");
+    assert_eq!(uploads.load(Ordering::SeqCst), 1, "zero-version control must reach upload()");
 }
 
 #[test]
