@@ -492,6 +492,11 @@ fn paints_a_box(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Ellipse { .. } | NodeKind::Rectangle | NodeKind::Group) || n.kind.is_frame_like()
 }
 
+/// Whether an ellipse's box is square and stays so in its layout, so a circle fills it.
+fn is_circle(n: &Node) -> bool {
+    (n.width - n.height).abs() < 0.01 && n.child_layout.sizing_h != Sizing::Fill && n.child_layout.sizing_v != Sizing::Fill
+}
+
 /// A gradient's sorted stops as (position, colour), the paint's opacity folded into each colour.
 /// A lone stop is written twice (at 1 as well), since Android and Flutter need two colours.
 fn gradient_stops(g: &Gradient, opacity: f32) -> Vec<(f64, Color)> {
@@ -1229,7 +1234,7 @@ mod tests {
         assert!(dart.contains("child: Row(\n"), "{dart}");
         assert!(dart.contains("      Text(\n        \"Say \\\"hi\\\" \\$5\\nnow\",\n"), "escaped: {dart}");
         assert!(dart.contains("fontWeight: FontWeight.w400,"), "{dart}");
-        assert!(dart.contains("shape: BoxShape.circle"), "{dart}");
+        assert!(dart.contains("shape: OvalBorder()"), "{dart}");
         assert!(dart.ends_with(')'), "a bare expression, like the other native targets: {dart}");
         // Through the command: `dart` names the same language, and rem is for the web only.
         let v = s.execute("inspect.code", &json!({"id": f, "language": "flutter"})).unwrap();
@@ -1703,6 +1708,69 @@ mod tests {
             "Column()\n    .backgroundColor('#FFFFFF')\n    .borderRadius(8)\n    .width(200)\n    .height(100)\n"
         );
         assert_eq!(code_for(doc, e, CodeLang::ArkUi), "Ellipse({ width: 200, height: 100 })\n    .fill('#FFFFFF')\n");
+    }
+
+    /// A radius of half the shorter side makes a pill, and a circle fits the shorter side: neither
+    /// is the ellipse of a box whose sides differ.
+    #[test]
+    fn an_ellipse_wider_than_tall_is_no_pill_or_circle_in_code() {
+        let mut s = Session::new();
+        let oval = fill_layer(&mut s, "ellipse", 100.0, vec![figcraft_color::Paint::solid(Color::WHITE)]);
+        let circle = fill_layer(&mut s, "ellipse", 200.0, vec![figcraft_color::Paint::solid(Color::WHITE)]);
+        let doc = s.doc().unwrap();
+        for (lang, round, elliptical) in [
+            (CodeLang::Tailwind, "rounded-full", "rounded-[50%]"),
+            (CodeLang::Compose, "CircleShape", "addOval("),
+            (CodeLang::Flutter, "BoxShape.circle", "OvalBorder("),
+        ] {
+            let code = code_for(doc, oval, lang);
+            assert!(!code.contains(round) && code.contains(elliptical), "{code}");
+        }
+        assert!(code_for(doc, circle, CodeLang::Compose).contains("CircleShape"));
+    }
+
+    /// The row sets the width of an ellipse that fills it: its shape follows that box, not the
+    /// design's size, and keeps its stroke.
+    #[test]
+    fn an_ellipse_that_fills_a_row_stays_an_ellipse_in_code() {
+        let mut s = Session::new();
+        let row = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 100})).unwrap()["id"]).unwrap();
+        let kids = [(200, 100), (100, 100)].map(|(width, height)| {
+            let at = json!({"x": 0, "y": 0, "width": width, "height": height, "parent": row});
+            id_of(&s.execute("shape.ellipse", &at).unwrap()["id"]).unwrap()
+        });
+        s.execute("node.set", &json!({"id": row, "props": {"layoutMode": "HORIZONTAL"}})).unwrap();
+        for id in kids {
+            let props = json!({"layoutSizingHorizontal": "FILL", "fills": ["#FFFFFF"], "strokes": ["#000000"], "strokeWeight": 3});
+            s.execute("node.set", &json!({"id": id, "props": props})).unwrap();
+        }
+        let code = code_for(s.doc().unwrap(), row, CodeLang::Flutter);
+        assert_eq!(code.matches("Expanded(").count(), 2, "{code}");
+        assert_eq!(code.matches("shape: OvalBorder(side: BorderSide(color: Color(0xFF000000), width: 3))").count(), 2, "{code}");
+        assert!(!code.contains("Radius") && !code.contains("BoxShape") && !code.contains("border: "), "{code}");
+        let compose = code_for(s.doc().unwrap(), row, CodeLang::Compose);
+        assert!(compose.contains("addOval(") && !compose.contains("CircleShape"), "{compose}");
+    }
+
+    /// An `OvalBorder` with a side clips its decoration's image to the line's inner edge, so a photo
+    /// under a see-through line is painted by a borderless oval of its own.
+    #[test]
+    fn an_ellipse_keeps_its_photo_under_a_see_through_stroke() {
+        let mut s = Session::new();
+        let (id, _) = photo_under_overlay(&mut s, "ellipse", figcraft_color::ImageScaleMode::Fill);
+        for opacity in [0.5, 1.0] {
+            let n = s.doc_mut().unwrap().node_mut(id).unwrap();
+            n.fills.truncate(2);
+            let mut line = figcraft_color::Paint::solid(Color::BLACK);
+            line.opacity = opacity;
+            n.strokes = vec![line];
+            n.stroke.weight = 8.0;
+            let code = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
+            let (photo, line) = (at(&code, "DecorationImage("), at(&code, "OvalBorder(side: "));
+            let between = &code[photo..line];
+            assert_eq!(between.contains("ShapeDecoration("), opacity < 1.0, "{code}");
+            assert_eq!(code.matches("OvalBorder(side: ").count(), 1, "{code}");
+        }
     }
 
     #[test]
