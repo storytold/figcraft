@@ -9,7 +9,8 @@
 //!   as a boolean group draws its result.
 //!
 //! Every sweep is capped ([`MAX_SEGMENTS`], [`MAX_CROSSINGS`], and [`MAX_FOLD_SEGMENTS`] over a
-//! fold): past the caps an operation is refused with [`PathOpsError::TooComplex`].
+//! fold; [`faces`] also caps the work of extracting faces, coverages × segments at 200 million):
+//! past the caps an operation is refused with [`PathOpsError::TooComplex`].
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod brush;
@@ -63,8 +64,9 @@ pub use round::round_corners;
 pub enum PathOpsError {
     /// The inputs contain NaN or infinite coordinates.
     BadInput,
-    /// The inputs are past [`MAX_SEGMENTS`] or [`MAX_CROSSINGS`]: the operation is refused rather
-    /// than run for unbounded time and memory.
+    /// The inputs are past [`MAX_SEGMENTS`] or [`MAX_CROSSINGS`], or [`faces`] would spend more
+    /// than 200 million segment visits (coverages × stored segments) extracting faces: the
+    /// operation is refused rather than run for unbounded time and memory.
     TooComplex,
 }
 
