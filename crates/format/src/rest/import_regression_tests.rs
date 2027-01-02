@@ -155,3 +155,17 @@ fn junk_board_fields_are_ignored_with_a_warning() {
     assert!(named(&doc, "Rect").board.is_none());
     assert!(warnings.iter().any(|w| w.contains("unknown board item on Rect was ignored")), "{warnings:?}");
 }
+
+#[test]
+fn a_group_with_zero_horizontal_scale_keeps_its_imported_bounds() {
+    let group = json!({"id": "1:1", "name": "Group", "type": "GROUP", "size": {"x": 8, "y": 6},
+    "relativeTransform": [[0, 0, 0], [0, 1, 0]], "children": [
+        {"id": "1:2", "name": "Child", "type": "RECTANGLE", "relativeTransform": at(2.0, 1.0), "size": {"x": 4, "y": 3}}
+    ]});
+    let (doc, warnings) = import(&file(json!([group])), &no_images).unwrap();
+    let group = named(&doc, "Group");
+    let child = named(&doc, "Child");
+    assert!(warnings.iter().any(|w| w.contains("kept its imported bounds")), "{warnings:?}");
+    assert_eq!((group.width, group.height), (8.0, 6.0));
+    assert_eq!((child.parent, child.width, child.height), (Some(group.id), 4.0, 3.0));
+}

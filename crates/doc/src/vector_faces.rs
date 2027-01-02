@@ -72,6 +72,7 @@ impl VectorNetwork {
             })
             .filter(|(_, loops, _, _)| !loops.is_empty())
             .collect();
+        let points = self.component_points(&cycles);
         let mut faces = Vec::new();
         for c in cycles.iter().filter(|c| c.area > AREA_EPS) {
             let loops = self.split_loops(&c.half_edges);
@@ -83,13 +84,11 @@ impl VectorNetwork {
             let inside: Vec<&(usize, Vec<Vec<usize>>, BezPath, f64)> = boundaries
                 .iter()
                 .filter(|(comp, ..)| *comp != c.component)
-                .filter(|(comp, ..)| self.component_point(&cycles, *comp).is_some_and(|p| outer.winding(p) % 2 != 0))
+                .filter(|(comp, ..)| points.get(comp).is_some_and(|p| outer.winding(*p) % 2 != 0))
                 .collect();
             let mut face = Face { loops, area: c.area, path: outer };
             for (comp, hl, hp, ha) in &inside {
-                let nested = inside
-                    .iter()
-                    .any(|(other, _, op, _)| other != comp && self.component_point(&cycles, *comp).is_some_and(|p| op.winding(p) % 2 != 0));
+                let nested = inside.iter().any(|(other, _, op, _)| other != comp && points.get(comp).is_some_and(|p| op.winding(*p) % 2 != 0));
                 if nested {
                     continue;
                 }
@@ -368,12 +367,21 @@ impl VectorNetwork {
         (0..nv).map(|v| find(&mut parent, v)).collect()
     }
 
-    /// A vertex of piece `comp` (for nesting tests).
-    fn component_point(&self, cycles: &[Cycle], comp: usize) -> Option<Point> {
-        let c = cycles.iter().find(|c| c.component == comp)?;
-        let (i, fwd) = c.half_edges.first().copied()?;
-        let s = self.segments.get(i)?;
-        self.vertices.get(if fwd { s.a } else { s.b }).map(|v| v.point())
+    /// A vertex of each piece (for nesting tests), found once for all of them: the first cycle of
+    /// a piece names it.
+    fn component_points(&self, cycles: &[Cycle]) -> std::collections::BTreeMap<usize, Point> {
+        let mut out = std::collections::BTreeMap::new();
+        for c in cycles {
+            if out.contains_key(&c.component) {
+                continue;
+            }
+            let Some(&(i, fwd)) = c.half_edges.first() else { continue };
+            let point = self.segments.get(i).and_then(|s| self.vertices.get(if fwd { s.a } else { s.b })).map(|v| v.point());
+            if let Some(p) = point {
+                out.insert(c.component, p);
+            }
+        }
+        out
     }
 }
 
