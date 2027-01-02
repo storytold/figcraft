@@ -496,6 +496,7 @@ fn calculation_aliases() -> Document {
         alias("indirect", "mid"),
         theme("mixed", Alias("plain".into()), Alias("calc".into())),
         var("copy", "copy", "c-copy", VariableType::Number, &[("m-copy", Alias("direct".into()))]),
+        var("copy_mixed", "copy_mixed", "c-copy", VariableType::Number, &[("m-copy", Alias("mixed".into()))]),
     ]);
     doc
 }
@@ -565,11 +566,81 @@ fn variable_aliases_to_flattened_or_omitted_calculations_keep_source_modes_in_fi
         assert_eq!(entries[0]["modeID"], *dark);
         assert_eq!(entries[0]["variableData"]["value"]["floatValue"], 24.0);
     }
-    // Plain alias in Light mode of mixed still survives even when Dark's target is unreferenceable.
+    // Plain alias in Light mode of mixed still survives even when Dark's target is unreferenceable,
+    // and Consumer.copy_mixed stays an alias to mixed so switching Theme to Dark reads 24.
     let mixed = named(&nodes, "mixed")["variableDataValues"]["entries"].as_array().unwrap();
     assert_eq!(mixed.len(), 2);
     assert_eq!(mixed[0]["variableData"]["value"]["alias"]["guid"], named(&nodes, "plain")["guid"]);
     assert_eq!(mixed[1]["variableData"]["value"]["floatValue"], 24.0);
+    let copy_mixed = named(&nodes, "copy_mixed")["variableDataValues"]["entries"].as_array().unwrap();
+    assert_eq!(copy_mixed.len(), 1);
+    assert_eq!(copy_mixed[0]["variableData"]["value"]["alias"]["guid"], named(&nodes, "mixed")["guid"]);
+}
+
+#[test]
+fn variable_exports_preserve_multimode_alias_chains_and_flatten_partial_non_calc_chains() {
+    use VariableValue::{Alias, Number};
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    // 1. Multi-mode target chain: A.calc = 14/24, B.mid = (Light: Alias(A.calc), Dark: 99),
+    //    A.copy = (Light: Alias(B.mid), Dark: Alias(B.mid)). Export keeps both aliases intact.
+    let mut doc = themed();
+    doc.variables.collections.push(Collection {
+        id: "c-b".into(),
+        name: "B".into(),
+        modes: vec![Mode { id: "m-b-light".into(), name: "Light".into() }, Mode { id: "m-b-dark".into(), name: "Dark".into() }],
+        extends: None,
+    });
+    let calc = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "base".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let theme = |id, light, dark| var(id, id, "c-theme", VariableType::Number, &[("m-light", light), ("m-dark", dark)]);
+    doc.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        theme("a_calc", calc.clone(), calc),
+        var("b_mid", "b_mid", "c-b", VariableType::Number, &[("m-b-light", Alias("a_calc".into())), ("m-b-dark", Number(99.0))]),
+        theme("a_copy", Alias("b_mid".into()), Alias("b_mid".into())),
+    ]);
+    let vars = &doc.variables;
+    let colls = [vars.collection("Theme").unwrap(), vars.collection("B").unwrap()];
+    let rest = crate::rest::export_variables(vars, &colls);
+    assert_eq!(rest["meta"]["variables"]["a_calc"]["valuesByMode"], json!({"m-light": 14.0, "m-dark": 24.0}));
+    assert_eq!(
+        rest["meta"]["variables"]["b_mid"]["valuesByMode"],
+        json!({"m-b-light": {"type": "VARIABLE_ALIAS", "id": "a_calc"}, "m-b-dark": 99.0})
+    );
+    assert_eq!(
+        rest["meta"]["variables"]["a_copy"]["valuesByMode"],
+        json!({"m-light": {"type": "VARIABLE_ALIAS", "id": "b_mid"}, "m-dark": {"type": "VARIABLE_ALIAS", "id": "b_mid"}})
+    );
+    let nodes = written(&doc);
+    let a_copy = named(&nodes, "a_copy")["variableDataValues"]["entries"].as_array().unwrap();
+    let b_mid_guid = &named(&nodes, "b_mid")["guid"];
+    assert_eq!(a_copy[0]["variableData"]["value"]["alias"]["guid"], *b_mid_guid);
+    assert_eq!(a_copy[1]["variableData"]["value"]["alias"]["guid"], *b_mid_guid);
+
+    // 2. Inverse partial export without calculations: B.pass -> A.base (B excluded),
+    //    C.mid -> B.pass (included), A.result -> C.mid (included) must keep Light=10, Dark=20.
+    let mut partial = themed();
+    partial.variables.collections.push(Collection {
+        id: "c-mid".into(),
+        name: "Mid".into(),
+        modes: vec![Mode { id: "m-mid".into(), name: "Default".into() }],
+        extends: None,
+    });
+    partial.variables.variables.extend([
+        theme("base", Number(10.0), Number(20.0)),
+        var("pass", "pass", "c-space", VariableType::Number, &[("m-only", Alias("base".into()))]),
+        var("mid", "mid", "c-mid", VariableType::Number, &[("m-mid", Alias("pass".into()))]),
+        theme("result", Alias("mid".into()), Alias("mid".into())),
+    ]);
+    let pv = &partial.variables;
+    let partial_colls = [pv.collection("Theme").unwrap(), pv.collection("Mid").unwrap()];
+    let rest_p = crate::rest::export_variables(pv, &partial_colls);
+    assert_eq!(rest_p["meta"]["variables"]["mid"]["valuesByMode"], json!({"m-mid": 10.0}));
+    assert_eq!(rest_p["meta"]["variables"]["result"]["valuesByMode"], json!({"m-light": 10.0, "m-dark": 20.0}));
 }
 
 /// A style of each kind linked from a layer, and one that nothing uses.

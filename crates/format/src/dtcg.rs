@@ -37,8 +37,8 @@ pub fn export(
     mode: Option<&str>,
     unitless: &dyn Fn(&Variable) -> bool,
 ) -> (Value, Vec<String>) {
-    let flattener = vars.flattener();
     let exported: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
+    let flattener = vars.flattener_for(&exported);
     let mut root = Map::new();
     let mut warnings = Vec::new();
     for c in colls {
@@ -59,7 +59,7 @@ pub fn export(
             let mut value_in = |m: &Mode| -> Option<Value> {
                 let raw_val = v.value_or_first(&m.id)?;
                 // A reference out of the file's tokens would dangle: it is written as what it shows.
-                let flat = flattener.value_exported(v, &m.id, raw_val, &exported)?;
+                let flat = flattener.value(v, &m.id, raw_val)?;
                 let modes = BTreeMap::from([(c.id.clone(), m.id.clone())]);
                 if matches!(flat, VariableValue::Number(_)) && vars.reaches_calc(raw_val, &modes).1 {
                     flattened_calc = true;

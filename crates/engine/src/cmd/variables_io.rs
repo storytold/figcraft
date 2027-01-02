@@ -83,7 +83,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // unresolved values or flatten number calculations quietly unless we warn here.
     if !matches!(format.as_str(), "dtcg" | "uno") {
         let exported_colls: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
-        let flattener = doc.variables.flattener();
+        let flattener = doc.variables.flattener_for(&exported_colls);
         for c in &colls {
             for v in doc.variables.variables.iter().filter(|v| v.collection == c.id && v.kind != figcraft_doc::VariableType::Easing) {
                 let mut unresolved = false;
@@ -96,7 +96,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                         continue;
                     }
                     let resolved = match format.as_str() {
-                        "json" | "css" | "tailwind" => flattener.value_exported(v, &m.id, val, &exported_colls),
+                        "json" | "css" | "tailwind" => flattener.value(v, &m.id, val),
                         "dart" => doc.variables.resolve(&v.id, &modes),
                         _ => None,
                     };
@@ -243,8 +243,8 @@ fn css_safe(text: &str) -> String {
 /// aliases are `var(--name)` and colour calculations resolve to their colour in the mode.
 fn css(doc: &Document, colls: &[&Collection], tailwind: bool) -> String {
     let vars = &doc.variables;
-    let flattener = vars.flattener();
     let exported_colls: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
+    let flattener = vars.flattener_for(&exported_colls);
     // Tailwind theme names, unique per file and the same ones page code reads.
     let theme = crate::tailwind::Theme::new(doc);
     // CSS names, unique per file and the same ones generated code reads.
@@ -270,7 +270,7 @@ fn css(doc: &Document, colls: &[&Collection], tailwind: bool) -> String {
                 // or relative-colour output), and so is an alias to one some mode leaves out or to
                 // a variable outside the exported collections: `var()` of a property no block
                 // defines would invalidate whatever reads it.
-                let flat = v.values.get(&m.id).and_then(|x| flattener.value_exported(v, &m.id, x, &exported_colls));
+                let flat = v.values.get(&m.id).and_then(|x| flattener.value(v, &m.id, x));
                 let value = match flat.as_ref() {
                     Some(VariableValue::Color(col)) => col.to_css(),
                     Some(VariableValue::Number(x)) if roles.role(v) == crate::token_roles::NumberRole::Unitless => trim_num(*x),

@@ -87,12 +87,12 @@ pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
                    "hiddenFromPublishing": false, "variableIds": var_ids}),
         );
     }
-    let flattener = vars.flattener();
+    let flattener = vars.flattener_for(&ids);
     let mut out = Map::new();
     for v in members {
         let mut values = Map::new();
         for (mode, val) in &v.values {
-            let Some(val) = flattener.value_exported(v, mode, val, &ids) else { continue };
+            let Some(val) = flattener.value(v, mode, val) else { continue };
             values.insert(mode.clone(), raw(&val));
         }
         let kind = match v.kind {

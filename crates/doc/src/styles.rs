@@ -574,38 +574,14 @@ impl Variables {
     /// Values as an export without calculations writes them, references included: see
     /// [`Flattener::value`].
     pub fn flattener(&self) -> Flattener<'_> {
-        let mut out = BTreeSet::new();
-        for var in &self.variables {
-            let Some(coll) = self.collection_by_id(&var.collection) else { continue };
-            if coll.modes.iter().any(|m| {
-                var.value_or_first(&m.id).is_some_and(|v| {
-                    v.type_of().is_none() && {
-                        let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
-                        self.reaches_calc(v, &modes).0 && self.resolve(&var.id, &modes).is_none()
-                    }
-                })
-            }) {
-                out.insert(var.id.as_str());
-            }
-        }
-        // Then every alias that leads to one, back along alias chains.
-        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for var in &self.variables {
-            for value in var.values.values() {
-                if let VariableValue::Alias(target) = value {
-                    readers.entry(target.as_str()).or_default().push(var.id.as_str());
-                }
-            }
-        }
-        let mut stack: Vec<&str> = out.iter().copied().collect();
-        while let Some(id) = stack.pop() {
-            for reader in readers.get(id).into_iter().flatten() {
-                if out.insert(reader) {
-                    stack.push(reader);
-                }
-            }
-        }
-        Flattener { vars: self, unreferenceable: out }
+        Flattener::new(self, None)
+    }
+
+    /// Like [`Self::flattener`], for an export that only includes `exported` collection ids:
+    /// aliases pointing outside `exported` (and aliases whose target chain changes value in the
+    /// partial export) are flattened to their resolved value per mode.
+    pub fn flattener_for(&self, exported: &BTreeSet<&str>) -> Flattener<'_> {
+        Flattener::new(self, Some(exported))
     }
 
     /// The stored value of `id` in its collection's current mode (the mode chosen when it has a
@@ -707,60 +683,118 @@ impl Variables {
 /// Values as an export that leaves out what resolves to nothing writes them ([`Variables::flattener`]).
 pub struct Flattener<'v> {
     vars: &'v Variables,
-    /// Calculations that resolve to nothing in some mode of their collection, and every alias
-    /// that leads to one.
-    unreferenceable: BTreeSet<&'v str>,
+    /// Fixed-point exported variable graph: calculations are flattened (or omitted when unresolved),
+    /// out-of-scope aliases are flattened, and any remaining alias whose target dropped a mode or
+    /// would resolve differently in the exported graph is flattened to the original per-mode value.
+    exported: Variables,
 }
 
-impl Flattener<'_> {
-    /// Whether `var`'s cross-collection alias to `target` reaches a calculation whose evaluated
-    /// result in a non-default mode of `var`'s collection differs from `target`'s own default
-    /// export value. Only those matching alias values flatten, so upstream aliases to `var` and
-    /// unrelated plain aliases in other modes of `var` stay intact.
-    fn loses_source_mode(&self, var: &Variable, target: &str) -> bool {
-        let Some(coll) = self.vars.collection_by_id(&var.collection) else { return false };
-        if self.vars.get_by_id(target).is_none_or(|t| t.collection == var.collection) {
-            return false;
+impl<'v> Flattener<'v> {
+    fn new(vars: &'v Variables, scope: Option<&BTreeSet<&str>>) -> Self {
+        let in_scope = |coll: &str| scope.is_none_or(|cols| cols.contains(coll));
+        let collections: Vec<Collection> = vars.collections.iter().filter(|c| in_scope(&c.id)).cloned().collect();
+        let mut exported_vars = Vec::new();
+        let mut dropped_modes: BTreeSet<String> = BTreeSet::new();
+
+        for orig in vars.variables.iter().filter(|v| in_scope(&v.collection)) {
+            let Some(coll) = vars.collection_by_id(&orig.collection) else { continue };
+            let mut ev = orig.clone();
+            ev.values.clear();
+            for m in &coll.modes {
+                let Some(raw) = orig.value_or_first(&m.id) else { continue };
+                let out = match raw {
+                    VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
+                        vars.flattened(orig, &m.id, raw)
+                    }
+                    VariableValue::Alias(target) if scope.is_some() && vars.get_by_id(target).is_none_or(|t| !in_scope(&t.collection)) => {
+                        vars.resolve(&orig.id, &BTreeMap::from([(orig.collection.clone(), m.id.clone())]))
+                    }
+                    other => Some(other.clone()),
+                };
+                match out {
+                    Some(v) => {
+                        ev.values.insert(m.id.clone(), v);
+                    }
+                    None => {
+                        dropped_modes.insert(orig.id.clone());
+                    }
+                }
+            }
+            exported_vars.push(ev);
         }
-        let default_target = self.vars.resolve(target, &BTreeMap::new());
-        coll.modes.iter().any(|m| {
-            if coll.default_mode() == Some(&m.id) {
-                return false;
+
+        let mut exported = Variables { collections, variables: exported_vars };
+        // Propagate mode drops and resolution mismatches to a fixed point.
+        let max_passes = exported.variables.len().saturating_add(1);
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for vi in 0..exported.variables.len() {
+                let var_id = exported.variables[vi].id.clone();
+                let var_coll = exported.variables[vi].collection.clone();
+                let mode_ids: Vec<ModeId> =
+                    exported.collection_by_id(&var_coll).map(|c| c.modes.iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
+
+                // Collect every mode/target where keeping the alias either targets a variable with
+                // dropped modes or evaluates differently in the exported graph than in `vars`.
+                let mut flatten_modes: BTreeSet<ModeId> = BTreeSet::new();
+                let mut mismatched_targets: BTreeSet<String> = BTreeSet::new();
+                let mut aliases: Vec<(ModeId, String)> = Vec::new();
+                for m_id in &mode_ids {
+                    let Some(VariableValue::Alias(target)) = exported.variables[vi].values.get(m_id) else { continue };
+                    aliases.push((m_id.clone(), target.clone()));
+                    let modes = BTreeMap::from([(var_coll.clone(), m_id.clone())]);
+                    let want = vars.resolve(&var_id, &modes);
+                    let got = exported.resolve(&var_id, &modes);
+                    if dropped_modes.contains(target) {
+                        flatten_modes.insert(m_id.clone());
+                    } else if got != want {
+                        flatten_modes.insert(m_id.clone());
+                        mismatched_targets.insert(target.clone());
+                    }
+                }
+                if !mismatched_targets.is_empty() {
+                    for (m_id, target) in &aliases {
+                        if mismatched_targets.contains(target) {
+                            flatten_modes.insert(m_id.clone());
+                        }
+                    }
+                }
+                for m_id in flatten_modes {
+                    let modes = BTreeMap::from([(var_coll.clone(), m_id.clone())]);
+                    match vars.resolve(&var_id, &modes) {
+                        Some(v) => {
+                            exported.variables[vi].values.insert(m_id, v);
+                        }
+                        None => {
+                            exported.variables[vi].values.remove(&m_id);
+                            dropped_modes.insert(var_id.clone());
+                        }
+                    }
+                    changed = true;
+                }
             }
-            let Some(v) = var.value_or_first(&m.id) else { return false };
-            let VariableValue::Alias(t) = v else { return false };
-            if t != target {
-                return false;
+            if !changed {
+                break;
             }
-            let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
-            self.vars.reaches_calc(v, &modes).0 && self.vars.resolve(&var.id, &modes) != default_target
-        })
+        }
+        Self { vars, exported }
     }
 
-    fn value_with(&self, var: &Variable, mode: &str, val: &VariableValue, exported: Option<&BTreeSet<&str>>) -> Option<VariableValue> {
-        match self.vars.flattened(var, mode, val)? {
-            VariableValue::Alias(target)
-                if self.unreferenceable.contains(target.as_str())
-                    || exported.is_some_and(|cols| self.vars.get_by_id(&target).is_none_or(|t| !cols.contains(t.collection.as_str())))
-                    || self.loses_source_mode(var, &target) =>
-            {
-                self.vars.resolve(&var.id, &BTreeMap::from([(var.collection.clone(), mode.to_string())]))
-            }
-            other => Some(other),
-        }
-    }
-
-    /// Like [`Variables::flattened`], also resolving aliases to calculations when a reference
-    /// would give a missing or different result in some mode.
+    /// Like [`Variables::flattened`], also resolving aliases whose target dropped a mode or would
+    /// resolve to a different value in the exported graph.
     pub fn value(&self, var: &Variable, mode: &str, val: &VariableValue) -> Option<VariableValue> {
-        self.value_with(var, mode, val, None)
+        if var.value_or_first(mode) == Some(val)
+            && let Some(ev) = self.exported.get_by_id(&var.id)
+        {
+            return ev.values.get(mode).cloned();
+        }
+        self.vars.flattened(var, mode, val)
     }
 
-    /// Like [`Self::value`], for an export that only includes `exported` collection ids: an alias
-    /// pointing outside `exported` is flattened to its resolved value in `mode` so the export
-    /// never writes a dangling reference.
+    /// Convenience wrapper for partial exports when the caller constructed [`Variables::flattener`]
+    /// instead of [`Variables::flattener_for`].
     pub fn value_exported(&self, var: &Variable, mode: &str, val: &VariableValue, exported: &BTreeSet<&str>) -> Option<VariableValue> {
-        self.value_with(var, mode, val, Some(exported))
+        self.vars.flattener_for(exported).value(var, mode, val)
     }
 }
 
