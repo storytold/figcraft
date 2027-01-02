@@ -40,12 +40,16 @@ fn hiding_and_showing_a_bound_fill_keeps_its_override() {
 }
 
 #[test]
-fn a_top_level_instance_s_own_resizing_binding_is_not_an_override() {
+fn a_top_level_instance_s_own_resizing_and_property_bindings_are_not_overrides() {
     let mut s = Session::new();
     let (_, _, button, _) = button(&mut s);
     let placed = idv(&ex(&mut s, "instance.create", json!({"component": button, "x": 400, "y": 400})));
     let doc = s.ds_mut().unwrap().doc_mut();
-    doc.get_mut(placed).unwrap().bound.insert("minWidth".into(), "VariableID:1:1".into());
+    let bound = &mut doc.get_mut(placed).unwrap().bound;
+    bound.insert("minWidth".into(), "VariableID:1:1".into());
+    bound.insert("componentProperties/Label".into(), "VariableID:1:2".into());
     rebase_instance(doc, placed);
-    assert!(!node(&s, placed).overrides.contains("resizing"), "a top-level instance's resizing is its own");
+    let overrides = &node(&s, placed).overrides;
+    assert!(!overrides.contains("resizing"), "a top-level instance's resizing is its own");
+    assert!(!overrides.contains("props"), "so are its property values");
 }

@@ -382,6 +382,97 @@ fn a_kept_height_does_not_stop_the_width_following_a_later_main_edit() {
     assert!(n.height > 50.0, "the stretched height stays, got {}", n.height);
 }
 
+/// Light and Dark Chip variants and a `Mode` string variable set to Light; returns the session and
+/// the two variants.
+fn chip_variants() -> (Session, [u64; 2]) {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Demo"}));
+    ex(&mut s, "variable.create", json!({"collection": "Demo", "name": "Mode", "type": "string", "value": "Light"}));
+    let (light, _) = variant(&mut s, "Mode=Light", 0.0, "#FFFFFF");
+    let (dark, _) = variant(&mut s, "Mode=Dark", 60.0, "#000000");
+    for f in [light, dark] {
+        ex(&mut s, "component.create", json!({"ids": [f]}));
+    }
+    let comps = [light, dark].map(|f| {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(f)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { f } else { n.children[0].0 }
+    });
+    ex(&mut s, "component.combineVariants", json!({"ids": comps}));
+    (s, comps)
+}
+
+fn variant_shown(s: &Session, id: NodeId) -> String {
+    let doc = s.doc().unwrap();
+    let NodeKind::Instance { component, .. } = &doc.node(id).unwrap().kind else { panic!("not an instance") };
+    doc.node(*component).unwrap().name.clone()
+}
+
+/// A Chip's Mode bound inside a Button instance (not in the Button main) keeps following the
+/// variable after the first switch: the rebuild that switch causes keeps the binding.
+#[test]
+fn a_variant_bound_inside_an_instance_keeps_following_the_variable() {
+    let (mut s, comps) = chip_variants();
+    let button = id_of(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    ex(&mut s, "instance.create", json!({"component": comps[0], "x": 0, "y": 0, "parent": button}));
+    ex(&mut s, "component.create", json!({"ids": [button]}));
+    let main_button = s.doc().unwrap().nodes().find(|n| n.name == "Button" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id;
+    let used = id_of(&ex(&mut s, "instance.create", json!({"component": main_button.0, "x": 0, "y": 100})));
+    let chip = {
+        let doc = s.doc().unwrap();
+        doc.subtree(NodeId(used)).into_iter().find(|i| *i != NodeId(used) && matches!(doc.node(*i).unwrap().kind, NodeKind::Instance { .. })).unwrap()
+    };
+    ex(&mut s, "variable.bind", json!({"ids": [chip.0], "field": "componentProperties/Mode", "variable": "Mode"}));
+    for mode in ["Dark", "Light", "Dark", "Light"] {
+        ex(&mut s, "variable.set", json!({"variable": "Mode", "value": mode}));
+        assert_eq!(variant_shown(&s, chip), format!("Mode={mode}"));
+    }
+    assert!(s.doc().unwrap().node(chip).unwrap().overrides.contains("props"), "the binding is the copy's own");
+    ex(&mut s, "variable.bind", json!({"ids": [chip.0], "field": "componentProperties/Mode", "variable": null}));
+    assert!(!s.doc().unwrap().node(chip).unwrap().overrides.contains("props"), "unbound, the copy follows its main again");
+}
+
+/// A Card copy inside a Panel instance keeps a property value of its own when the Panel main binds
+/// another of its properties: the shared binding does not cover the Card's other values.
+#[test]
+fn a_nested_copy_s_own_property_value_stays_beside_a_property_its_main_binds() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Flags"}));
+    ex(&mut s, "variable.create", json!({"collection": "Flags", "name": "badge", "type": "boolean", "value": true}));
+    let card = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "Card"})));
+    let title = id_of(&ex(&mut s, "text.create", json!({"text": "Hello", "x": 10, "y": 10, "parent": card})));
+    let dot = id_of(&ex(&mut s, "shape.ellipse", json!({"x": 170, "y": 10, "width": 20, "height": 20, "parent": card})));
+    let card = id_of(&ex(&mut s, "component.create", json!({"ids": [card]})));
+    ex(&mut s, "component.addProperty", json!({"id": dot, "name": "Show dot", "type": "boolean", "default": true}));
+    ex(&mut s, "component.addProperty", json!({"id": card, "name": "Title", "type": "text", "layer": title}));
+    let panel = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200, "width": 240, "height": 140, "name": "Panel"})));
+    let card_in_main = id_of(&ex(&mut s, "instance.create", json!({"component": card, "x": 0, "y": 0, "parent": panel})));
+    let panel = id_of(&ex(&mut s, "component.create", json!({"ids": [panel]})));
+    ex(&mut s, "variable.bind", json!({"ids": [card_in_main], "field": "componentProperties/Show dot", "variable": "badge"}));
+    let used = id_of(&ex(&mut s, "instance.create", json!({"component": panel, "x": 300, "y": 200})));
+    let (card_copy, title_copy) = {
+        let doc = s.doc().unwrap();
+        let card_copy = doc.subtree(NodeId(used)).into_iter().find(|i| doc.node(*i).unwrap().source == Some(NodeId(card_in_main))).unwrap();
+        let title_copy = doc.subtree(card_copy).into_iter().find(|i| matches!(doc.node(*i).unwrap().kind, NodeKind::Text(_))).unwrap();
+        (card_copy, title_copy)
+    };
+    ex(&mut s, "instance.setProperties", json!({"ids": [card_copy.0], "properties": {"Title": "Mine"}}));
+    assert_eq!(s.doc().unwrap().node(title_copy).unwrap().kind.text().unwrap().characters, "Mine");
+}
+
+/// A top-level instance's bound property is its own, as its property values are: no override.
+#[test]
+fn a_variant_bound_on_a_top_level_instance_is_no_override() {
+    let (mut s, comps) = chip_variants();
+    let chip = id_of(&ex(&mut s, "instance.create", json!({"component": comps[0], "x": 0, "y": 100})));
+    ex(&mut s, "variable.bind", json!({"ids": [chip], "field": "componentProperties/Mode", "variable": "Mode"}));
+    ex(&mut s, "variable.set", json!({"variable": "Mode", "value": "Dark"}));
+    let n = s.doc().unwrap().node(NodeId(chip)).unwrap();
+    assert!(n.overrides.is_empty(), "{:?}", n.overrides);
+}
+
 /// An opened file settles the same way: its layers inherit the main's overrides (as a `.fig`
 /// file's instances do) when the variant switches on load.
 #[test]
