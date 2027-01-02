@@ -265,7 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             restore_main
         ),
-        spec!("instance.swap", "Swap instance", "{ids?, component}", true, swap),
+        spec!("instance.swap", "Swap instance", "{ids? (instances or empty missing-component frames from .fig import), component}", true, swap),
         spec!(
             "instance.swapAt",
             "Swap instance at point",

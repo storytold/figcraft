@@ -67,3 +67,20 @@ fn the_swap_menu_filters_as_you_type_and_picks_with_the_keyboard() {
     key(&mut u, Key::Escape);
     assert!(!shown(&mut u, &before, "Glyph 1"), "closed");
 }
+
+#[test]
+fn choose_a_replacement_for_an_empty_imported_instance() {
+    let (mut u, _, zebra) = setup();
+    let s = &mut u.app.session;
+    let frame = crate::component_swap_default_tests::id(s.execute("frame.create", &json!({"x": 20, "y": 45, "width": 60, "height": 50})).unwrap());
+    s.doc_mut().unwrap().get_mut(frame).unwrap().plugin_data.insert(figcraft_format::rest::MISSING_COMPONENT.into(), "true".into());
+    s.execute("select.set", &json!({"ids":[frame]})).unwrap();
+    let picker =
+        tree(&mut u).into_iter().find(|n| n.role() == egui::accesskit::Role::ComboBox && n.label() == Some("Choose replacement component")).unwrap();
+    assert_eq!(picker.value(), Some("Missing component"));
+    click(&mut u, centre(&picker));
+    typed(&mut u, "zeb");
+    key(&mut u, Key::Enter);
+    let doc = u.app.session.doc().unwrap();
+    assert!(matches!(doc.get(frame).unwrap().kind,NodeKind::Instance { component,.. } if component==zebra));
+}

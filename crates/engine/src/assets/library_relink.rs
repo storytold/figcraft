@@ -147,6 +147,36 @@ fn props_for(doc: &Document, frame: NodeId, main: NodeId, copies: &BTreeMap<Node
     out
 }
 
+/// A missing main left an empty frame on direct archive import. Once the user puts
+/// content in it, replacement would discard that work.
+pub fn can_replace_missing(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Frame)
+            && n.children.is_empty()
+            && n.plugin_data.contains_key(figcraft_format::rest::MISSING_COMPONENT)
+            && !doc.is_remote(id)
+            && !inside_instance(doc, id)
+    })
+}
+
+/// Use the chosen main's appearance and populate its children. The empty frame
+/// has no previous instance tree for a normal swap to update.
+pub(crate) fn replace_missing(doc: &mut Document, id: NodeId, main: NodeId) -> Result<()> {
+    let props = props_for(doc, id, main, &BTreeMap::new());
+    let component = doc.get(main)?;
+    let size = (component.width, component.height);
+    let frame = doc.get_mut(id)?;
+    frame.kind = NodeKind::Instance { component: main, props };
+    frame.plugin_data.remove(figcraft_format::rest::MISSING_COMPONENT);
+    frame.plugin_data.remove(FIGMA_MAIN_PROPS);
+    frame.plugin_data.remove(FIGMA_MAIN_KEY);
+    if (frame.width, frame.height) != size {
+        frame.overrides.insert("size".into());
+    }
+    sync_instance(doc, id);
+    Ok(())
+}
+
 /// The frames of `doc` waiting for a component library `lib` has (by key): each with that
 /// component's id in the library.
 pub fn matches(doc: &Document, lib: &PublishedLibrary) -> Vec<(NodeId, NodeId)> {
