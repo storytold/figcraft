@@ -27,6 +27,7 @@ pub use fontdb::{
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
 
+use figcraft_doc::color::{Paint, PaintKind};
 use figcraft_doc::{Node, NodeKind, TextAlignV, TextAutoResize};
 
 /// One cached layout: the exact text and box it was made for.
@@ -112,10 +113,21 @@ fn weight(t: &figcraft_doc::TextData, l: &TextLayout) -> usize {
     fn map<T>(m: &BTreeMap<String, T>) -> usize {
         m.len().div_ceil(6) * (11 * size_of::<(String, T)>() + 128)
     }
-    // Rough: 64 bytes for the names of its font, and as many for a paint's own data.
+    // Rough: 64 bytes for the names of an image. A gradient's stops and a description can be long.
+    fn paint(p: &Paint) -> usize {
+        64 + match &p.kind {
+            PaintKind::Gradient(g) => heap(&g.stops),
+            PaintKind::Image(i) => i.alt.len(),
+            PaintKind::Solid { .. } | PaintKind::Pattern(_) => 0,
+        }
+    }
+    fn paints(f: &Option<Vec<Paint>>) -> usize {
+        f.as_ref().map_or(0, |f| heap(f) + f.iter().map(paint).sum::<usize>())
+    }
+    // Rough: 64 bytes for the names of its font.
     fn style(s: &figcraft_doc::TextStyle) -> usize {
-        let fills = s.fills.as_ref().map_or(0, |f| heap(f) + f.len() * 64);
-        64 + fills + map(&s.variations) + s.link.as_ref().map_or(0, String::len) + s.style_id.as_ref().map_or(0, String::len)
+        let mention = s.mention.as_ref().map_or(0, |m| size_of::<figcraft_doc::Mention>() + m.name.len() + paints(&m.fills) + map(&m.variations));
+        64 + paints(&s.fills) + mention + map(&s.variations) + s.link.as_ref().map_or(0, String::len) + s.style_id.as_ref().map_or(0, String::len)
     }
     let styles = std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).chain(&l.styles).map(style).sum::<usize>();
     let text = t.characters.len() + heap(&t.runs) + heap(&t.paragraphs) + map(&t.features);
@@ -179,6 +191,33 @@ impl LayoutCache {
             // Freed here, once the lock is.
             drop(dropped);
         }
+    }
+
+    /// See [`store_layout`]: keeps the layout within `limit`.
+    fn store(
+        &self,
+        key: u64,
+        t: &figcraft_doc::TextData,
+        (w, h): (Option<u64>, Option<u64>),
+        l: &std::sync::Arc<TextLayout>,
+        started: u64,
+        limit: usize,
+    ) {
+        // Not when the fonts changed since, nor when another thread laid it out meanwhile.
+        let wanted = |s: &Shard| layout_generation() == started && s.get(key, t, w, h).is_none();
+        let part = self.part(key, t);
+        // Asked before room is made, or others would go for one that isn't kept.
+        if !wanted(&part.read()) {
+            return;
+        }
+        let entry = Cached { text: t.clone(), w, h, layout: l.clone(), bytes: weight(t, l) };
+        self.make_room(key, entry.bytes, limit);
+        part.change(|s| {
+            // Again, now that nothing can change in between.
+            if wanted(s) {
+                s.insert(key, entry);
+            }
+        });
     }
 }
 
@@ -250,15 +289,7 @@ fn store_layout(
     l: std::sync::Arc<TextLayout>,
     started: u64,
 ) -> std::sync::Arc<TextLayout> {
-    let entry = Cached { text: t.clone(), w: wb, h: hb, layout: l.clone(), bytes: weight(t, &l) };
-    let cache = layout_cache();
-    cache.make_room(key, entry.bytes, LAYOUT_CACHE_BYTES);
-    cache.part(key, t).change(|c| {
-        // Unless another thread laid it out meanwhile.
-        if layout_generation() == started && c.get(key, t, wb, hb).is_none() {
-            c.insert(key, entry);
-        }
-    });
+    layout_cache().store(key, t, (wb, hb), &l, started, LAYOUT_CACHE_BYTES);
     l
 }
 

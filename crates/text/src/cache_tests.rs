@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
-use figcraft_doc::{LetterSpacing, TextData};
+use figcraft_doc::color::{Color, ColorStop, Gradient, GradientKind, ImageScaleMode, Paint, PaintKind};
+use figcraft_doc::{LetterSpacing, Mention, TextData, TextStyle};
 
-use crate::{BUCKET_MAX, Cached, LONG_TEXT, LayoutCache, Shard, TextLayout, clear_layout_cache, fingerprint, layout_cached, layout_generation};
+use crate::{
+    BUCKET_MAX, Cached, LONG_TEXT, LayoutCache, Shard, TextLayout, clear_layout_cache, fingerprint, layout_cached, layout_generation, weight,
+};
 
 #[test]
 fn equal_texts_share_a_layout_and_unequal_ones_never_do() {
@@ -128,6 +131,46 @@ fn a_layout_over_the_limit_stays_until_the_next_one() {
         assert!(ask(&cache, &t, 1_000, 100) && holds(&cache, &t) && total(&cache) == 1_000);
     }
     assert!(ask(&cache, &page[3], 10, 100) && holds(&cache, &page[3]) && total(&cache) == 10);
+}
+
+#[test]
+fn a_layout_that_is_not_kept_pushes_nothing_out() {
+    let (limit, page) = (1_000, labels(50));
+    let cache = LayoutCache::default();
+    page.iter().for_each(|t| assert!(ask(&cache, t, 20, limit)));
+    let store = |t: &TextData, started| cache.store(fingerprint(t, None, None), t, (None, None), &Arc::default(), started, limit);
+    // Another thread kept it meanwhile.
+    store(&page[0], layout_generation());
+    assert!(page.iter().all(|t| holds(&cache, t)), "one that is there already");
+    // Begun with the fonts of before.
+    store(&TextData::new("stale"), u64::MAX);
+    assert!(page.iter().all(|t| holds(&cache, t)), "one whose fonts changed");
+}
+
+#[test]
+fn what_a_texts_paints_hold_counts() {
+    let weigh = |edit: &dyn Fn(&mut TextStyle)| {
+        let mut t = TextData::new("sample");
+        edit(&mut t.style);
+        weight(&t, &TextLayout::default())
+    };
+    let gradient = |stops: usize| {
+        let mut g = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+        g.stops = vec![g.stops[0]; stops];
+        vec![Paint { kind: PaintKind::Gradient(g), ..Paint::solid(Color::BLACK) }]
+    };
+    let image = |alt: usize| {
+        let mut p = Paint::image("hash", ImageScaleMode::Fill);
+        if let PaintKind::Image(i) = &mut p.kind {
+            i.alt = "a".repeat(alt);
+        }
+        vec![p]
+    };
+    let mention = |fills| Some(Box::new(Mention { fills: Some(fills), ..Default::default() }));
+    let stops = 10_000 * size_of::<ColorStop>();
+    assert!(weigh(&|s| s.fills = Some(gradient(10_000))) > weigh(&|s| s.fills = Some(gradient(0))) + stops / 2, "a gradient's stops");
+    assert!(weigh(&|s| s.fills = Some(image(10_000))) > weigh(&|s| s.fills = Some(image(0))) + 5_000, "an image's description");
+    assert!(weigh(&|s| s.mention = mention(gradient(10_000))) > weigh(&|s| s.mention = mention(gradient(0))) + stops / 2, "what a mention replaced");
 }
 
 #[test]
