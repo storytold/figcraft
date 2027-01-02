@@ -1,10 +1,11 @@
 //! A page with a document of its own, driven frame by frame in a browser.
 
-use figcraft_engine::doc::NodeId;
+use figcraft_engine::doc::{NodeId, NodeKind};
 use figcraft_engine::{DocState, Session};
 use figcraft_ui_egui::document_store::{DocKey, StoreReply};
 use figcraft_ui_egui::{ControlRequest, RequestGate};
 use serde_json::{Value, json};
+use wasm_bindgen::{JsValue, closure::Closure};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
@@ -166,27 +167,55 @@ async fn a_stopped_pages_changes_come_back_when_another_tab_changed_the_document
     assert_eq!(s.docs.iter().map(layers).collect::<Vec<_>>(), [0, 1], "the stored document, and the changes it lacks");
 }
 
-/// The browser lists these fonts, each a family and what its `blob()` gives, in JavaScript: `font` is a real one's bytes.
-async fn offer(page: &mut Page, fonts: &[(&str, &str)]) {
-    let list: Vec<String> = fonts
-        .iter()
-        .map(|(family, blob)| format!("{{family: '{family}', style: 'Regular', postscriptName: '{family}-Regular', blob: () => {blob}}}"))
-        .collect();
-    let list = js_sys::Function::new_with_args("font", &format!("return Promise.resolve([{}])", list.join(",")));
-    let real = figcraft_text::find_face(REAL, "Regular").filter(|f| f.family == REAL).unwrap();
-    let font = js_sys::Uint8Array::from(real.bytes.data());
-    let list = list.bind1(&wasm_bindgen::JsValue::NULL, &font);
+/// What a browser font's `blob()` gives, after this many milliseconds.
+#[derive(Clone, Copy)]
+enum Read {
+    Font(i32),
+    Error(i32),
+}
+
+/// The bytes of a font every build has: egui's own, which text doesn't use by itself.
+fn font_bytes() -> Vec<u8> {
+    egui::FontDefinitions::default().font_data["Hack"].font.as_ref().as_ref().to_vec()
+}
+
+/// A function of the browser's that returns a promise.
+fn function(f: impl FnMut() -> js_sys::Promise + 'static) -> JsValue {
+    Closure::<dyn FnMut() -> js_sys::Promise>::new(f).into_js_value()
+}
+
+/// The browser lists these fonts, each a family and how its file is read.
+async fn offer(page: &mut Page, fonts: &[(&str, Read)]) {
+    let list = js_sys::Array::new();
+    for (family, read) in fonts.iter().copied() {
+        let font = js_sys::Object::new();
+        let blob = function(move || {
+            wasm_bindgen_futures::future_to_promise(async move {
+                let (Read::Font(ms) | Read::Error(ms)) = read;
+                sleep(ms).await;
+                match read {
+                    Read::Font(_) => {
+                        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(font_bytes().as_slice()));
+                        Ok(web_sys::Blob::new_with_u8_array_sequence(&parts)?.into())
+                    }
+                    Read::Error(_) => Err("not readable".into()),
+                }
+            })
+        });
+        for (key, value) in [("family", family.into()), ("style", "Regular".into()), ("postscriptName", family.into()), ("blob", blob)] {
+            js_sys::Reflect::set(&font, &key.into(), &value).unwrap();
+        }
+        list.push(&font);
+    }
+    let list = JsValue::from(list);
+    let list = function(move || js_sys::Promise::resolve(&list));
     js_sys::Reflect::set(&web_sys::window().unwrap(), &"queryLocalFonts".into(), &list).unwrap();
     crate::local_fonts::ask(page.ctx.clone());
     page.frames_until(|_| fonts.iter().all(|(family, _)| figcraft_text::has_family(family))).await;
 }
 
-/// A font the app has, in which text has another width than in the one that draws for a missing font.
-const REAL: &str = "Figtree";
-
 /// New text in `family`, in the file shown.
-fn text_in(page: &mut Page, family: &str) -> NodeId {
-    let session = &mut page.shell.fig.session;
+fn text_in(session: &mut Session, family: &str) -> NodeId {
     session.execute("text.create", &json!({"text": "Hello", "props": {"fontFamily": family}})).unwrap();
     let doc = session.doc().unwrap();
     *doc.get(doc.pages[0]).unwrap().children.last().unwrap()
@@ -196,44 +225,45 @@ fn text_in(page: &mut Page, family: &str) -> NodeId {
 #[wasm_bindgen_test]
 async fn a_file_opened_while_fonts_are_read_is_refitted_too() {
     let mut page = Page::opened("opened between").await;
-    offer(&mut page, &[("Quick", "Promise.resolve(new Blob([font]))"), ("Slow", "new Promise((_, refuse) => setTimeout(refuse, 300))")]).await;
-    text_in(&mut page, "Quick");
-    text_in(&mut page, "Slow");
+    offer(&mut page, &[("Quick", Read::Font(0)), ("Slow", Read::Error(300))]).await;
+    text_in(&mut page.shell.fig.session, "Quick");
+    text_in(&mut page.shell.fig.session, "Slow");
     page.frames_until(|_| !figcraft_text::local_only("Quick")).await;
     page.frame();
     assert!(crate::local_fonts::coming(), "the other is still being read");
     page.shell.fig.session.execute("file.new", &json!({})).unwrap();
-    let text = text_in(&mut page, "Quick");
+    let text = text_in(&mut page.shell.fig.session, "Quick");
     page.shell.fig.session.doc_mut().unwrap().get_mut(text).unwrap().width = 7.0;
     page.frames_until(|p| p.shell.fig.session.doc().unwrap().get(text).unwrap().width != 7.0).await;
 }
 
-/// Text on a page not shown that fits the stand-in font it draws in: when that comes, the file is as it was, with nothing
-/// to save or undo.
+/// A saved file whose text fits its fonts, one of them a stand-in used only on a page not shown: when
+/// the browser's fonts come, the file is as it was opened, with nothing to save or undo.
 #[wasm_bindgen_test]
-async fn a_font_that_text_fits_already_changes_nothing_when_it_comes() {
-    let mut page = Page::opened("fits already").await;
-    offer(&mut page, &[("Late", "new Promise(done => setTimeout(() => done(new Blob([font])), 100))")]).await;
-    figcraft_text::set_stand_in("Not Here", &[REAL.into()]).unwrap();
-    text_in(&mut page, "Not Here");
-    let session = &mut page.shell.fig.session;
+async fn a_saved_file_that_fits_its_fonts_is_unchanged_when_they_come() {
+    let real = figcraft_text::load_font_bytes(font_bytes()).remove(0);
+    let mut session = Session::new();
+    let (shown, hidden) = (text_in(&mut session, &real), text_in(&mut session, &real));
     session.execute("page.add", &json!({})).unwrap();
-    session.execute("page.select", &json!({"index": 1})).unwrap();
-    page.frames_until(|p| !p.shell.fig.session.ds().unwrap().is_dirty()).await;
-    let state = |p: &Page| (p.shell.fig.session.ds().unwrap().document_itself().clone(), p.shell.fig.session.ds().unwrap().history.undo.len());
-    let (doc, undo) = state(&page);
-    // The same font, still to be read.
-    figcraft_text::set_stand_in("Not Here", &["Late".into()]).unwrap();
-    assert!(!crate::local_fonts::coming());
+    let doc = session.doc_mut().unwrap();
+    doc.reparent(hidden, doc.pages[1], None).unwrap();
+    for (text, family) in [(shown, "Shown"), (hidden, "Not Here")] {
+        let NodeKind::Text(t) = &mut doc.get_mut(text).unwrap().kind else { panic!("not text") };
+        t.style.font_family = family.into();
+    }
+    session.execute("page.select", &json!({"index": 0})).unwrap();
+    let saved = session.execute("file.saveAs", &json!({"data": true})).unwrap()["data"].clone();
 
-    page.shell.to_refit = vec![page.shell.fig.session.ds().unwrap().uid];
-    page.frame();
-    assert!(crate::local_fonts::coming(), "the refit asked for it");
-    page.frames_until(|p| p.shell.to_refit.is_empty()).await;
-    assert!(!figcraft_text::local_only("Late") && figcraft_text::has_family("Late"), "it came");
-    let (after, undo_after) = state(&page);
-    assert!(std::sync::Arc::ptr_eq(&doc, &after) && undo == undo_after, "the file changed");
-    assert!(!page.shell.fig.session.ds().unwrap().is_dirty());
+    let mut page = Page::opened("fits already").await;
+    offer(&mut page, &[("Shown", Read::Font(0)), ("Late", Read::Font(100))]).await;
+    figcraft_text::set_stand_in("Not Here", &["Late".into()]).unwrap();
+    page.shell.fig.session.execute("file.open", &json!({"data": saved, "name": "Saved.figcraft"})).unwrap();
+    let (opened, uid) = (page.shell.fig.session.ds().unwrap().document_itself().clone(), page.shell.fig.session.ds().unwrap().uid);
+    page.frames_until(|_| !figcraft_text::local_only("Late")).await;
+    page.frames_until(|p| !p.shell.to_refit.contains(&uid)).await;
+    let file = page.shell.fig.session.ds().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&opened, file.document_itself()), "the file changed");
+    assert!(file.history.undo.is_empty() && !file.is_dirty());
 }
 
 /// Text on a page not shown, in a stand-in font that only the refit asks for: its box stays until
@@ -241,7 +271,7 @@ async fn a_font_that_text_fits_already_changes_nothing_when_it_comes() {
 #[wasm_bindgen_test]
 async fn a_refit_waits_for_the_fonts_it_asks_for_even_those_that_cant_be_read() {
     let mut page = Page::opened("fonts").await;
-    offer(&mut page, &[("Unreadable", "new Promise((_, refuse) => setTimeout(refuse, 100))")]).await;
+    offer(&mut page, &[("Unreadable", Read::Error(100))]).await;
 
     let session = &mut page.shell.fig.session;
     session.execute("text.create", &json!({"text": "Hello", "props": {"fontFamily": "Not Installed"}})).unwrap();
