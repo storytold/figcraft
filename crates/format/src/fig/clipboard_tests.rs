@@ -29,9 +29,9 @@ fn png() -> Vec<u8> {
 }
 
 fn clip(doc: &Document, key: &str, paste_id: u32) -> Vec<u8> {
-    let (canvas, warnings) = export_clipboard(doc, key, paste_id).unwrap();
-    assert!(warnings.is_empty(), "clipboard export warned: {warnings:?}");
-    canvas
+    let export = export_clipboard(doc, key, paste_id).unwrap();
+    assert!(export.warnings.is_empty(), "clipboard export warned: {:?}", export.warnings);
+    export.canvas
 }
 
 #[test]
@@ -46,8 +46,9 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     let card = doc.nodes().find(|n| n.name == "Card").unwrap().id;
     let fill = color::Color::new(0.92, 0.24, 0.47, 0.8);
     doc.node_mut(card).unwrap().fills = vec![color::Paint::solid(fill)];
-    let canvas = clip(&doc, "testFileKey", 42);
-    let (schema, body) = decode_canvas(&canvas).unwrap();
+    let export = export_clipboard(&doc, "testFileKey", 42).unwrap();
+    assert!(export.canvas.starts_with(b"fig-kiwie\0\0\0"), "clipboard stays on fig-kiwi v101");
+    let (schema, body) = decode_canvas(&export.canvas).unwrap();
     let msg = schema.decode_message(schema.find("Message").unwrap(), &body).unwrap();
     assert_eq!(msg.get("type").and_then(Kv::str), Some("NODE_CHANGES"));
     assert!(matches!(msg.get("pasteID"), Some(Kv::Int(42))), "{:?}", msg.get("pasteID"));
@@ -56,9 +57,8 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     assert_eq!(msg.get("isCut").and_then(Kv::bool), Some(false));
     assert_eq!(msg.get("pasteEditorType").and_then(Kv::str), Some("DESIGN"));
     assert_eq!(msg.get("pasteAssetType").and_then(Kv::str), Some("UNKNOWN"));
-    // Figma's schema stops at Message field 45; an unknown field id makes it reject the whole canvas
-    // and fall back to the SVG flavor, which pastes as flattened groups with outlined text.
-    assert_eq!(msg.get("nodeChangeOrder"), None);
+    assert_eq!(msg.get("ackID"), Some(&Kv::Uint(0)));
+    assert_eq!(msg.get("nodeChangeOrder").and_then(Kv::str), Some("GUID"));
     assert_eq!(msg.get("publishedAssetGuids").map(Kv::list), Some(&[][..]));
 
     let nodes = msg.get("nodeChanges").unwrap().list();
@@ -74,6 +74,7 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     assert!(near("r", background.r) && near("g", background.g) && near("b", background.b) && near("a", background.a), "{:?}", debug_json(bg));
     assert!((page.get("backgroundOpacity").and_then(Kv::f64).unwrap() - f64::from(background.a)).abs() < 1e-5);
     let page_guid = page.get("guid").unwrap();
+    assert_eq!(debug_json(page_guid), serde_json::json!({"sessionID": 0, "localID": 1}));
     assert_eq!(debug_json(msg.get("pastePageId").unwrap()), debug_json(page_guid));
 
     let regions = msg.get("clipboardSelectionRegions").unwrap().list();
@@ -82,6 +83,8 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     assert_eq!(regions[0].get("focusType").and_then(Kv::str), Some("NONE"));
     let roots = regions[0].get("nodes").unwrap().list();
     assert_eq!(roots.len(), 1, "only the copied top-level layer is selected");
+    let root_id = |key| roots[0].get(key).and_then(Kv::f64).unwrap();
+    assert_eq!(export.selected_node_data, format!("{}:{}|4|0|0", root_id("sessionID"), root_id("localID")));
     let card = nodes.iter().find(|n| n.get("name").and_then(Kv::str) == Some("Card")).unwrap();
     let paint = card.get("fillPaints").unwrap().list()[0].clone();
     let pc = paint.get("color").unwrap();

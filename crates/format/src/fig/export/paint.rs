@@ -105,6 +105,7 @@ impl<'d> Exporter<'d> {
                 }
             }
             PaintKind::Pattern(_) => {
+                self.visible_pattern_omitted |= p.visible && p.opacity > 0.0;
                 self.warn("pattern fills were left out");
                 return None;
             }

@@ -179,18 +179,18 @@ pub fn design_clipboard_html(doc: &Document, layers: &[NodeId], text: &str) -> O
     // ponytail: layer GUIDs are local to each export. Reuse source-file keys only with stable GUIDs.
     let file_key = format!("figcraft{}", figcraft_doc::NodeGuid::fresh());
     let paste_id = figcraft_format::fig::clipboard_paste_id();
-    let (canvas, _warnings) = figcraft_format::fig::export_clipboard(doc, &file_key, paste_id).ok()?;
+    let export = figcraft_format::fig::export_clipboard(doc, &file_key, paste_id).ok()?;
     let meta = serde_json::json!({
         "fileKey": file_key,
         "pasteID": paste_id,
         "dataType": "scene",
         "editorType": "design",
         "environment": "www.figma.com",
-        "selectedNodeData": "",
+        "selectedNodeData": export.selected_node_data,
         "imageHashes": {},
     });
     let meta = b64.encode(meta.to_string());
-    let canvas = b64.encode(canvas);
+    let canvas = b64.encode(export.canvas);
     let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     Some(format!(
         r#"<meta charset="utf-8"><span data-metadata="<!--{META_OPEN}{meta}{META_CLOSE}-->"></span><span data-buffer="<!--{CLIP_OPEN}{canvas}{CLIP_CLOSE}-->"></span><p>{}</p>"#,
@@ -248,7 +248,9 @@ pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<No
         let mut sub = sub.clone();
         for n in &mut sub {
             if n.id == *root {
-                n.var_modes = source.modes_for(*root);
+                if parent == page {
+                    n.var_modes = source.modes_for(*root);
+                }
                 n.var_modes.retain(|collection, _| collections.contains(collection));
             }
             crate::library::localize(n, source, &map, None, None, false);

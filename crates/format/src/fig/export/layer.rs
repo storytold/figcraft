@@ -19,8 +19,9 @@ impl<'d> Exporter<'d> {
         if self.board && (self.is_carried_label(n) || self.mind.lines.contains(&id)) {
             return;
         }
+        let layer_guid = self.layer_guid(local);
         let mut f: Fields = vec![
-            ("guid", guid(LAYERS, local)),
+            ("guid", layer_guid.clone()),
             ("phase", e("CREATED")),
             ("parentIndex", o(vec![("guid", parent_guid), ("position", s(&position(index)))])),
         ];
@@ -48,7 +49,7 @@ impl<'d> Exporter<'d> {
         self.nodes.push(o(f));
         if children {
             for (i, c) in n.children.iter().enumerate() {
-                self.emit(*c, guid(LAYERS, local), i, Some(n), depth + 1);
+                self.emit(*c, layer_guid.clone(), i, Some(n), depth + 1);
             }
         }
     }
@@ -257,7 +258,12 @@ impl<'d> Exporter<'d> {
             };
             f.extend([("mask", b(true)), ("maskType", e(ty))]);
         }
-        let bound = self.bound(n);
+        let mut bound = self.bound(n);
+        if self.clipboard {
+            // ponytail: foreign paste can hide solid paints with local aliases. Keep literal colors
+            // until those aliases can be made portable. Styles, regions and gradient stops stay linked.
+            bound.paints.clear();
+        }
         // Text whose own style sets fills paints with them (the layer's fills only show through
         // runs); a variable bound to the layer's fill colours the layer's.
         let fills = match &n.kind {

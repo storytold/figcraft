@@ -42,7 +42,7 @@ fn copy_builds_native_figma_html_that_pastes_back_its_layers() {
     let meta = design_clipboard_metadata(&html).expect("metadata parses");
     assert!(meta.file.starts_with("figcraft"), "{}", meta.file);
     assert!(meta.images.is_empty());
-    assert!(meta.selected_nodes.is_empty());
+    assert_eq!(meta.selected_nodes, ["1:2"]);
     let canvas = design_clipboard_buffer(&html).expect("the canvas is readable");
     assert!(canvas.starts_with(b"fig-kiwi"), "starts with the .fig canvas header");
 
@@ -99,6 +99,9 @@ fn clipboard_component_copy_handles_main_and_instance_selected_together() {
     assert_eq!(tops.len(), 2);
     let pasted_main = tops.iter().filter_map(|&id| doc.node(id)).find(|n| matches!(n.kind, NodeKind::Component { .. })).unwrap();
     let pasted_instance = tops.iter().filter_map(|&id| doc.node(id)).find(|n| matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+    let selected = design_clipboard_metadata(&html).unwrap().selected_nodes;
+    assert_eq!(selected.len(), tops.len());
+    assert!(selected.contains(&pasted_main.plugin_data["fig.guid"]));
     assert!(matches!(pasted_instance.kind, NodeKind::Instance { component, .. } if component == pasted_main.id));
 }
 
@@ -240,7 +243,7 @@ fn clipboard_keeps_supported_prototype_variable_actions() {
 }
 
 #[test]
-fn clipboard_preserves_inherited_modes_without_publishing_other_mode_values() {
+fn clipboard_keeps_visible_solid_colors_and_inherited_modes() {
     let mut s = Session::new();
     let frame = id(&mut s, "frame.create", json!({}));
     let child = id(&mut s, "shape.rectangle", json!({"parent": frame, "name": "Swatch"}));
@@ -248,6 +251,7 @@ fn clipboard_preserves_inherited_modes_without_publishing_other_mode_values() {
     run(&mut s, "variable.create", json!({"collection": "Theme", "name": "Tint", "type": "color", "value": "#dd4500"}));
     run(&mut s, "variable.set", json!({"variable": "Tint", "mode": "Dark", "value": "#333333"}));
     run(&mut s, "variable.bind", json!({"ids": [child], "field": "fill", "variable": "Tint"}));
+    run(&mut s, "variable.bind", json!({"ids": [child], "field": "stroke", "variable": "Tint"}));
     run(&mut s, "variable.setMode", json!({"collection": "Theme", "mode": "Dark", "ids": [frame]}));
     run(&mut s, "edit.copy", json!({"ids": [child]}));
 
@@ -258,6 +262,50 @@ fn clipboard_preserves_inherited_modes_without_publishing_other_mode_values() {
     let dark = theme.modes.iter().find(|m| m.name == "Dark").unwrap();
     let swatch = back.nodes().find(|n| n.name == "Swatch").unwrap();
     assert_eq!(swatch.var_modes.get(&theme.id), Some(&dark.id));
+    let source = s.doc().unwrap().node(child).unwrap();
+    assert_eq!(swatch.fills, source.fills);
+    assert_eq!(swatch.strokes, source.strokes);
+    assert!(!source.bound.is_empty());
+    assert!(swatch.bound.is_empty(), "clipboard paint colors travel as literals");
+
+    let pasted = ids(&run(&mut s, "edit.paste", json!({"parent": frame})));
+    assert_eq!(s.doc().unwrap().node(pasted[0]).unwrap().bound.len(), 2, "same-app paste keeps the color bindings");
+}
+
+#[test]
+fn clipboard_helpers_keep_only_their_explicit_modes() {
+    let mut s = Session::new();
+    let frame = id(&mut s, "frame.create", json!({}));
+    let main = id(&mut s, "frame.create", json!({"parent": frame}));
+    let main = id(&mut s, "component.create", json!({"ids": [main]}));
+    let instance = id(&mut s, "instance.create", json!({"component": main}));
+    run(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Theme", "name": "Tint", "type": "color", "value": "#dd4500"}));
+    run(&mut s, "variable.bind", json!({"ids": [main], "field": "fill", "variable": "Tint"}));
+    run(&mut s, "variable.setMode", json!({"collection": "Theme", "mode": "Dark", "ids": [frame]}));
+
+    run(&mut s, "edit.copy", json!({"ids": [instance]}));
+    let (scratch, top) = clipboard_design_document(&s).unwrap();
+    let NodeKind::Instance { component, .. } = scratch.node(top[0]).unwrap().kind else { panic!("expected an instance") };
+    assert!(!s.doc().unwrap().modes_for(main).is_empty(), "source main inherits its frame's mode");
+    assert!(scratch.modes_for(top[0]).is_empty(), "copied instance does not inherit the main's former parent mode");
+    assert!(scratch.node(component).unwrap().var_modes.is_empty());
+}
+
+#[test]
+fn clipboard_falls_back_to_svg_for_visible_pattern_paints() {
+    let mut s = Session::new();
+    let tile = id(&mut s, "shape.rectangle", json!({"width": 10, "height": 10}));
+    let target = id(&mut s, "shape.rectangle", json!({"width": 60, "height": 60}));
+    let mut paint = figcraft_color::Paint::pattern(tile.0);
+    for visible in [false, true] {
+        paint.visible = visible;
+        s.doc_mut().unwrap().node_mut(target).unwrap().fills = vec![paint.clone()];
+        run(&mut s, "edit.copy", json!({"ids": [target]}));
+        assert_eq!(clipboard_html(&s).is_some(), !visible);
+    }
+    let svg = crate::cmd::file::copy_svg(s.doc().unwrap(), &[target]).unwrap();
+    assert!(svg.contains("<pattern"), "SVG carries the pattern that native HTML cannot");
 }
 
 #[test]

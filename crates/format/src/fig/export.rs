@@ -219,6 +219,7 @@ message NodeGenerationData NodeChange[] overrides=1
 message DiagramParentIndex GUID guid=1, string position=2
 message DerivedImmutableFrameData NodeChange[] overrides=1, uint version=2
 enum PasteAssetType UNKNOWN=0 VARIABLE=1
+enum NodeChangeOrder GUID=0 PREORDER=1 TOPOLOGICAL=2
 enum SelectionRegionFocusType NONE=0 PRIMARY=1 SECONDARY=2
 enum EditorType DESIGN=0 WHITEBOARD=1 SLIDES=2 DEV_HANDOFF=3 SITES=4 COOPER=5 ILLUSTRATION=6 FIGMAKE=7 FIGSPEC=8
 enum Directionality LTR=0 RTL=1
@@ -230,7 +231,7 @@ message FontMetaData FontName key=1, float fontLineHeight=2, byte[] fontDigest=3
 message DerivedTextLineData Directionality directionality=1
 message DerivedTextData Vector layoutSize=1, Baseline[] baselines=2, Glyph[] glyphs=3, FontMetaData[] fontMetaData=6, int truncationStartIndex=8, float truncatedHeight=9, float[] logicalIndexToCharacterOffsetMap=10, DerivedTextLineData[] derivedLines=12
 struct Blob byte[] bytes
-message Message MessageType type=1, uint sessionID=2, NodeChange[] nodeChanges=4, Blob[] blobs=6, int pasteID=12, Vector pasteOffset=13, string pasteFileKey=14, bool pasteIsPartiallyOutsideEnclosingFrame=19, GUID pastePageId=20, bool isCut=21, EditorType pasteEditorType=27, GUID[] publishedAssetGuids=29, ClipboardSelectionRegion[] clipboardSelectionRegions=33, PasteAssetType pasteAssetType=41
+message Message MessageType type=1, uint sessionID=2, uint ackID=3, NodeChange[] nodeChanges=4, Blob[] blobs=6, int pasteID=12, Vector pasteOffset=13, string pasteFileKey=14, bool pasteIsPartiallyOutsideEnclosingFrame=19, GUID pastePageId=20, bool isCut=21, EditorType pasteEditorType=27, GUID[] publishedAssetGuids=29, ClipboardSelectionRegion[] clipboardSelectionRegions=33, PasteAssetType pasteAssetType=41, NodeChangeOrder nodeChangeOrder=48
 ";
 
 /// Write `doc` as a `.fig` file, with `thumbnail` (a PNG) when given. Returns the bytes and the
@@ -286,33 +287,41 @@ pub fn pack_canvas(schema_source: &str, message: &Kv) -> Result<Vec<u8>, FormatE
     craft_fig::encode_canvas(&encode::schema(&schema), &body).map_err(super::fig_err)
 }
 
+/// Native clipboard canvas and the selection record for its accompanying HTML metadata.
+pub struct ClipboardExport {
+    pub canvas: Vec<u8>,
+    pub selected_node_data: String,
+    pub warnings: Vec<String>,
+}
+
 /// The `canvas.fig` a design app puts on the clipboard for layers copied from another app: the
 /// document's message, plus the fields Figma reads to paste it as editable layers (#1917).
 /// `doc` is the scratch document whose first page holds the copied layers; any further pages hold
 /// helpers (main components the copied instances need) and travel as hidden internal-only canvases,
-/// so they resolve the instances without being pasted themselves. Returns the canvas bytes and
-/// the warnings about what was left out.
+/// so they resolve the instances without being pasted themselves. Rejects visible pattern paints
+/// so the caller can use its SVG fallback instead of dropping them.
 ///
 /// Figma reads a paste as `NODE_CHANGES` with `pasteID`, `pasteFileKey`, `pastePageId` and the
 /// selection regions: without them the layers land as nothing, and the app
 /// falls back to whatever else the clipboard carries (an SVG, which it flattens into groups and
 /// masks). `file_key` names the source file the ids belong to; any value Figma accepts works, so a
 /// FigCraft document uses a key of its own.
-pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result<(Vec<u8>, Vec<String>), FormatError> {
+pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result<ClipboardExport, FormatError> {
     let mut x = Exporter::new(doc);
     x.clipboard = true;
     let mut message = x.message();
-    let page = doc.pages.first().and_then(|p| doc.node(*p)).map(|p| p.id);
-    let page_guid = page.and_then(|p| x.ids.get(&p)).map(|l| guid(LAYERS, *l));
-    let Some(page_guid) = page_guid else { return Err(FormatError::Io(".fig clipboard: the document has no page".into())) };
-    // The copied layers are the page's top-level children, in order.
-    let roots: Vec<Kv<'static>> = doc
-        .pages
-        .first()
-        .and_then(|p| doc.node(*p))
-        .map(|p| p.children.iter().filter_map(|c| x.ids.get(c)).map(|l| guid(LAYERS, *l)).collect())
-        .unwrap_or_default();
+    if x.visible_pattern_omitted {
+        return Err(FormatError::Io(".fig clipboard: pattern paints are not supported".into()));
+    }
+    let Some(page) = doc.pages.first().and_then(|p| doc.node(*p)) else {
+        return Err(FormatError::Io(".fig clipboard: the document has no page".into()));
+    };
+    let page_guid = x.guid_of(page.id).ok_or_else(|| FormatError::Io(".fig clipboard: the page was not exported".into()))?;
+    let roots = || page.children.iter().filter_map(|c| x.ids.get(c).copied());
+    let selected_node_data = roots().map(|l| format!("{LAYERS}:{l}|4|0|0")).collect::<Vec<_>>().join(";");
     let mut extra: Fields = vec![
+        ("ackID", u(0)),
+        ("nodeChangeOrder", e("GUID")),
         ("pasteID", int(i64::from((paste_id & 0x7FFF_FFFF).max(1)))),
         ("pasteFileKey", s(file_key)),
         ("pasteIsPartiallyOutsideEnclosingFrame", b(false)),
@@ -325,7 +334,7 @@ pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result
             "clipboardSelectionRegions",
             arr(vec![o(vec![
                 ("parent", page_guid),
-                ("nodes", arr(roots)),
+                ("nodes", arr(roots().map(|l| x.layer_guid(l)).collect())),
                 ("pasteIsPartiallyOutsideEnclosingFrame", b(false)),
                 ("focusType", e("NONE")),
             ])]),
@@ -335,7 +344,7 @@ pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result
         fields.append(&mut extra);
     }
     let canvas = pack_canvas(SCHEMA, &message)?;
-    Ok((canvas, x.warnings))
+    Ok(ClipboardExport { canvas, selected_node_data, warnings: x.warnings })
 }
 
 /// A paste id for Figma's clipboard message (and the HTML metadata beside it): any positive number
@@ -596,6 +605,7 @@ struct Exporter<'d> {
     /// Writing a clipboard payload for another design app: text carries its laid-out glyph
     /// outlines (`derivedTextData`), which is what makes a Figma paste show the text (#1917).
     clipboard: bool,
+    visible_pattern_omitted: bool,
     warnings: Vec<String>,
 }
 
@@ -640,6 +650,7 @@ impl<'d> Exporter<'d> {
             board: false,
             mind: mind_map::MindTree::default(),
             clipboard: false,
+            visible_pattern_omitted: false,
             warnings: Vec::new(),
         }
     }
@@ -679,8 +690,13 @@ impl<'d> Exporter<'d> {
         self.next_layer
     }
 
+    fn layer_guid(&self, local: u32) -> Kv<'static> {
+        // The first canvas is assigned local 1. Clipboard readers expect it in session 0.
+        guid(if self.clipboard && local == 1 { 0 } else { LAYERS }, local)
+    }
+
     fn guid_of(&self, id: NodeId) -> Option<Kv<'static>> {
-        self.ids.get(&id).map(|l| guid(LAYERS, *l))
+        self.ids.get(&id).map(|l| self.layer_guid(*l))
     }
 
     /// The component set component `id` is a variant of.
