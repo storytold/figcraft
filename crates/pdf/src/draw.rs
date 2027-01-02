@@ -1,6 +1,8 @@
 //! The scene walk: nodes → krilla surface operations, in page space.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use figcraft_color::{BlendMode, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternPaint};
 use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, PdfImageQuality, StrokeAlign};
@@ -59,20 +61,48 @@ pub(crate) struct Exporter<'a> {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) fonts: HashMap<u32, Option<krilla::text::Font>>,
     images: HashMap<String, Option<(Image, u32, u32)>>,
-    /// Pixels of backdrop renders so far (each redraws what lies under its layer), and layers
-    /// pattern fills have walked: what keeps one export's repeated work within a budget.
-    pub(crate) backdrop_px: std::rc::Rc<std::cell::Cell<u64>>,
-    pub(crate) pattern_layers: std::rc::Rc<std::cell::Cell<u64>>,
-    /// Whether a layer's backdrop effect was left out because the budget was spent.
-    pub(crate) backdrop_left_out: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Pixels of renders so far (each backdrop render redraws what lies under its layer; a
+    /// pattern's image of a paint is one too), layers those backdrop renders have walked, and
+    /// layers pattern fills will draw: what keeps one export's repeated work within a budget.
+    pub(crate) backdrop_px: Rc<Cell<u64>>,
+    pub(crate) backdrop_layers: Rc<Cell<u64>>,
+    pub(crate) pattern_layers: Rc<Cell<u64>>,
+    /// Whether a layer's backdrop effect or plus-darker blend was left out or drawn more simply,
+    /// or a pattern fill was left out, because a budget was spent.
+    pub(crate) backdrop_left_out: Rc<Cell<bool>>,
+    pub(crate) patterns_left_out: Rc<Cell<bool>>,
+    /// The budgets of layers walked by backdrop renders and drawn by pattern fills (tests lower them).
+    pub(crate) backdrop_layer_limit: u64,
+    pub(crate) pattern_limit: u64,
+    /// The layers of the current page (for the page ids they were counted for).
+    pub(crate) page_layers: RefCell<Option<(Vec<NodeId>, u64)>>,
+    /// What each pattern source holds, and the layers one tile of it draws by pattern level,
+    /// each worked out once per export.
+    pattern_scans: HashMap<u64, Rc<SourceScan>>,
+    pattern_costs: HashMap<(u64, u32), u64>,
+    /// How many pattern sources have been scanned (tests).
+    pub(crate) source_scans: u64,
+}
+
+/// What a pattern's source layer holds.
+struct SourceScan {
+    /// Its layers, itself included.
+    layers: u64,
+    /// Whether one has a shown effect or plus darker: the PDF draws those as page-placed images.
+    images: bool,
+    /// The patterns its paints use, with the box each paints on.
+    patterns: Vec<(PatternPaint, f64, f64)>,
 }
 
 /// Most pixels the backdrop renders of one export may total (a few hundred full-size glass or
 /// blur layers; every one redraws the page content beneath it). Past it, a layer's backdrop
 /// effect is left out of the PDF.
 pub(crate) const MAX_BACKDROP_PIXELS: u64 = 1 << 32;
-/// Most layers (counting every tile and repeat) pattern fills may draw in one export; a pattern
-/// past it is drawn as an image of the paint instead.
+/// Most layers backdrop renders may walk in one export (each redraws the page's layers under
+/// its own). Past it, as past [`MAX_BACKDROP_PIXELS`], a layer's backdrop effect is left out.
+pub(crate) const MAX_BACKDROP_LAYERS: u64 = 1 << 26;
+/// Most layers (counting every tile, repeat and pattern inside a pattern's source) the pattern
+/// fills of one export may draw, as vectors or as images; a fill past it is left out.
 pub(crate) const MAX_PATTERN_LAYERS: u64 = 4_000_000;
 
 pub(crate) fn to_xf(a: Affine) -> Transform {
@@ -314,8 +344,16 @@ impl<'a> Exporter<'a> {
             fonts: HashMap::new(),
             images: HashMap::new(),
             backdrop_px: Default::default(),
+            backdrop_layers: Default::default(),
             pattern_layers: Default::default(),
             backdrop_left_out: Default::default(),
+            patterns_left_out: Default::default(),
+            backdrop_layer_limit: MAX_BACKDROP_LAYERS,
+            pattern_limit: MAX_PATTERN_LAYERS,
+            page_layers: RefCell::new(None),
+            pattern_scans: HashMap::new(),
+            pattern_costs: HashMap::new(),
+            source_scans: 0,
         }
     }
 
@@ -684,29 +722,78 @@ impl<'a> Exporter<'a> {
         }
     }
 
+    /// What pattern source `source` holds (found once).
+    fn source_scan(&mut self, source: NodeId) -> Rc<SourceScan> {
+        if let Some(scan) = self.pattern_scans.get(&source.0) {
+            return scan.clone();
+        }
+        self.source_scans += 1;
+        let doc = self.doc;
+        let ids = doc.subtree(source);
+        let mut scan = SourceScan { layers: ids.len() as u64, images: false, patterns: Vec::new() };
+        for n in ids.iter().filter_map(|i| doc.node(*i)) {
+            scan.images |= n.effects.iter().any(|e| e.shows()) || uses_plus_darker(n);
+            for p in n.paints().filter(|p| p.visible) {
+                if let PaintKind::Pattern(pt) = &p.kind {
+                    scan.patterns.push((pt.clone(), n.width, n.height));
+                }
+            }
+        }
+        let scan = Rc::new(scan);
+        self.pattern_scans.insert(source.0, scan.clone());
+        scan
+    }
+
+    /// The layers one tile of pattern source `source` draws when its pattern is `level` patterns
+    /// deep: its own and, for each pattern its paints use, that pattern's tiles of its source
+    /// (down to the depth the renderer draws). Found once per source and level.
+    fn tile_cost(&mut self, source: u64, level: u32) -> u64 {
+        if let Some(cost) = self.pattern_costs.get(&(source, level)) {
+            return *cost;
+        }
+        let scan = self.source_scan(NodeId(source));
+        let doc = self.doc;
+        let mut cost = scan.layers;
+        if level + 1 < figcraft_render::pattern::MAX_DEPTH {
+            for (pt, w, h) in &scan.patterns {
+                let Some(inner) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { continue };
+                let Some(cell) = pt.cell(inner.width, inner.height, *w, *h) else { continue };
+                let nested = self.tile_cost(pt.source, level + 1);
+                cost = cost.saturating_add((cell.tiles.len() as u64).saturating_mul(nested));
+            }
+        }
+        self.pattern_costs.insert((source, level), cost);
+        cost
+    }
+
     /// A pattern fill as a PDF tiling pattern of the source's vectors; false (draw it as an image
     /// instead) when the source has effects or plus darker, which the PDF draws as page-placed
-    /// images.
+    /// images. Either way the fill is charged, in full and before it draws, against the export's
+    /// pattern budget (the patterns inside its source are in its cost); once that is spent the
+    /// fill is left out (true, nothing drawn), and its source is not looked at again.
     fn pattern_fill(&mut self, s: &mut Surface, kp: &Path, r: FillRule, pt: &PatternPaint, op: f32, size: PaintSize) -> bool {
         let PaintSize { width: w, height: h } = size;
         let doc = self.doc;
         let Some(src) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { return true };
-        if self.pattern_layers.get() >= MAX_PATTERN_LAYERS {
-            return false;
-        }
-        let source = doc.subtree(src.id);
-        if source.iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.shows()) || uses_plus_darker(n)) {
-            return false;
+        // A fill inside a tile is in the cost of the fill that holds it.
+        let outermost = self.tiling == 0;
+        if outermost && self.pattern_layers.get() >= self.pattern_limit {
+            self.patterns_left_out.set(true);
+            return true;
         }
         let Some(cell) = pt.cell(src.width, src.height, w, h) else { return true };
-        // Every tile draws the source again, and a source's own patterns draw theirs inside: the
-        // total over the export is bounded, and the paint falls back to an image past it.
-        let work = (source.len() as u64).saturating_mul(cell.tiles.len() as u64);
-        let next = self.pattern_layers.get().saturating_add(work);
-        if next > MAX_PATTERN_LAYERS {
+        if outermost {
+            let work = (cell.tiles.len() as u64).saturating_mul(self.tile_cost(pt.source, 0));
+            let next = self.pattern_layers.get().saturating_add(work);
+            if next > self.pattern_limit {
+                self.patterns_left_out.set(true);
+                return true;
+            }
+            self.pattern_layers.set(next);
+        }
+        if self.source_scan(src.id).images {
             return false;
         }
-        self.pattern_layers.set(next);
         let unrotated = src.transform.inverse();
         let stream = {
             let mut sb = s.stream_builder();
@@ -754,6 +841,15 @@ impl<'a> Exporter<'a> {
             k *= MAX_RASTER_SIDE / side;
         }
         let (pw, ph) = ((bb.width() * k).ceil().max(1.0) as u32, (bb.height() * k).ceil().max(1.0) as u32);
+        // A pattern's image is one more render of the export: counted with the backdrop renders'.
+        if matches!(p.kind, PaintKind::Pattern(_)) {
+            let used = self.backdrop_px.get().saturating_add(u64::from(pw) * u64::from(ph));
+            if used > MAX_BACKDROP_PIXELS {
+                self.patterns_left_out.set(true);
+                return;
+            }
+            self.backdrop_px.set(used);
+        }
         let Some(prep) = figcraft_render::paint::prepare(p, w, h, k, self.doc) else { return };
         let Some(mut pix) = tiny_skia::Pixmap::new(pw, ph) else { return };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: false, ..Default::default() };

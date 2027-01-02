@@ -157,22 +157,24 @@ pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) 
     if pages.is_empty() {
         return Err(PdfError::Empty);
     }
-    // Both writer attempts spend the same three allowances, even if a backend
-    // failure interrupts the first one. A missing raster cannot be fixed by fonts.
+    // Both writer attempts spend the same allowances, even if a backend failure interrupts the
+    // first one. Past an allowance the export goes on with a cruder drawing, never fails for it.
     let work = ExportWork::default();
-    let out = figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || {
+    let (out, tiles_left_out) = figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || {
         let write = |options: &PdfOptions| craft_pdf::write::guard(|| write_inner(doc, &pages, options, &work));
         match write(opts) {
-            Err(e) if !opts.outline_text && !figcraft_render::pattern::raster_refused() => {
+            Err(e) if !opts.outline_text => {
                 log::warn!("PDF export with embedded fonts failed ({e}); retrying with outlined text");
                 write(&PdfOptions { outline_text: true, ..opts.clone() })
             }
             r => r,
         }
-    })
-    .ok_or_else(|| PdfError::Write("raster pattern work limit exceeded".into()))?;
+    });
     if work.backdrop_left_out.get() {
-        log::warn!("PDF export: backdrop effects past the export's render budget were left out");
+        log::warn!("PDF export: backdrop effects and plus-darker blends past the export's render budget were left out or drawn more simply");
+    }
+    if work.patterns_left_out.get() || tiles_left_out {
+        log::warn!("PDF export: pattern fills past the export's pattern budget were left out or drawn coarser");
     }
     out
 }
@@ -204,8 +206,10 @@ fn rect_finite(r: Rect) -> bool {
 #[derive(Default)]
 struct ExportWork {
     backdrop: std::rc::Rc<std::cell::Cell<u64>>,
+    backdrop_layers: std::rc::Rc<std::cell::Cell<u64>>,
     patterns: std::rc::Rc<std::cell::Cell<u64>>,
     backdrop_left_out: std::rc::Rc<std::cell::Cell<bool>>,
+    patterns_left_out: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions, work: &ExportWork) -> Result<Vec<u8>, PdfError> {
@@ -223,8 +227,10 @@ fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions,
     pdf.set_metadata(meta);
     let mut ex = draw::Exporter::new(doc, opts);
     ex.backdrop_px = work.backdrop.clone();
+    ex.backdrop_layers = work.backdrop_layers.clone();
     ex.pattern_layers = work.patterns.clone();
     ex.backdrop_left_out = work.backdrop_left_out.clone();
+    ex.patterns_left_out = work.patterns_left_out.clone();
     for (ids, b) in pages {
         // Zero-area nodes (a line, an empty group) still get a (tiny) page.
         let (w, h) = (b.width().max(1.0), b.height().max(1.0));

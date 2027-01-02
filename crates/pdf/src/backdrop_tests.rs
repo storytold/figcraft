@@ -108,3 +108,84 @@ fn backdrop_renders_stop_once_the_export_budget_is_spent() {
     assert!(ex.backdrop_pixels(pane).is_none(), "no more backdrop renders once the budget is used");
     assert!(ex.backdrop_left_out.get(), "the export records that a backdrop effect was left out");
 }
+
+/// An exporter for the page of `f` in `d`.
+fn on_page<'a>(d: &'a Document, opts: &'a PdfOptions, f: NodeId) -> Exporter<'a> {
+    let mut ex = Exporter::new(d, opts);
+    let b = figcraft_render::export_bounds(d, f).unwrap();
+    ex.page_origin = Affine::translate((-b.x0, -b.y0));
+    ex.page_rect = b;
+    ex.page_ids = vec![f];
+    ex
+}
+
+#[test]
+fn a_tiny_layer_with_a_large_blur_is_charged_for_the_area_drawn_under_it() {
+    let (mut d, f, pane) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(200.0)));
+    let n = d.get_mut(pane).unwrap();
+    (n.width, n.height) = (2.0, 2.0);
+    let opts = PdfOptions::default();
+    let ex = on_page(&d, &opts, f);
+    let view = ex.raster_view(figcraft_render::backdrop::shape_bounds(&d, pane).unwrap()).unwrap();
+    assert!(ex.backdrop_pixels(pane).is_some());
+    let layer = u64::from(view.width) * u64::from(view.height);
+    assert!(ex.backdrop_px.get() > 1000 * layer, "{} pixels charged for a layer of {layer}", ex.backdrop_px.get());
+}
+
+#[test]
+fn many_tiny_backdrops_stop_once_the_layers_they_walk_are_spent() {
+    let (d, f, pane) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0)));
+    let opts = PdfOptions::default();
+    let mut ex = on_page(&d, &opts, f);
+    // Each render walks the whole page, however few pixels it draws: room for three.
+    ex.backdrop_layer_limit = ex.page_layer_count() * 3;
+    let drawn = (0..10).filter(|_| ex.backdrop_pixels(pane).is_some()).count();
+    assert_eq!(drawn as u64, ex.backdrop_layer_limit / ex.page_layer_count());
+    assert!(ex.backdrop_left_out.get());
+    assert!(ex.backdrop_px.get() < crate::draw::MAX_BACKDROP_PIXELS / 1000, "the pixel budget is far from spent");
+    let walked = ex.backdrop_layers.get();
+    assert!(ex.backdrop_pixels(pane).is_none());
+    assert_eq!(ex.backdrop_layers.get(), walked, "a refused render counts nothing");
+}
+
+#[test]
+fn a_plus_darker_glass_layer_is_not_rendered_once_a_budget_is_spent() {
+    let (mut d, f, pane) = scene(EffectKind::Glass(Glass::default()));
+    d.get_mut(pane).unwrap().blend = figcraft_color::BlendMode::PlusDarker;
+    let opts = PdfOptions::default();
+    let mut ex = on_page(&d, &opts, f);
+    assert!(ex.plus_darker_pixels(pane).is_some());
+    assert!(ex.backdrop_px.get() > 0 && ex.backdrop_layers.get() > 0, "both renders are charged");
+    assert!(!ex.backdrop_left_out.get());
+    // Pixels: none of a second render fits.
+    let px = ex.backdrop_px.get();
+    ex.backdrop_px.set(crate::draw::MAX_BACKDROP_PIXELS - px + 1);
+    assert!(ex.plus_darker_pixels(pane).is_none());
+    assert!(ex.backdrop_left_out.get(), "the layer is left to be drawn as vectors");
+    // Layers walked: the same.
+    ex.backdrop_px.set(0);
+    assert!(ex.plus_darker_pixels(pane).is_some());
+    ex.backdrop_layer_limit = ex.backdrop_layers.get();
+    assert!(ex.plus_darker_pixels(pane).is_none());
+}
+
+#[test]
+fn plus_darker_layers_past_the_allowance_stop_walking_the_scene() {
+    let (mut d, f, pane) = scene(EffectKind::Glass(Glass::default()));
+    d.get_mut(pane).unwrap().blend = figcraft_color::BlendMode::PlusDarker;
+    let opts = PdfOptions::default();
+    let mut ex = on_page(&d, &opts, f);
+    ex.backdrop_layer_limit = ex.page_layer_count() * 5;
+    // Pixels for the least a render charges, not for what it needs around its area: each
+    // refusal is after the scans, which are counted.
+    let view = ex.raster_view(figcraft_render::raster_bounds(&d, pane).unwrap()).unwrap();
+    let least = u64::from(view.width) * u64::from(view.height) * 2;
+    ex.backdrop_px.set(crate::draw::MAX_BACKDROP_PIXELS - least);
+    for _ in 0..20 {
+        assert!(ex.plus_darker_pixels(pane).is_none());
+    }
+    let walked = ex.backdrop_layers.get();
+    assert!(walked > 0, "the scans are counted");
+    assert!(ex.plus_darker_pixels(pane).is_none());
+    assert_eq!(ex.backdrop_layers.get(), walked, "no scans once the layers are spent");
+}

@@ -19,16 +19,19 @@ const MAX_CELL_PX: f64 = 2048.0;
 pub const MAX_DEPTH: u32 = figcraft_doc::MAX_PATTERN_DEPTH;
 
 // Keep one small sample of a completed tile for repeated fills beyond the
-// allowance. Never substitute a different source, layout or animation frame.
+// allowance. Never substitute a different source, layout, animation frame or nesting level
+// (a level draws the patterns inside the source, a deeper one cuts them off).
 struct TileSample {
     source: u64,
     cell: PatternCell,
     time: (f64, f64),
+    /// How deep the pattern and the layer drawing it were when the tile was drawn.
+    depth: (u32, usize),
     pix: Pixmap,
 }
 
 impl TileSample {
-    fn new(source: u64, cell: &PatternCell, time: (f64, f64), tile: &Pixmap) -> Option<Self> {
+    fn new(source: u64, cell: &PatternCell, time: (f64, f64), depth: (u32, usize), tile: &Pixmap) -> Option<Self> {
         let (w, h) = (tile.width().min(64), tile.height().min(64));
         let mut pix = Pixmap::new(w, h)?;
         for (i, pixel) in pix.pixels_mut().iter_mut().enumerate() {
@@ -36,7 +39,7 @@ impl TileSample {
             let y = (i as u32 / w) * tile.height() / h;
             *pixel = *tile.pixels().get((y * tile.width() + x) as usize)?;
         }
-        Some(Self { source, cell: cell.clone(), time, pix })
+        Some(Self { source, cell: cell.clone(), time, depth, pix })
     }
 }
 
@@ -44,33 +47,43 @@ thread_local! {
     static SAMPLE: std::cell::RefCell<Option<TileSample>> = const { std::cell::RefCell::new(None) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static RASTER_WORK: Cell<Option<u64>> = const { Cell::new(None) };
-    static REFUSED: Cell<bool> = const { Cell::new(false) };
+    static APPROXIMATED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Bound every raster pattern tile drawn synchronously by one export, including
-/// nested source paints. None indicates that the complete result must be discarded.
-pub fn with_raster_budget<T>(limit: u64, draw: impl FnOnce() -> T) -> Option<T> {
+/// Bound every raster pattern tile drawn synchronously by one export, including nested source
+/// paints, and say whether any tile past the allowance was approximated: a tile of the same source
+/// already drawn is reused, else it is left out (drawn transparent). The export always goes on.
+pub fn with_raster_budget<T>(limit: u64, draw: impl FnOnce() -> T) -> (T, bool) {
     struct Restore(Option<u64>, bool, Option<TileSample>);
     impl Drop for Restore {
         fn drop(&mut self) {
             RASTER_WORK.with(|w| w.set(self.0));
-            REFUSED.with(|r| r.set(self.1));
+            APPROXIMATED.with(|r| r.set(self.1));
             SAMPLE.with(|s| s.replace(self.2.take()));
         }
     }
-    let _restore = Restore(RASTER_WORK.with(|w| w.replace(Some(limit))), REFUSED.with(|r| r.replace(false)), SAMPLE.with(|s| s.take()));
+    let _restore = Restore(RASTER_WORK.with(|w| w.replace(Some(limit))), APPROXIMATED.with(|r| r.replace(false)), SAMPLE.with(|s| s.take()));
     let value = draw();
-    (!REFUSED.with(Cell::get)).then_some(value)
+    (value, APPROXIMATED.with(Cell::get))
 }
 
-/// Whether this export encountered a tile with no bounded fallback.
-pub fn raster_refused() -> bool {
-    REFUSED.with(Cell::get)
+/// Run `f`, which draws a changed copy of a document (something hidden, an opacity set) or the
+/// same one in another state, with a sample slot of its own: what it draws never reuses a tile
+/// drawn of the document as it was, and the export's sample is back afterwards.
+pub fn with_fresh_samples<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<TileSample>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SAMPLE.with(|s| s.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(SAMPLE.with(|s| s.take()));
+    f()
 }
 
 fn allow_tile_work(cost: impl FnOnce() -> u64) -> bool {
     let Some(left) = RASTER_WORK.with(Cell::get) else { return true };
-    if left == 0 || raster_refused() {
+    if left == 0 {
         return false;
     }
     if let Some(next) = left.checked_sub(cost()) {
@@ -113,18 +126,9 @@ pub fn cell_pixmap(
     let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
     let cell = pt.cell(src.width, src.height, w, h)?;
     let time_key = (time, shader_time);
+    let depth_key = (DEPTH.with(Cell::get), crate::draw::layer_depth());
     if !allow_tile_work(|| (doc.subtree(src.id).len() as u64).saturating_mul(cell.tiles.len() as u64)) {
-        let cached = SAMPLE.with(|s| {
-            let sample = s.borrow();
-            let sample = sample.as_ref()?;
-            (sample.source == pt.source && sample.cell == cell && sample.time == time_key).then(|| sample.pix.clone())
-        });
-        let Some(pix) = cached else {
-            REFUSED.with(|r| r.set(true));
-            return None;
-        };
-        let scale = (f64::from(pix.width()) / cell.size.0, f64::from(pix.height()) / cell.size.1);
-        return Some((pix, cell, scale));
+        return approximate(pt.source, cell, time_key, depth_key);
     }
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let k = scale.min(MAX_CELL_PX / cell.size.0.max(cell.size.1));
@@ -164,10 +168,29 @@ pub fn cell_pixmap(
         }
         Some(())
     })?;
-    if RASTER_WORK.with(|w| w.get().is_some()) && !raster_refused() {
-        SAMPLE.with(|s| s.replace(TileSample::new(pt.source, &cell, time_key, &pix)));
+    if RASTER_WORK.with(|w| w.get().is_some()) {
+        SAMPLE.with(|s| s.replace(TileSample::new(pt.source, &cell, time_key, depth_key, &pix)));
     }
     Some((pix, cell, (kx, ky)))
+}
+
+/// A tile past the allowance: the sample of the same tile drawn before, else one transparent pixel
+/// (the paint is left out). Kept out of [`cell_pixmap`]'s own frame, which sits at the bottom of deep
+/// layer nests.
+#[inline(never)]
+fn approximate(source: u64, cell: PatternCell, time: (f64, f64), depth: (u32, usize)) -> Option<(Pixmap, PatternCell, (f64, f64))> {
+    APPROXIMATED.with(|r| r.set(true));
+    let cached = SAMPLE.with(|s| {
+        let sample = s.borrow();
+        let sample = sample.as_ref()?;
+        (sample.source == source && sample.cell == cell && sample.time == time && sample.depth == depth).then(|| sample.pix.clone())
+    });
+    let pix = match cached {
+        Some(pix) => pix,
+        None => Pixmap::new(1, 1)?,
+    };
+    let scale = (f64::from(pix.width()) / cell.size.0, f64::from(pix.height()) / cell.size.1);
+    Some((pix, cell, scale))
 }
 
 /// The shader for pattern `pt` on a `w`×`h` box shown at `scale` device pixels per unit.
@@ -180,15 +203,14 @@ pub fn prepare(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64, ti
 #[cfg(test)]
 #[test]
 fn nested_raster_patterns_share_the_export_budget() {
-    let result = with_raster_budget(5, || {
+    let ((), approximated) = with_raster_budget(5, || {
         assert!(allow_tile_work(|| 3));
         assert_eq!(nested(|| Some(allow_tile_work(|| 2))), Some(true));
         assert!(!allow_tile_work(|| 1));
-        assert!(!allow_tile_work(|| panic!("do not rescan after refusal")));
-        REFUSED.with(|r| r.set(true));
+        assert!(!allow_tile_work(|| panic!("do not rescan once the allowance is spent")));
     });
-    assert_eq!(result, None);
-    assert_eq!(with_raster_budget(5, || allow_tile_work(|| 5)), Some(true));
+    assert!(!approximated, "only a tile that was drawn coarser or left out counts");
+    assert_eq!(with_raster_budget(5, || allow_tile_work(|| 5)), (true, false));
     assert!(allow_tile_work(|| panic!("ordinary drawing needs no export scan")));
 }
 
@@ -205,23 +227,27 @@ fn nested_raster_patterns_reuse_only_a_matching_completed_tile() {
     let other = doc.create(page, NodeKind::Rectangle, "other", 0.0, 0.0, 128.0, 128.0).unwrap();
     let PaintKind::Pattern(other) = Paint::pattern(other.0).kind else { panic!("pattern") };
     let draw = |time| cell_pixmap(&doc, &pt, 128.0, 128.0, 1.0, time, 0.0);
+    let left_out = |pix: &Pixmap| pix.width() == 1 && pix.pixels().iter().all(|p| p.alpha() == 0);
     let cost = pt.cell(128.0, 128.0, 128.0, 128.0).unwrap().tiles.len() as u64;
-    let result = with_raster_budget(cost, || {
+    let (_, approximated) = with_raster_budget(cost, || {
         let original = draw(0.0).unwrap().0;
+        assert_eq!(original.width(), 128);
         let coarse = draw(0.0).unwrap().0;
         assert_eq!(coarse.width(), 64);
         assert_eq!(coarse.pixels().first(), original.pixels().first());
-        assert!(!raster_refused());
-        assert!(draw(1.0).is_none());
-        assert!(raster_refused());
+        // Another frame, source or pattern level has no sample: the paint is left out.
+        assert!(left_out(&draw(1.0).unwrap().0));
+        assert!(left_out(&cell_pixmap(&doc, &other, 128.0, 128.0, 1.0, 0.0, 0.0).unwrap().0));
+        assert_eq!(nested(|| Some(draw(0.0).unwrap().0.width())), Some(1));
     });
-    assert!(result.is_none());
-    assert!(with_raster_budget(0, || draw(0.0)).is_none());
-    assert!(
-        with_raster_budget(cost, || {
-            assert!(draw(0.0).is_some());
-            assert!(cell_pixmap(&doc, &other, 128.0, 128.0, 1.0, 0.0, 0.0).is_none());
-        })
-        .is_none()
-    );
+    assert!(approximated);
+    let (pix, approximated) = with_raster_budget(0, || draw(0.0).unwrap().0);
+    assert!(left_out(&pix) && approximated);
+    // A copy of the document drawn in another state never reads the export's sample, nor replaces it.
+    let (_, approximated) = with_raster_budget(cost, || {
+        assert_eq!(draw(0.0).unwrap().0.width(), 128);
+        assert!(left_out(&with_fresh_samples(|| draw(0.0)).unwrap().0));
+        assert_eq!(draw(0.0).unwrap().0.width(), 64);
+    });
+    assert!(approximated);
 }
