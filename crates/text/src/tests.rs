@@ -577,6 +577,60 @@ fn arrows_move_visually_through_right_to_left_runs() {
 }
 
 #[test]
+fn visual_steps_use_the_first_owner_of_a_wrapped_cluster() {
+    use crate::fontdb::fallback_tests::synthetic_font_with;
+    use crate::layout::{CARET_EDGES, CARET_POSITIONS};
+    let family = "Caret Cluster Test";
+    load_font_bytes(synthetic_font_with(family, 500, &[], &[]));
+    let mut l = shaped(family, "A", &[]);
+    let a = Glyph { char_start: 0, char_end: 4, x: 10.0, advance: 40.0, rtl: true, ..l.glyphs[0].clone() };
+    let b = Glyph { char_start: 2, char_end: 6, x: 100.0, ..a.clone() };
+    l.glyphs = vec![a, b.clone(), Glyph { x: 150.0, ..b }];
+    let first = Line { char_start: 0, char_end: 4, glyph_start: 0, glyph_end: 1, rtl: true, ..l.lines[0].clone() };
+    l.lines = vec![first.clone(), Line { char_start: 2, char_end: 8, glyph_start: 1, glyph_end: 3, x: 100.0, width: 90.0, ..first }];
+    assert_eq!(l.caret(2), (30.0, 0));
+    assert_eq!(l.caret(4), (120.0, 1));
+    assert_eq!(l.caret(6), (100.0, 1));
+    for (index, right, next, edges) in [(4, true, 3, 2), (5, false, 6, 2), (6, false, 2, 3), (6, true, 5, 3)] {
+        CARET_POSITIONS.set(0);
+        CARET_EDGES.set(0);
+        assert_eq!(l.visual_step(index, right), Some(next));
+        assert_eq!(CARET_POSITIONS.get(), 4);
+        assert_eq!(CARET_EDGES.get(), edges);
+    }
+}
+
+#[test]
+fn visual_steps_treat_hidden_soft_hyphens_like_the_caret() {
+    use crate::fontdb::fallback_tests::synthetic_font_with;
+    let family = "Caret Gap Test";
+    load_font_bytes(synthetic_font_with(family, 500, &[], &[]));
+    let mut l = shaped(family, "A", &[]);
+    let first = Glyph { char_start: 0, char_end: 1, x: 20.0, advance: 10.0, rtl: true, ..l.glyphs[0].clone() };
+    let last = Glyph { char_start: 2, char_end: 3, x: 0.0, ..first.clone() };
+    // Glyphs in visual order: no glyph occupies the hidden soft hyphen at index 1.
+    l.glyphs = vec![last, first];
+    l.lines = vec![Line { char_start: 0, char_end: 3, glyph_start: 0, glyph_end: 2, rtl: true, x: 0.0, width: 30.0, ..l.lines[0].clone() }];
+    assert_eq!((0..=3).map(|i| l.caret(i).0).collect::<Vec<_>>(), [30.0, 10.0, 10.0, 0.0]);
+    // At equal screen positions the earliest logical index wins.
+    assert_eq!(l.visual_step(0, false), Some(1));
+    assert_eq!(l.visual_step(3, true), Some(1));
+    for index in 0..=3 {
+        let x = l.caret(index).0;
+        for right in [false, true] {
+            let want = (0..=3)
+                .filter(|i| *i != index)
+                .map(|i| (i, l.caret(i).0))
+                .filter(|(_, cx)| if right { *cx > x + 0.01 } else { *cx < x - 0.01 })
+                .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()).then(a.0.cmp(&b.0)))
+                .map(|(i, _)| i)
+                .unwrap_or(if right { index.saturating_sub(1) } else { index + 1 });
+            assert_eq!(l.visual_step(index, right), Some(want), "{index}, right={right}");
+        }
+    }
+}
+
+#[test]
 fn selection_through_text_end_stays_inside_auto_width_box() {
     if !have_fonts() {
         return;

@@ -107,7 +107,45 @@ pub struct Decoration {
 /// Most dots or wave samples drawn for one decoration.
 const MAX_DECO_STEPS: usize = 2_500;
 
+/// Most dots and wave samples all the decorations of one layout may draw together; a decoration
+/// past it is drawn as a solid line, so many long dotted or wavy lines can't add up to unbounded
+/// geometry (a page of ordinary dotted underlines stays far below it).
+const MAX_LAYOUT_DECO_STEPS: usize = 400_000;
+
 impl Decoration {
+    /// This decoration, drawn solid when it would take the layout past [`MAX_LAYOUT_DECO_STEPS`];
+    /// `used` is what the layout's earlier ones took.
+    pub(crate) fn within_budget(mut self, used: &mut usize) -> Decoration {
+        *used = used.saturating_add(self.steps());
+        if *used > MAX_LAYOUT_DECO_STEPS {
+            if self.kind == DecorationStyle::Wavy {
+                let cy = self.rect.center().y;
+                self.rect.y0 = cy - self.thickness / 2.0;
+                self.rect.y1 = cy + self.thickness / 2.0;
+            }
+            self.kind = DecorationStyle::Solid;
+        }
+        self
+    }
+
+    /// About how many dots or wave samples [`path`](Self::path) makes (none for a solid line).
+    fn steps(&self) -> usize {
+        let th = self.thickness.max(1e-5);
+        match self.kind {
+            DecorationStyle::Solid => 0,
+            DecorationStyle::Dotted => (((self.rect.width() - th) / (th * 2.0)).max(0.0).ceil() as usize).saturating_add(1).min(MAX_DECO_STEPS),
+            // Both edges include their first and last sample.
+            DecorationStyle::Wavy => 2 * (self.wave_geometry().2 + 1),
+        }
+    }
+
+    fn wave_geometry(&self) -> (f64, f64, usize) {
+        let amp = ((self.rect.height() - self.thickness.max(1e-5)) / 2.0).max(1e-5);
+        let period = amp * 6.0;
+        let segments = (((self.rect.width() / period) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS);
+        (amp, period, segments)
+    }
+
     /// The line's outline: a bar, a row of dots or a wave, `thickness` thick.
     pub fn path(&self) -> BezPath {
         use figcraft_geom::kurbo::Shape;
@@ -118,7 +156,7 @@ impl Decoration {
             DecorationStyle::Dotted => {
                 let mut p = BezPath::new();
                 let mut x = r.x0 + th / 2.0;
-                for _ in 0..MAX_DECO_STEPS {
+                for _ in 0..self.steps() {
                     if x > r.x1 - th / 2.0 + 1e-9 && !p.elements().is_empty() {
                         break;
                     }
@@ -128,10 +166,7 @@ impl Decoration {
                 p
             }
             DecorationStyle::Wavy => {
-                // The band holds the swing either side of the line; six swings make a wave.
-                let amp = ((r.height() - th) / 2.0).max(1e-5);
-                let period = amp * 6.0;
-                let n = (((r.width() / period) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS);
+                let (amp, period, n) = self.wave_geometry();
                 let at = |i: usize, side: f64| {
                     let x = r.x0 + r.width() * i as f64 / n as f64;
                     figcraft_geom::Point::new(x, cy + amp * (std::f64::consts::TAU * (x - r.x0) / period).sin() + side * th / 2.0)
@@ -1536,6 +1571,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
     // Decorations per contiguous glyph run of the same style on a line; a decoration colour
     // paints with a style of its own, added after the glyphs' styles.
     let mut decos = Vec::new();
+    let mut deco_steps = 0usize;
     let mut deco_styles: Vec<TextStyle> = Vec::new();
     for line in &out.lines {
         let gl = out.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
@@ -1599,7 +1635,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                 for (c0, c1) in cuts.into_iter().chain([(x1, x1)]) {
                     if c0.min(x1) > from + least(0.5) {
                         let rect = Rect::new(from, top - swing, c0.min(x1), top + th + swing);
-                        decos.push(Decoration { rect, style, kind: look.style, thickness: th });
+                        decos.push(Decoration { rect, style, kind: look.style, thickness: th }.within_budget(&mut deco_steps));
                     }
                     from = from.max(c1);
                 }
@@ -2366,6 +2402,12 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CARET_POSITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CARET_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TextLayout {
     /// A box (layout coordinates) holding everything the text paints: each glyph's advance box,
     /// grown by half its size for ascenders, descenders and overhangs, plus decorations. None when
@@ -2425,14 +2467,71 @@ impl TextLayout {
         }
         // The caret can't sit after a line's break on its own line.
         let end = if line.break_after && li + 1 < self.lines.len() { line.char_end.saturating_sub(1) } else { line.char_end };
-        let next = (line.char_start..=end.max(line.char_start))
+        // Each position's caret x, from one pass over the line's glyphs (what `caret` finds for it:
+        // the first glyph holding it); a position that is the end of a line that goes on belongs
+        // to the next line, so `caret` answers for it.
+        let from = line.char_start;
+        let last_line = li + 1 == self.lines.len();
+        let mut at: Vec<Option<f64>> = vec![None; end.max(from) - from + 1];
+        // Combining marks can all share one large cluster. Visit each position only
+        // for the first glyph covering it, including when clusters partially overlap.
+        let mut pending: std::collections::BTreeSet<usize> = (from..from + at.len()).collect();
+        // A break can split a cluster. As in caret(), the earliest line that
+        // contains a character owns it, even if the next line repeats its glyph.
+        for owner in self.lines.iter().take(li + 1) {
+            if owner.char_end <= from || owner.char_start > end {
+                continue;
+            }
+            let glyphs = self.glyphs.get(owner.glyph_start..owner.glyph_end).unwrap_or(&[]);
+            for g in glyphs.iter().filter(|g| g.char_end > g.char_start) {
+                let stop = g.char_end.min(owner.char_end);
+                while let Some(i) = pending.range(g.char_start.max(owner.char_start)..).next().copied().filter(|i| *i < stop) {
+                    #[cfg(test)]
+                    CARET_POSITIONS.set(CARET_POSITIONS.get() + 1);
+                    pending.remove(&i);
+                    if let Some(slot) = at.get_mut(i - from) {
+                        let frac = (i - g.char_start) as f64 / (g.char_end - g.char_start) as f64;
+                        let frac = if g.rtl { 1.0 - frac } else { frac };
+                        *slot = Some(g.x + g.advance * frac);
+                    }
+                }
+            }
+            self.fill_caret_gaps(owner, glyphs, &mut pending, &mut at, from);
+        }
+        let line_end = self.line_end_x(line);
+        let next = (from..=end.max(from))
             .filter(|i| *i != index)
-            .map(|i| (i, self.caret(i).0))
+            .map(|i| {
+                let cx = if i >= line.char_end && !last_line { self.caret(i).0 } else { at.get(i - from).copied().flatten().unwrap_or(line_end) };
+                (i, cx)
+            })
             .filter(|(_, cx)| if right { *cx > x + 0.01 } else { *cx < x - 0.01 })
             .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()).then(a.0.cmp(&b.0)))
             .map(|(i, _)| i);
         // At the edge: on to the next line in reading order.
         Some(next.unwrap_or(if right != line.rtl { index + 1 } else { index.saturating_sub(1) }))
+    }
+
+    /// A gap such as a hidden soft hyphen uses the next logical glyph's leading edge, or the
+    /// line's trailing edge when there is none. Visit gaps and glyph starts in order, keeping
+    /// the first glyph at each start as `caret` does, rather than scanning all glyphs per gap.
+    fn fill_caret_gaps(&self, owner: &Line, glyphs: &[Glyph], pending: &mut std::collections::BTreeSet<usize>, at: &mut [Option<f64>], from: usize) {
+        if owner.char_start >= owner.char_end || pending.range(owner.char_start..owner.char_end).next().is_none() {
+            return;
+        }
+        let mut logical: Vec<_> = glyphs.iter().filter(|g| g.char_end > g.char_start).collect();
+        logical.sort_by_key(|g| g.char_start);
+        let mut starts = logical.into_iter().peekable();
+        let mut edge = None;
+        while let Some(i) = pending.range(owner.char_start..owner.char_end).next().copied() {
+            pending.remove(&i);
+            while starts.peek().is_some_and(|g| g.char_start <= i) {
+                starts.next();
+            }
+            at[i - from] = Some(
+                starts.peek().map_or_else(|| *edge.get_or_insert_with(|| self.line_end_x(owner)), |g| if g.rtl { g.x + g.advance } else { g.x }),
+            );
+        }
     }
 
     /// Left edge of a left-to-right line's first char (its end when it has none).
@@ -2443,6 +2542,8 @@ impl TextLayout {
 
     /// Where a line's text ends: its right edge, or its left edge for a right-to-left paragraph.
     fn line_end_x(&self, line: &Line) -> f64 {
+        #[cfg(test)]
+        CARET_EDGES.set(CARET_EDGES.get() + 1);
         let glyphs = self.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]).iter().filter(|g| g.char_end > g.char_start);
         if line.rtl {
             glyphs.map(|g| g.x).fold(f64::INFINITY, f64::min).min(line.x + line.width)

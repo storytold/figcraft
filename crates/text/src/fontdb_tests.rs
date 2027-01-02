@@ -80,16 +80,38 @@ fn the_scan_reads_names_like_a_whole_file_read() {
     }
 }
 
-fn indexed_test_font(bytes: &[u8], case: &str) -> Vec<u8> {
-    struct TempFile(std::path::PathBuf);
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+struct TestFont(std::path::PathBuf);
+
+impl Drop for TestFont {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    let file = TempFile(std::env::temp_dir().join(format!("figcraft-font-index-{case}-{}.ttc", std::process::id())));
-    std::fs::write(&file.0, bytes).unwrap();
+}
+
+impl TestFont {
+    fn create(path: std::path::PathBuf, bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut writer = std::fs::File::create_new(&path)?;
+        let file = Self(path);
+        let result = writer.write_all(bytes);
+        drop(writer);
+        result?;
+        Ok(file)
+    }
+}
+
+fn indexed_test_font(bytes: &[u8], case: &str) -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!("figcraft-font-index-{case}-{}.ttc", std::process::id()));
+    let file = TestFont::create(path, bytes).unwrap();
     index_bytes(&file.0, bytes.len()).unwrap()
+}
+
+#[test]
+fn a_font_fixture_leaves_an_occupied_path_unchanged() {
+    let path = std::env::temp_dir().join(format!("figcraft-font-occupied-{}.ttc", std::process::id()));
+    let first = TestFont::create(path, b"first").unwrap();
+    assert!(matches!(TestFont::create(first.0.clone(), b"second"), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read(&first.0).unwrap(), b"first");
 }
 
 fn synthetic_font_collection(first: u32) -> Vec<u8> {
@@ -128,7 +150,9 @@ fn index_bytes_skips_collection_offsets_near_u32_max() {
 fn index_bytes_skips_a_truncated_directory_and_reads_the_next_face() {
     let mut bytes = synthetic_font_collection(100);
     bytes[100..104].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-    bytes[104..106].copy_from_slice(&2u16.to_be_bytes());
+    // 4,100 records: a 65,600-byte directory, within the read budget (the file's length plus
+    // 64 KiB) but past the file. Charged before the bounds check, it would starve the next face.
+    bytes[104..106].copy_from_slice(&4100u16.to_be_bytes());
     let indexed = indexed_test_font(&bytes, "directory");
     assert_eq!(&indexed[100..112], &bytes[100..112], "the header fits but its directory does not");
     assert_eq!(&indexed[32..76], &bytes[32..76]);
@@ -812,4 +836,24 @@ fn the_scan_tells_variable_faces_as_reading_them_does() {
         let scanned = faces_in(f.bytes).first().map(|s| s.4);
         assert_eq!(scanned, Some(read.is_variable()), "{} {}", f.family, f.style);
     }
+}
+
+#[test]
+fn index_bytes_reads_no_more_than_about_the_files_size() {
+    // A directory of 80 name records, each a different 200 kB range of a 1 MB file: the reads
+    // stop once they total about the file's size, instead of copying 16 MB.
+    let mut bytes = vec![0xAAu8; 1_000_000];
+    bytes[..12].fill(0);
+    bytes[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    bytes[4..6].copy_from_slice(&80u16.to_be_bytes());
+    for k in 0..80usize {
+        let rec = 12 + 16 * k;
+        bytes[rec..rec + 4].copy_from_slice(b"name");
+        bytes[rec + 4..rec + 16].fill(0);
+        bytes[rec + 8..rec + 12].copy_from_slice(&u32::try_from(2000 + 10_000 * k).unwrap().to_be_bytes());
+        bytes[rec + 12..rec + 16].copy_from_slice(&200_000u32.to_be_bytes());
+    }
+    let indexed = indexed_test_font(&bytes, "budget");
+    assert_eq!(indexed[240_000], 0xAA, "the first ranges are read");
+    assert_eq!(indexed[600_000], 0, "the ranges past the budget are not");
 }

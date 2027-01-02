@@ -443,6 +443,57 @@ fn decoration_shapes() {
     let count = dots.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
     assert_eq!(count, 25, "dotted: a 2 px dot every 4 px");
     let wave = Decoration { rect: Rect::new(0.0, 7.0, 100.0, 15.0), ..d(DecorationStyle::Wavy) };
-    let b = wave.path().bounding_box();
+    let mut used = 0;
+    let wave = wave.within_budget(&mut used);
+    assert_eq!(wave.kind, DecorationStyle::Wavy);
+    assert_eq!(used, 92, "the 8 px band gives 45 segments and 46 samples per edge");
+    let path = wave.path();
+    assert_eq!(used, path.elements().len() - 1, "both edges contribute samples; closing the path does not");
+    let b = path.bounding_box();
     assert!((b.x0, b.x1) == (0.0, 100.0) && b.y0 >= 7.0 - EPS && b.y1 <= 15.0 + EPS, "wavy: across, within the band {b:?}");
+}
+
+#[test]
+fn decorations_past_the_layout_budget_draw_solid() {
+    let long = |kind| Decoration { rect: Rect::new(0.0, 10.0, 1.0e6, 12.0), style: 0, kind, thickness: 2.0 };
+    let mut used = 0;
+    let mut dotted = 0;
+    for _ in 0..1000 {
+        if long(DecorationStyle::Dotted).within_budget(&mut used).kind == DecorationStyle::Dotted {
+            dotted += 1;
+        }
+    }
+    assert!(dotted > 0 && dotted < 1000, "the first ones keep their look, the rest go solid: {dotted}");
+    let band = Decoration { rect: Rect::new(0.0, 7.0, 1.0e6, 15.0), ..long(DecorationStyle::Wavy) };
+    let wavy = band.within_budget(&mut used);
+    assert_eq!(wavy.kind, DecorationStyle::Solid);
+    assert_eq!((wavy.rect.y0, wavy.rect.y1), (10.0, 12.0), "a wave drawn solid is the line, not its band");
+    // Far from the origin and wide enough to saturate the step estimate: nothing overflows, and
+    // the dots the layout's dotted lines emit together stay within its 400,000-step budget.
+    let far = |kind| Decoration { rect: Rect::new(1.0e12, 10.0, f64::MAX, 12.0), style: 0, kind, thickness: 2.0 };
+    let mut used = 0;
+    let dots: usize = (0..1000)
+        .map(|_| far(DecorationStyle::Dotted).within_budget(&mut used))
+        .filter(|d| d.kind == DecorationStyle::Dotted)
+        .map(|d| d.path().elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count())
+        .sum();
+    assert!(dots > 0 && dots <= 400_000, "{dots} dots drawn for one layout");
+    // Short lines far out, where a dot's step is lost to rounding: each draws no more dots than
+    // it is charged for.
+    let out = Decoration { rect: Rect::new(1.0e17, 10.0, 1.0e17 + 100.0, 12.0), style: 0, kind: DecorationStyle::Dotted, thickness: 2.0 };
+    assert_eq!(out.rect.x0 + 2.0 + 4.0, out.rect.x0 + 2.0, "the step is lost to rounding here");
+    let mut charged = 0;
+    let out = out.within_budget(&mut charged);
+    let drawn = out.path().elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
+    assert!(drawn <= charged, "{drawn} dots drawn, {charged} charged");
+}
+
+#[test]
+fn a_very_wide_dotted_underline_lays_out() {
+    let Some(mut t) = text("ab") else { return };
+    t.style.decoration = TextDecoration::Underline;
+    t.style.set_look(|l| l.style = DecorationStyle::Dotted);
+    t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(1.0e300);
+    let l = layout(&t, None, None);
+    assert!(l.decorations.iter().all(|d| d.path().elements().len() < 2_500 * 40), "bounded geometry");
 }
