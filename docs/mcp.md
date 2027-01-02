@@ -2810,8 +2810,10 @@ A branch is a copy of the file to try changes in, reviewed against the main file
 Branches are kept in the main `.figcraft` file (saving either tab saves the main file with its
 branches). Driven with `run_command`:
 
-- `branch.create {name?}` copies the file into a new branch tab and returns `{id, name, index}`.
-  The branch remembers the file as it is now (its base) and makes new ids in its own id space, so
+- `branch.create {name?, version?}` copies the file into a new branch tab and returns `{id, name, index}`.
+  By default it starts from the current file. In a local main tab, pass a saved version id as
+  `version` to use that checkpoint as both the starting document and merge base. Later main edits
+  stay on main. Unknown ids and live sessions refuse this option. The branch uses its own id space, so
   layers, styles and comments made on both sides never clash. Its history starts with a `Branch
   created` version.
 - `branch.list` lists the branches of the file shown (or of the file a branch tab belongs to):

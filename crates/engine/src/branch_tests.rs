@@ -29,6 +29,41 @@ fn fill(s: &Session, id: NodeId) -> String {
 }
 
 #[test]
+fn a_branch_from_a_saved_version_keeps_later_main_edits_when_merged() {
+    let mut s = Session::with_document(base());
+    let r: Vec<_> = s.doc().unwrap().nodes().filter(|n| matches!(n.kind, NodeKind::Rectangle)).map(|n| n.id).collect();
+    let version = ok(&mut s, "file.saveVersion", json!({"name":"Before"}));
+    let old = fill(&s, r[0]);
+    ok(&mut s, "fill.set", json!({"ids":[r[0]],"color":"#1243AA"}));
+    let current = fill(&s, r[0]);
+    assert_ne!(old, current);
+    for invalid in [json!("missing"), json!(null), json!(1)] {
+        assert!(s.execute("branch.create", &json!({"version":invalid})).is_err());
+    }
+    assert!(s.ds().unwrap().branches.is_empty());
+    let b = ok(&mut s, "branch.create", json!({"version":version["id"]}));
+    assert_eq!(fill(&s, r[0]), old);
+    ok(&mut s, "fill.set", json!({"ids":[r[1]],"color":"#AA3572"}));
+    let changed = fill(&s, r[1]);
+    ok(&mut s, "doc.switch", json!({"index":0}));
+    assert_eq!(fill(&s, r[0]), current);
+    let review = ok(&mut s, "branch.review", json!({"id":b["id"]}));
+    assert!(review["main"]["layers"].as_array().unwrap().iter().any(|l| l["id"] == json!(r[0])));
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":b["id"]}))["merged"], true);
+    assert_eq!(fill(&s, r[0]), current);
+    assert_eq!(fill(&s, r[1]), changed);
+}
+
+#[test]
+fn a_live_session_refuses_an_offline_version_base() {
+    let mut room = crate::collab_live_tests::Room::new(base(), 2, 7);
+    let s = room.s(0);
+    let version = ok(s, "file.saveVersion", json!({"name":"Checkpoint"}));
+    assert!(s.execute("branch.create", &json!({"version":version["id"]})).is_err());
+    assert!(s.ds().unwrap().branches.is_empty());
+}
+
+#[test]
 fn edits_on_both_sides_merge_as_one_undo_step() {
     let (mut s, id, r) = branched();
     ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#FF0000"}));

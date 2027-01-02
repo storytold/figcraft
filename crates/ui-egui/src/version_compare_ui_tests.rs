@@ -181,3 +181,27 @@ fn compare_window_closes_when_its_version_is_deleted() {
     u.frames(2, Vec::new);
     assert!(u.app.ui.version_compare.is_none());
 }
+
+#[test]
+fn the_version_menu_branches_from_the_chosen_snapshot() {
+    let (mut u, one, _) = setup();
+    crate::versions::open(&mut u.app);
+    u.ctx.enable_accesskit();
+    u.frames(2, Vec::new);
+    let more = egui::Id::unique(("version_more", one.as_str().unwrap()));
+    u.ctx.memory_mut(|m| m.request_focus(more));
+    u.frame(vec![]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "More actions for One");
+    u.key(pos2(0.0, 0.0), Key::Enter);
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let label = "Create branch from this version";
+    assert!(nodes.iter().any(|(_, n)| n.role() == Role::MenuItem && n.label() == Some(label)));
+    let item = text_at(&mut u, label);
+    click(&mut u, item);
+    let ds = u.app.session.ds().unwrap();
+    assert!(ds.branch_of.is_some());
+    let button = ds.doc.nodes().find(|n| n.name == "Button").unwrap();
+    assert_eq!(button.fills[0].solid_color().unwrap().to_hex(), "FF0000");
+    assert_ne!(u.app.session.docs[0].doc.node(button.id).unwrap().fills, button.fills);
+}

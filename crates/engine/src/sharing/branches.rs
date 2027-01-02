@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "branch.create",
             "Create branch",
-            "{name?}  a copy of the file to work on separately, opened in a new tab; it remembers the file as it is now (its base); in a live session it syncs to peers when the server supports shared branches → {id, name, index (its tab)}",
+            "{name?, version? (a saved version id, local files only)}  open a new branch tab based on that version or the current file by default; in a live session it syncs to peers when the server supports shared branches → {id, name, index (its tab)}",
             false,
             create
         ),
@@ -325,14 +325,26 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let name =
         string(p, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Branch {}", ds.branches.len() + 1));
     let name = figcraft_format::clip(&name, figcraft_format::MAX_VERSION_NAME);
-    let base = ds.document_itself().clone();
+    let main = ds.document_itself();
+    let base = match p.get("version") {
+        None => main.clone(),
+        Some(_) if live.is_some() => return Err(disabled(CMD, "a live branch must start from the current session")),
+        Some(value) => {
+            let id = value.as_str().ok_or_else(|| bad(CMD, "version must be a saved version id"))?;
+            let saved = ds.versions.iter().find(|v| v.id == id).ok_or_else(|| bad(CMD, format!("no version `{id}`")))?;
+            crate::cmd::file::read_version(saved)?
+        }
+    };
     let no_space = || disabled(CMD, "no id space left for a new branch");
     // In a live session: your own client space, far above the main file's ids there. Otherwise its
     // own id space, above every space the file, its live sessions and its branches used.
     let (client, start) = match live {
         Some(c) => (c, Some(live_window(s, ds.uid, c).ok_or_else(no_space)?)),
         None => {
-            let top = ds.branches.iter().map(|b| b.client).chain([base.highest_id_space(), base.client_id()]).max().unwrap_or(0);
+            let mut top = ds.branches.iter().map(|b| b.client).chain([main.highest_id_space(), main.client_id()]).max().unwrap_or(0);
+            if !Arc::ptr_eq(&base, main) {
+                top = top.max(base.highest_id_space()).max(base.client_id());
+            }
             (top.checked_add(1).ok_or_else(no_space)?, None)
         }
     };
