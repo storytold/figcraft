@@ -811,7 +811,7 @@ fn missing_penpot_font_warnings(doc: &Document, families: &[String]) -> Vec<Stri
 /// Link imported instances to their mains (layer sources, overrides found by comparing values),
 /// innermost first so outer instances settle last. `fig`: the document is a `.fig` file's, whose
 /// instance layers carry their mains' property bindings unless the file removed them (see
-/// [`keep_unbound_edits`]).
+/// [`keep_unbound_edits`]), and whose resized instances keep their size.
 fn link_instances(doc: &mut Document, fig: bool) {
     crate::cmd::styles::unfold_imported_bound_alpha(doc);
     crate::style_vars::after_load(doc);
@@ -824,6 +824,9 @@ fn link_instances(doc: &mut Document, fig: bool) {
     }
     if fig {
         keep_unbound_edits(doc, insts.iter().copied());
+        for &i in &insts {
+            crate::components::keep_resized(doc, i);
+        }
     }
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
 }

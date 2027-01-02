@@ -1,6 +1,6 @@
 use super::diff::{diff_groups, rebound_groups, same_explicit_weights, variable_groups};
 use super::instances::{drawn_scale, field_group, path_map};
-use super::{BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, default_instance_name, holds_content};
+use super::{BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance};
 
 /// Bounded source and parent lookups while a rebase reads an unchanged document.
 pub(super) struct RebaseSources<'a> {
@@ -280,5 +280,24 @@ pub fn rebase_instance_with(doc: &mut Document, inst: NodeId, mains: &mut MainPa
             !matches!(g.as_str(), "component" | "props" | "position") && (placed_source.is_some() || !matches!(g.as_str(), "resizing" | "modes"))
         });
         n.overrides.extend(root_groups);
+    }
+}
+
+/// Record the size of instance `inst`, just imported, as its own when it was resized: a fixed side
+/// that isn't its main's at the instance's scale. A side that hugs or fills comes from the layout,
+/// and one from the main's variable from the mode. An instance inside another follows that one.
+pub fn keep_resized(doc: &mut Document, inst: NodeId) {
+    let Some(n) = doc.node(inst).filter(|_| !inside_instance(doc, inst)) else { return };
+    let NodeKind::Instance { component, .. } = n.kind else { return };
+    let Some(m) = doc.node(component) else { return };
+    let k = drawn_scale(doc, inst, component);
+    let own = |field: &str, size: f64, main: f64, sizing: Sizing| {
+        let from_variable = n.bound.get(field).is_some_and(|v| m.bound.get(field) == Some(v));
+        sizing == Sizing::Fixed && !from_variable && (size - main * k).abs() > 1e-3 * size.abs().max(1.0)
+    };
+    if (own("width", n.width, m.width, n.child_layout.sizing_h) || own("height", n.height, m.height, n.child_layout.sizing_v))
+        && let Some(n) = doc.node_mut(inst)
+    {
+        n.overrides.insert("size".into());
     }
 }
