@@ -951,99 +951,6 @@ fn dropping_into_grid_preserves_untouched_sibling_order_and_mask_runs() {
     u.frame(vec![]);
     assert_eq!(u.app.session.doc().unwrap(), &before);
 
-    // 0b. With a hidden sibling between mask A and automatic B ([A, H, B] -> panel [B, H, A]),
-    // dropping external automatic D below B must land at [B, D, H, A] while keeping B masked by A.
-    {
-        let mut s = Session::new();
-        let grid = id(s
-            .execute(
-                "node.create",
-                &json!({"type": "frame", "name": "GridHiddenMask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
-            )
-            .unwrap());
-        let a = rect(&mut s, Some(grid), "A", 0, json!({"isMask": true, "gridColumn": 1, "gridRow": 0}));
-        let h = rect(&mut s, Some(grid), "H", 80, json!({"visible": false}));
-        let b = rect(&mut s, Some(grid), "B", 160, json!({}));
-        let d = rect(&mut s, None, "D", 320, json!({}));
-        s.execute("select.none", &json!({})).unwrap();
-
-        let mut u = Ui::new(s);
-        u.app.ui.expanded.insert(grid);
-        u.frame(vec![]);
-        assert_eq!(u.app.session.doc().unwrap().node(grid).unwrap().children, vec![a, h, b]);
-        assert_eq!(panel_order(&mut u, &[a, h, b]), vec![b, h, a]);
-
-        let before = u.app.session.doc().unwrap().clone();
-        let undo_before = u.app.session.undo_depth().0;
-        let (d_pos, below_b) = (u.row_at(d), u.row_at(b) + vec2(0.0, 6.0));
-        u.drag_to(d_pos, below_b);
-        u.button(below_b, false);
-        assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
-        assert_eq!(panel_order(&mut u, &[a, h, b, d]), vec![b, d, h, a]);
-        assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (d, 0, 1), (a, 1, 0)]);
-        let doc = u.app.session.doc().unwrap();
-        let frame = doc.node(grid).unwrap();
-        assert!(
-            doc.paint_runs(frame).into_iter().any(|run| {
-                let slice = &frame.children[run];
-                slice.first() == Some(&a) && slice.contains(&b)
-            }),
-            "B must remain inside A's mask run: {:?}",
-            frame.children
-        );
-
-        u.app.run("edit.undo", json!({}));
-        u.frame(vec![]);
-        assert_eq!(u.app.session.doc().unwrap(), &before);
-    }
-
-    // 0c. Same-grid move past a hidden sibling: stored [M, A, H, B] (automatic visible mask M,
-    // A anchored at col 0 row 1, hidden H, automatic B -> panel [M, B, H, A]). Dragging B below H
-    // requests [M, H, B, A] and must land there while keeping A, H, and B inside M's mask run.
-    {
-        let mut s = Session::new();
-        let grid = id(s
-            .execute(
-                "node.create",
-                &json!({"type": "frame", "name": "GridSameMoveMask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
-            )
-            .unwrap());
-        let m = rect(&mut s, Some(grid), "M", 0, json!({"isMask": true}));
-        let a = rect(&mut s, Some(grid), "A", 80, json!({"gridColumn": 0, "gridRow": 1}));
-        let h = rect(&mut s, Some(grid), "H", 160, json!({"visible": false}));
-        let b = rect(&mut s, Some(grid), "B", 240, json!({}));
-        s.execute("select.none", &json!({})).unwrap();
-
-        let mut u = Ui::new(s);
-        u.app.ui.expanded.insert(grid);
-        u.frame(vec![]);
-        assert_eq!(u.app.session.doc().unwrap().node(grid).unwrap().children, vec![m, a, h, b]);
-        assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, b, h, a]);
-
-        let before = u.app.session.doc().unwrap().clone();
-        let undo_before = u.app.session.undo_depth().0;
-        let (b_pos, below_h) = (u.row_at(b), u.row_at(h) + vec2(0.0, 6.0));
-        u.drag_to(b_pos, below_h);
-        u.button(below_h, false);
-        assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
-        assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, h, b, a]);
-        assert_eq!(grid_reading_cells(&u, grid), vec![(m, 0, 0), (b, 0, 1), (a, 1, 0)]);
-        let doc = u.app.session.doc().unwrap();
-        let frame = doc.node(grid).unwrap();
-        assert!(
-            doc.paint_runs(frame).into_iter().any(|run| {
-                let slice = &frame.children[run];
-                slice.first() == Some(&m) && slice.contains(&a) && slice.contains(&h) && slice.contains(&b)
-            }),
-            "A, H, and B must remain inside M's mask run: {:?}",
-            frame.children
-        );
-
-        u.app.run("edit.undo", json!({}));
-        u.frame(vec![]);
-        assert_eq!(u.app.session.doc().unwrap(), &before);
-    }
-
     // 1. Append unrelated D below C: untouched [A, B, C] stays in stored order so A still masks B.
     let undo_before = u.app.session.undo_depth().0;
     let (d_pos, below_c) = (u.row_at(d), u.row_at(c) + vec2(0.0, 6.0));
@@ -1095,7 +1002,119 @@ fn dropping_into_grid_preserves_untouched_sibling_order_and_mask_runs() {
     assert!(a_node.is_mask);
     assert_eq!((a_node.child_layout.grid_column, a_node.child_layout.grid_row), (Some(1), Some(0)));
     check_runs(&u, 0..4);
+}
 
+#[test]
+fn dropping_into_grid_with_hidden_sibling_preserves_mask_run() {
+    let rect = |s: &mut Session, parent: Option<NodeId>, name: &str, x: i32, props: serde_json::Value| {
+        let mut p = json!({"type": "rectangle", "x": x, "width": 60, "height": 30, "name": name, "props": props});
+        if let Some(pid) = parent {
+            p["parent"] = json!(pid);
+        }
+        id(s.execute("node.create", &p).unwrap())
+    };
+    // 0b. With a hidden sibling between mask A and automatic B ([A, H, B] -> panel [B, H, A]),
+    // dropping external automatic D below B must land at [B, D, H, A] while keeping B masked by A.
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "GridHiddenMask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+        )
+        .unwrap());
+    let a = rect(&mut s, Some(grid), "A", 0, json!({"isMask": true, "gridColumn": 1, "gridRow": 0}));
+    let h = rect(&mut s, Some(grid), "H", 80, json!({"visible": false}));
+    let b = rect(&mut s, Some(grid), "B", 160, json!({}));
+    let d = rect(&mut s, None, "D", 320, json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(grid);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().node(grid).unwrap().children, vec![a, h, b]);
+    assert_eq!(panel_order(&mut u, &[a, h, b]), vec![b, h, a]);
+
+    let before = u.app.session.doc().unwrap().clone();
+    let undo_before = u.app.session.undo_depth().0;
+    let (d_pos, below_b) = (u.row_at(d), u.row_at(b) + vec2(0.0, 6.0));
+    u.drag_to(d_pos, below_b);
+    u.button(below_b, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(panel_order(&mut u, &[a, h, b, d]), vec![b, d, h, a]);
+    assert_eq!(grid_reading_cells(&u, grid), vec![(b, 0, 0), (d, 0, 1), (a, 1, 0)]);
+    let doc = u.app.session.doc().unwrap();
+    let frame = doc.node(grid).unwrap();
+    assert!(
+        doc.paint_runs(frame).into_iter().any(|run| {
+            let slice = &frame.children[run];
+            slice.first() == Some(&a) && slice.contains(&b)
+        }),
+        "B must remain inside A's mask run: {:?}",
+        frame.children
+    );
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+}
+
+#[test]
+fn same_grid_move_past_hidden_sibling_preserves_mask_run() {
+    let rect = |s: &mut Session, parent: Option<NodeId>, name: &str, x: i32, props: serde_json::Value| {
+        let mut p = json!({"type": "rectangle", "x": x, "width": 60, "height": 30, "name": name, "props": props});
+        if let Some(pid) = parent {
+            p["parent"] = json!(pid);
+        }
+        id(s.execute("node.create", &p).unwrap())
+    };
+    // 0c. Same-grid move past a hidden sibling: stored [M, A, H, B] (automatic visible mask M,
+    // A anchored at col 0 row 1, hidden H, automatic B -> panel [M, B, H, A]). Dragging B below H
+    // requests [M, H, B, A] and must land there while keeping A, H, and B inside M's mask run.
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "GridSameMoveMask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+        )
+        .unwrap());
+    let m = rect(&mut s, Some(grid), "M", 0, json!({"isMask": true}));
+    let a = rect(&mut s, Some(grid), "A", 80, json!({"gridColumn": 0, "gridRow": 1}));
+    let h = rect(&mut s, Some(grid), "H", 160, json!({"visible": false}));
+    let b = rect(&mut s, Some(grid), "B", 240, json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(grid);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().node(grid).unwrap().children, vec![m, a, h, b]);
+    assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, b, h, a]);
+
+    let before = u.app.session.doc().unwrap().clone();
+    let undo_before = u.app.session.undo_depth().0;
+    let (b_pos, below_h) = (u.row_at(b), u.row_at(h) + vec2(0.0, 6.0));
+    u.drag_to(b_pos, below_h);
+    u.button(below_h, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, h, b, a]);
+    assert_eq!(grid_reading_cells(&u, grid), vec![(m, 0, 0), (b, 0, 1), (a, 1, 0)]);
+    let doc = u.app.session.doc().unwrap();
+    let frame = doc.node(grid).unwrap();
+    assert!(
+        doc.paint_runs(frame).into_iter().any(|run| {
+            let slice = &frame.children[run];
+            slice.first() == Some(&m) && slice.contains(&a) && slice.contains(&h) && slice.contains(&b)
+        }),
+        "A, H, and B must remain inside M's mask run: {:?}",
+        frame.children
+    );
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+}
+
+#[test]
+fn dropping_into_3x2_grid_preserves_mask_run_and_anchor() {
     // 4. On a 3x2 grid stored [M(mask, 1,0), A(0,1), B, C(span=2)] (panel [B, M, A, C]),
     // dropping unanchored D between M and A (at=2) finds stored si=3 ([M, A, B, D, C]),
     // keeping untouched siblings in stored order and M's mask run over A, B, D, C.
@@ -1138,6 +1157,163 @@ fn dropping_into_grid_preserves_untouched_sibling_order_and_mask_runs() {
     assert!(m_node.is_mask);
     assert_eq!((m_node.child_layout.grid_column, m_node.child_layout.grid_row), (Some(1), Some(0)));
     assert_eq!(doc2.paint_runs(doc2.node(grid3).unwrap()), std::slice::from_ref(&(0..5)));
+}
+
+#[test]
+fn grid_drag_preserves_original_z_order_across_floating_and_pinned_masks() {
+    let rect = |s: &mut Session, parent: NodeId, name: &str, x: i32, props: serde_json::Value| {
+        id(s.execute("node.create", &json!({"type": "rectangle", "parent": parent, "x": x, "width": 60, "height": 30, "name": name, "props": props}))
+            .unwrap())
+    };
+    // Stored [M1, A, F, H, B]: M1 is a floating visible mask below A's pinned group [A, F, H]
+    // (A anchored at col 0 row 2, F auto, H absolute, B auto -> panel [M1, F, B, H, A]).
+    // Dragging B below H requests [M1, F, H, B, A] and must keep M1 below A at index 0.
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "GridZOrderMasks", "width": 240, "height": 260, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+        )
+        .unwrap());
+    let m1 = rect(&mut s, grid, "M1", 0, json!({"isMask": true}));
+    let a = rect(&mut s, grid, "A", 80, json!({"isMask": true, "gridColumn": 0, "gridRow": 2}));
+    let f = rect(&mut s, grid, "F", 160, json!({}));
+    let h = rect(&mut s, grid, "H", 240, json!({"absolute": true}));
+    let b = rect(&mut s, grid, "B", 320, json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(grid);
+    u.frame(vec![]);
+    assert_eq!(panel_order(&mut u, &[m1, a, f, h, b]), vec![m1, f, b, h, a]);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.paint_runs(doc.node(grid).unwrap()), vec![0..1, 1..5]);
+
+    let before = doc.clone();
+    let undo_before = u.app.session.undo_depth().0;
+    let (b_pos, below_h) = (u.row_at(b), u.row_at(h) + vec2(0.0, 6.0));
+    u.drag_to(b_pos, below_h);
+    u.button(below_h, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(panel_order(&mut u, &[m1, a, f, h, b]), vec![m1, f, h, b, a]);
+    let doc = u.app.session.doc().unwrap();
+    let frame = doc.node(grid).unwrap();
+    assert_eq!(frame.children, vec![m1, a, h, b, f]);
+    assert_eq!(doc.paint_runs(frame), vec![0..1, 1..5]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+}
+
+#[test]
+fn grid_drag_with_two_masks_keeps_absolute_child_under_anchored_mask() {
+    let rect = |s: &mut Session, parent: NodeId, name: &str, x: i32, props: serde_json::Value| {
+        id(s.execute("node.create", &json!({"type": "rectangle", "parent": parent, "x": x, "width": 60, "height": 30, "name": name, "props": props}))
+            .unwrap())
+    };
+    // 0d. Two visible masks with an absolute child under the anchored mask: stored [M, A, H, B]
+    // (M auto mask, A anchored mask at col 0 row 1, absolute H masked by A, auto B -> panel
+    // [M, B, H, A]). Dragging B below H requests [M, H, B, A] and must keep H (and B) under A.
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "GridTwoMasks", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+        )
+        .unwrap());
+    let m = rect(&mut s, grid, "M", 0, json!({"isMask": true}));
+    let a = rect(&mut s, grid, "A", 80, json!({"isMask": true, "gridColumn": 0, "gridRow": 1}));
+    let h = rect(&mut s, grid, "H", 160, json!({"absolute": true}));
+    let b = rect(&mut s, grid, "B", 240, json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(grid);
+    u.frame(vec![]);
+    assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, b, h, a]);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.paint_runs(doc.node(grid).unwrap()), vec![0..1, 1..4]);
+
+    let before = doc.clone();
+    let undo_before = u.app.session.undo_depth().0;
+    let (b_pos, below_h) = (u.row_at(b), u.row_at(h) + vec2(0.0, 6.0));
+    u.drag_to(b_pos, below_h);
+    u.button(below_h, false);
+    assert_eq!(u.app.session.undo_depth().0, undo_before + 1);
+    assert_eq!(panel_order(&mut u, &[m, a, h, b]), vec![m, h, b, a]);
+    assert_eq!(grid_reading_cells(&u, grid), vec![(m, 0, 0), (b, 0, 1), (a, 1, 0)]);
+    let doc = u.app.session.doc().unwrap();
+    let frame = doc.node(grid).unwrap();
+    assert_eq!(frame.children, vec![a, h, b, m]);
+    assert_eq!(doc.paint_runs(frame), vec![0..3, 3..4]);
+
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+}
+
+#[test]
+fn grid_drag_refuses_impossible_mask_boundary_crossings() {
+    let rect = |s: &mut Session, parent: NodeId, name: &str, x: i32, props: serde_json::Value| {
+        id(s.execute("node.create", &json!({"type": "rectangle", "parent": parent, "x": x, "width": 60, "height": 30, "name": name, "props": props}))
+            .unwrap())
+    };
+    // 0e. Impossible mask-boundary crossings refuse to commit instead of altering mask membership.
+    // Case 1: dragging B below H would unmask untouched H.
+    let mut s = Session::new();
+    let grid = id(s
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "GridNoUnmask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+        )
+        .unwrap());
+    let m = rect(&mut s, grid, "M", 0, json!({"isMask": true, "gridColumn": 1, "gridRow": 0}));
+    let h = rect(&mut s, grid, "H", 80, json!({"absolute": true}));
+    let b = rect(&mut s, grid, "B", 160, json!({}));
+    s.execute("select.none", &json!({})).unwrap();
+
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(grid);
+    u.frame(vec![]);
+    assert_eq!(panel_order(&mut u, &[m, h, b]), vec![b, h, m]);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.paint_runs(doc.node(grid).unwrap()), vec![0..3]);
+    let before = doc.clone();
+    let undo_before = u.app.session.undo_depth().0;
+    let (b_pos, below_h) = (u.row_at(b), u.row_at(h) + vec2(0.0, 6.0));
+    u.drag_to(b_pos, below_h);
+    u.button(below_h, false);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+    assert_eq!(u.app.session.undo_depth().0, undo_before);
+
+    // Case 2: dragging B below H would mask untouched unmasked U.
+    let mut s2 = Session::new();
+    let grid2 = id(s2
+        .execute(
+            "node.create",
+            &json!({"type": "frame", "name": "GridNoMask", "width": 240, "height": 220, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 3}}),
+        )
+        .unwrap());
+    let u_node = rect(&mut s2, grid2, "U", 0, json!({"gridColumn": 0, "gridRow": 1}));
+    let a = rect(&mut s2, grid2, "A", 80, json!({"isMask": true, "gridColumn": 1, "gridRow": 1}));
+    let h2 = rect(&mut s2, grid2, "H", 160, json!({"absolute": true}));
+    let b2 = rect(&mut s2, grid2, "B", 240, json!({}));
+    s2.execute("select.none", &json!({})).unwrap();
+
+    let mut u2 = Ui::new(s2);
+    u2.app.ui.expanded.insert(grid2);
+    u2.frame(vec![]);
+    assert_eq!(panel_order(&mut u2, &[u_node, a, h2, b2]), vec![b2, u_node, h2, a]);
+    let doc2 = u2.app.session.doc().unwrap();
+    assert_eq!(doc2.paint_runs(doc2.node(grid2).unwrap()), vec![0..1, 1..4]);
+    let before2 = doc2.clone();
+    let undo_before2 = u2.app.session.undo_depth().0;
+    let (b2_pos, below_h2) = (u2.row_at(b2), u2.row_at(h2) + vec2(0.0, 6.0));
+    u2.drag_to(b2_pos, below_h2);
+    u2.button(below_h2, false);
+    assert_eq!(u2.app.session.doc().unwrap(), &before2);
+    assert_eq!(u2.app.session.undo_depth().0, undo_before2);
 }
 
 #[test]
