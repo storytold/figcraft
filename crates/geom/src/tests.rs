@@ -132,8 +132,25 @@ fn smoothing_stays_in_bounds_and_reduces_area_less_than_sharp() {
     assert!(a1 < a0);
 }
 
+/// A capsule has no room for smoothing up its short sides, only along the long ones.
+#[test]
+fn each_side_of_a_corner_is_smoothed_as_far_as_it_has_room() {
+    let left =
+        |p: &BezPath| p.elements().iter().filter_map(kurbo::PathEl::end_point).filter(|p| p.y.abs() < 1e-9).map(|p| p.x).fold(f64::MAX, f64::min);
+    let (both, by_side) = (rounded_rect(100.0, 40.0, [20.0; 4], 0.6), rounded_rect_by_side(100.0, 40.0, [20.0; 4], 0.6));
+    // The top side starts where the smoothing ends: 1.6 radii in, not one.
+    assert!((left(&both) - 20.0).abs() < 1e-9 && (left(&by_side) - 32.0).abs() < 1e-9, "{} {}", left(&both), left(&by_side));
+    assert!(area(&by_side) < area(&both) && by_side.bounding_box() == Rect::new(0.0, 0.0, 100.0, 40.0));
+    // Up and down there is no room: the ends still reach half way, as half circles.
+    assert!(by_side.contains(Point::new(1e-3, 20.0)) && !by_side.contains(Point::new(1e-3, 19.0)));
+    // With room on both sides, it is the same corner.
+    let (a, b) = (rounded_rect(100.0, 90.0, [20.0; 4], 0.6), rounded_rect_by_side(100.0, 90.0, [20.0; 4], 0.6));
+    assert_eq!(a.elements(), b.elements());
+}
+
 #[test]
 fn degenerate_inputs_dont_panic() {
+    let _ = rounded_rect_by_side(f64::NAN, -1.0, [f64::INFINITY; 4], f64::NAN);
     let _ = rounded_rect(f64::NAN, -1.0, [f64::INFINITY; 4], f64::NAN);
     let _ = rounded_rect(0.0, 0.0, [5.0; 4], 0.5);
     let _ = polygon_points(0.0, 0.0, 0);

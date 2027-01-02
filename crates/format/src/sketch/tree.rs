@@ -343,7 +343,8 @@ pub(crate) fn is_frame(l: &Value) -> bool {
 }
 
 /// Corners kept in the style (Sketch 2025+: one radius for all, or one per corner from the top
-/// left, clockwise) on shapes and frames that have corners; smooth corners keep their smoothing,
+/// left, clockwise) on shapes and frames that have corners; smooth corners keep their smoothing
+/// (on each side as far as it has room, so a capsule's ends ease into its long sides),
 /// and angled, inside-square and inside-arc corners stay live as that corner style.
 pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
     let Some(c) = l.get("style").and_then(|s| s.get("corners")) else { return };
@@ -378,6 +379,7 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         Some(1) => {
             if let Some(sm) = c.get("smoothing").and_then(Value::as_f64).filter(|v| v.is_finite()) {
                 node.insert("cornerSmoothing".into(), json!(sm.clamp(0.0, 1.0)));
+                node.insert("cornerSmoothingBySide".into(), json!(true));
             }
         }
         Some(2) => _ = node.insert("cornerStyle".into(), json!("chamfer")),
@@ -751,7 +753,7 @@ fn clipped_content(node: &mut JsonMap<String, Value>, abs: &Value) {
     content.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
     content.insert("clipsContent".into(), json!(true));
     content.insert("fills".into(), json!([]));
-    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerStyle"] {
+    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerSmoothingBySide", "cornerStyle"] {
         if let Some(v) = node.get(k) {
             content.insert(k.into(), v.clone());
         }

@@ -6,7 +6,7 @@ use figcraft_doc::StrokeAlign;
 use figcraft_geom::kurbo::{BezPath, Point, Shape};
 use figcraft_geom::rounded_rect;
 
-use crate::{rect_side_strokes, rounded_side_strokes};
+use crate::{rect_side_strokes, rounded_side_strokes, side_strokes_along};
 
 const W: f64 = 120.0;
 const H: f64 = 60.0;
@@ -107,6 +107,31 @@ fn center_and_outside_strokes_follow_smoothed_corners() {
         let outer = area(&rounded_rect(W + 2.0 * out, H + 2.0 * out, [16.0 + out; 4], 0.6));
         let hole = area(&rounded_rect(W - 2.0 * inset, H - 2.0 * inset, [16.0 - inset; 4], 0.6));
         assert!((a - (outer - hole)).abs() < 1e-3, "{align:?}: {a} vs {}", outer - hole);
+    }
+}
+
+/// A border on one side, outside the box: whole along its side, tapering through the two corners
+/// next to it, and nothing past them, however the corners are smoothed.
+#[test]
+fn a_smoothed_box_with_an_outside_border_on_one_side_paints_nothing_along_the_others() {
+    let (w, h, r) = (1000.0, 400.0, 150.0);
+    for (rounded, name) in [(rounded_rect as fn(f64, f64, [f64; 4], f64) -> BezPath, "even"), (figcraft_geom::rounded_rect_by_side, "by side")] {
+        for r in [r, 200.0] {
+            let shape = rounded(w, h, [r; 4], 0.6);
+            for side in 0..4 {
+                let mut sides = [0.0; 4];
+                sides[side] = 20.0;
+                let border = side_strokes_along(rounded, w, h, [r; 4], 0.6, sides, StrokeAlign::Outside);
+                let middle = [(500.0, -10.0), (1010.0, 200.0), (500.0, 410.0), (-10.0, 200.0)][side];
+                assert!(painted(&border, middle.0, middle.1), "{name} {r}, side {side}");
+                let grid = (-15..515).flat_map(|i| (-15..215).map(move |j| Point::new(f64::from(i) * 2.0 + 1.0, f64::from(j) * 2.0 + 1.0)));
+                // Past the corners' radius, on the shape or away from the bordered side.
+                let far = |p: &Point| [p.y > r, p.x < w - r, p.y < h - r, p.x > r][side];
+                let near = |p: &Point| [p.y < 0.0, p.x > w, p.y > h, p.x < 0.0][side];
+                let stray = grid.filter(|p| painted(&border, p.x, p.y) && ((far(p) && !near(p)) || shape.winding(*p) != 0)).count();
+                assert_eq!(stray, 0, "{name} {r}, side {side}");
+            }
+        }
     }
 }
 

@@ -15,7 +15,13 @@ pub fn shape_path(n: &Node) -> Option<BezPath> {
         | NodeKind::Component { .. }
         | NodeKind::ComponentSet { .. }
         | NodeKind::Instance { .. }
-        | NodeKind::Section { .. } => figcraft_geom::styled_rect(w, h, c.radii, c.smoothing, c.style),
+        | NodeKind::Section { .. } => {
+            if c.smooth_by_side && c.style.is_round() {
+                figcraft_geom::rounded_rect_by_side(w, h, c.radii, c.smoothing)
+            } else {
+                figcraft_geom::styled_rect(w, h, c.radii, c.smoothing, c.style)
+            }
+        }
         NodeKind::Slice => figcraft_geom::rounded_rect(w, h, [0.0; 4], 0.0),
         NodeKind::Ellipse { start, sweep, inner } => figcraft_geom::ellipse(w, h, *start, *sweep, *inner),
         NodeKind::Polygon { count } => figcraft_geom::smoothed_polygon(&figcraft_geom::polygon_points(w, h, *count), c.radii[0], c.smoothing),

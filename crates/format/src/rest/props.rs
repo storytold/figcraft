@@ -462,6 +462,7 @@ pub(super) fn corners(v: &Value, c: &mut figcraft_doc::Corners) {
     if let Some(s) = num(v, "cornerSmoothing") {
         c.smoothing = s.clamp(0.0, 1.0);
     }
+    c.smooth_by_side = v.get("cornerSmoothingBySide").and_then(Value::as_bool).unwrap_or(c.smooth_by_side);
     if let Some(style) = v.get("cornerStyle").and_then(|s| serde_json::from_value(s.clone()).ok()) {
         c.style = style;
     }

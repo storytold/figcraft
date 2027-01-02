@@ -135,6 +135,16 @@ pub fn rounded_rect(width: f64, height: f64, radii: Radii, smoothing: f64) -> Be
 
 /// A rectangle with editable corner cuts. Smoothing applies to round corners.
 pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style: CornerStyle) -> BezPath {
+    cornered_rect(width, height, radii, smoothing, style, false)
+}
+
+/// [`rounded_rect`] with each side of a corner smoothed as far as that side has room, not both only
+/// as far as the shorter one allows: a capsule's ends ease into its long sides.
+pub fn rounded_rect_by_side(width: f64, height: f64, radii: Radii, smoothing: f64) -> BezPath {
+    cornered_rect(width, height, radii, smoothing, CornerStyle::Round, true)
+}
+
+fn cornered_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style: CornerStyle, by_side: bool) -> BezPath {
     let w = bounded(width).max(0.0);
     let h = bounded(height).max(0.0);
     let mut path = BezPath::new();
@@ -158,13 +168,18 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
         (Point::new(0.0, h), Vec2::new(-1.0, 0.0), Vec2::new(0.0, -1.0), radii[3]),
         (Point::new(0.0, 0.0), Vec2::new(0.0, -1.0), Vec2::new(1.0, 0.0), radii[0]),
     ];
-    let room = corner_room(w, h, radii);
-    let first = corner_profile(radii[0], s, room[0]);
+    // Each corner's profile along the side it is reached by and the one it is left by.
+    let (across, down) = corner_room(w, h, radii);
+    let profiles = |i: usize, r: f64| {
+        let (x, y) = if by_side { (across[i], down[i]) } else { (across[i].min(down[i]), across[i].min(down[i])) };
+        let (x, y) = (corner_profile(r, s, x), corner_profile(r, s, y));
+        if i % 2 == 1 { (x, y) } else { (y, x) }
+    };
     // Start on the top edge just after the top-left corner.
-    path.move_to((first.p, 0.0));
+    path.move_to((profiles(0, radii[0]).1.p, 0.0));
     for (i, (c, din, dout, r)) in corners.into_iter().enumerate() {
         if style.is_round() {
-            append_corner(&mut path, c, din, dout, &corner_profile(r, s, room[(i + 1) % 4]));
+            append_corner(&mut path, c, din, dout, profiles((i + 1) % 4, r));
         } else if r == 0.0 {
             path.line_to(c);
         } else {
@@ -227,16 +242,15 @@ fn fit_cuts(w: f64, h: f64, mut r: Radii, style: CornerStyle) -> Radii {
     r
 }
 
-/// How far along its sides each corner of `fit_radii` output may reach with its smoothing: its
-/// share of each side, split in proportion to the two radii there (half for equal radii).
-fn corner_room(w: f64, h: f64, r: Radii) -> Radii {
+/// How far along its sides, across and down, each corner of `fit_radii` output may reach with its
+/// smoothing: its share of each side, split in proportion to the two radii there (half for equal
+/// radii).
+fn corner_room(w: f64, h: f64, r: Radii) -> (Radii, Radii) {
     let share = |own: f64, other: f64, side: f64| if own + other > 0.0 { side * own / (own + other) } else { side };
-    [
-        share(r[0], r[1], w).min(share(r[0], r[3], h)),
-        share(r[1], r[0], w).min(share(r[1], r[2], h)),
-        share(r[2], r[3], w).min(share(r[2], r[1], h)),
-        share(r[3], r[2], w).min(share(r[3], r[0], h)),
-    ]
+    (
+        [share(r[0], r[1], w), share(r[1], r[0], w), share(r[2], r[3], w), share(r[3], r[2], w)],
+        [share(r[0], r[3], h), share(r[1], r[2], h), share(r[2], r[1], h), share(r[3], r[0], h)],
+    )
 }
 
 /// The smoothed-corner profile along one corner (lengths measured from the corner point).
@@ -275,20 +289,22 @@ fn corner_profile(r: f64, smoothing: f64, max_p: f64) -> CornerProfile {
     CornerProfile { r, p, a, b, c, d }
 }
 
-fn append_corner(path: &mut BezPath, corner: Point, din: Vec2, dout: Vec2, prof: &CornerProfile) {
+/// The `corner` reached along `din` with the profile `to` and left along `dout` with `from`.
+fn append_corner(path: &mut BezPath, corner: Point, din: Vec2, dout: Vec2, (to, from): (CornerProfile, CornerProfile)) {
     // position = corner - back * din + side * dout
     let at = |back: f64, side: f64| corner - din * back + dout * side;
-    if prof.r <= 0.0 {
+    if to.r <= 0.0 {
         path.line_to(corner);
         return;
     }
-    let CornerProfile { r, p, a, b, c, d } = *prof;
+    let CornerProfile { r, p, a, b, c, d } = to;
     let start = at(p, 0.0);
     path.line_to(start);
     let p3 = at(p - a - b - c, d);
     if a + b + c > 1e-9 {
         path.curve_to(at(p - a, 0.0), at(p - a - b, 0.0), p3);
     }
+    let CornerProfile { p, a, b, c, d, .. } = from;
     let p4 = at(d, p - a - b - c);
     let center = at(r, r);
     let a0 = (p3 - center).atan2();
