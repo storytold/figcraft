@@ -150,6 +150,9 @@ screen lists them under **Online**:
   (removed, or expired unopened) reads **No longer on the server** and can be cleared from the
   list. A server that can't be reached says so above the list, with **Try again**; the rows still
   show what this computer remembers.
+- In **Files on a server…**, use **Search server files** to filter the loaded names locally.
+  Escape clears a search. Choose **Alphabetical**, **Date created** or **Last modified** to order
+  the list. Dates show the newest files first. Sorting and searching send no requests to the server.
 - **Tabs** of files in a live session carry a small mark after the name: waves for a session
   others get into (a file you share or joined), a closed ring for a file of yours on a server that
   only you get into now. Messages about a file that isn't in front name it ("Ada joined
