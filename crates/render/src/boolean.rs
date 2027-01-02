@@ -229,9 +229,18 @@ fn fold_keys(operands: &[(BezPath, BoolOp)]) -> Vec<u64> {
         .collect()
 }
 
+/// Most path elements the prefixes of one fold may hold together while it runs: about 56 MB, far
+/// above a real design's fold and well below what [`FoldBudget`] alone lets a cold fold keep.
+const MAX_RETAINED_PREFIX_ELEMENTS: usize = 1_000_000;
+
 /// The fold of two or more `operands` from the longest cached prefix (`keys`: [`fold_keys`]); the
 /// steps it computes count against one [`FoldBudget`].
 fn fold_from_cache(operands: &[(BezPath, BoolOp)], keys: &[u64]) -> Result<BezPath, PathOpsError> {
+    fold_from_cache_retaining(operands, keys, MAX_RETAINED_PREFIX_ELEMENTS)
+}
+
+/// [`fold_from_cache`], keeping prefixes while they hold at most `allowance` path elements together.
+fn fold_from_cache_retaining(operands: &[(BezPath, BoolOp)], keys: &[u64], allowance: usize) -> Result<BezPath, PathOpsError> {
     let hit = {
         let mut c = locked(cache());
         keys.iter().enumerate().skip(1).rev().find_map(|(i, k)| c.get(*k).map(|p| (i, p)))
@@ -246,15 +255,56 @@ fn fold_from_cache(operands: &[(BezPath, BoolOp)], keys: &[u64]) -> Result<BezPa
     };
     let mut budget = FoldBudget::default();
     let mut fresh = Vec::new();
-    for ((p, op), key) in operands.iter().zip(keys).skip(start + 1) {
+    // Every prefix is kept for the next draw, but the copies a fold holds before it finishes are
+    // bounded: disjoint operands make each prefix longer than the last, so all of them together
+    // grow with the square of the operands. Past the allowance only the result is kept.
+    let mut retained = 0usize;
+    let last = operands.len().saturating_sub(1);
+    for (i, ((p, op), key)) in operands.iter().zip(keys).enumerate().skip(start + 1) {
         STEPS.with(|s| s.set(s.get() + 1));
         budget.spend(&acc, p)?;
         acc = figcraft_pathops::boolean_step(&acc, p, *op)?;
-        fresh.push((*key, Arc::new(acc.clone())));
+        retained = retained.saturating_add(acc.elements().len());
+        if retained <= allowance || i == last {
+            fresh.push((*key, Arc::new(acc.clone())));
+        }
     }
     let mut c = locked(cache());
     for (k, p) in fresh {
         c.insert(k, p);
     }
     Ok(acc)
+}
+
+#[cfg(test)]
+#[test]
+fn a_fold_past_the_prefix_allowance_keeps_only_its_result() {
+    use figcraft_geom::kurbo::Shape;
+    // Disjoint squares of sizes no other test folds, so no cache entry is shared with one.
+    let square = |i: usize| figcraft_geom::Rect::new(100.0 * i as f64, 0.0, 100.0 * i as f64 + 7.0 + 0.0137 * i as f64, 7.0).to_path(0.1);
+    let mut operands: Vec<(BezPath, BoolOp)> = (0..5).map(|i| (square(i), BoolOp::Union)).collect();
+    let steps = |operands: &[(BezPath, BoolOp)]| {
+        let before = boolean_steps();
+        let out = fold_from_cache_retaining(operands, &fold_keys(operands), 0).unwrap();
+        (boolean_steps() - before, out)
+    };
+    let (n, folded) = steps(&operands);
+    let area: f64 = operands.iter().map(|(p, _)| p.area().abs()).sum();
+    assert_eq!(n, 4, "the first time: every operand above the bottom one");
+    assert!((folded.area().abs() - area).abs() < 1e-3, "the result is the union of the squares: {}", folded.area());
+    assert_eq!(steps(&operands).0, 0, "the result is kept");
+    // Only the result was kept: a new top operand recombines from the bottom.
+    operands[4].0 = figcraft_geom::Rect::new(400.0, 0.0, 407.5, 7.0).to_path(0.1);
+    assert_eq!(steps(&operands).0, 4, "no intermediate prefix was kept");
+    // The same fold with the normal allowance, on operands of its own (a different row, so no
+    // cache entry is shared), comes out the same size.
+    let row: Vec<(BezPath, BoolOp)> = (0..5)
+        .map(|i| (square(i), BoolOp::Union))
+        .map(|(mut p, op)| {
+            p.apply_affine(figcraft_geom::kurbo::Affine::translate((0.0, 50.0)));
+            (p, op)
+        })
+        .collect();
+    let normal = fold_from_cache_retaining(&row, &fold_keys(&row), MAX_RETAINED_PREFIX_ELEMENTS).unwrap();
+    assert!((normal.area().abs() - area).abs() < 1e-3, "{}", normal.area());
 }

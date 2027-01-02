@@ -20,6 +20,8 @@ pub const MAX_DEPTH: u32 = figcraft_doc::MAX_PATTERN_DEPTH;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The sources of the patterns being drawn now, outermost first.
+    static ACTIVE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Run `f` one pattern level deeper; `None` past [`MAX_DEPTH`].
@@ -28,10 +30,45 @@ pub fn nested<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     if d >= MAX_DEPTH {
         return None;
     }
+    struct RestoreDepth(u32);
+    impl Drop for RestoreDepth {
+        fn drop(&mut self) {
+            DEPTH.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = RestoreDepth(d);
     DEPTH.with(|c| c.set(d + 1));
-    let out = f();
-    DEPTH.with(|c| c.set(d));
-    out
+    f()
+}
+
+/// Draw one pattern source. Raster and vector exports share the active stack.
+pub fn nested_source<T>(source: u64, f: impl FnOnce() -> Option<T>) -> Option<T> {
+    struct PopSource;
+    impl Drop for PopSource {
+        fn drop(&mut self) {
+            ACTIVE.with(|a| a.borrow_mut().pop());
+        }
+    }
+    if ACTIVE.with(|a| a.borrow().contains(&source)) {
+        return None;
+    }
+    ACTIVE.with(|a| a.borrow_mut().push(source));
+    let _pop = PopSource;
+    nested(f)
+}
+
+#[cfg(test)]
+#[test]
+fn source_and_depth_are_restored_after_an_unwind() {
+    // A source already being drawn draws nothing; a different one nests (checked outside the
+    // unwind below, where a failed assertion would count as the unwind).
+    assert_eq!(nested_source(1, || Some(nested_source(1, || Some(())).is_none())), Some(true));
+    assert_eq!(nested_source(1, || nested_source(2, || Some(()))), Some(()));
+    let failed: std::thread::Result<Option<()>> = std::panic::catch_unwind(|| nested_source(1, || std::panic::resume_unwind(Box::new(()))));
+    assert!(failed.is_err());
+    assert_eq!(DEPTH.with(Cell::get), 0);
+    assert!(ACTIVE.with(|a| a.borrow().is_empty()));
+    assert_eq!(nested_source(1, || Some(2)), Some(2));
 }
 
 /// Pattern `pt` on a `w`×`h` box drawn into one cell at about `scale` device pixels per unit and
@@ -49,6 +86,11 @@ pub fn cell_pixmap(
 ) -> Option<(Pixmap, PatternCell, (f64, f64))> {
     // Past the nesting limit nothing is drawn, so don't allocate a cell first.
     if DEPTH.with(Cell::get) >= MAX_DEPTH {
+        return None;
+    }
+    // A source that is already being drawn would draw itself again to the depth limit, at every
+    // level: its cycle is cut at the first repeat instead.
+    if ACTIVE.with(|a| a.borrow().contains(&pt.source)) {
         return None;
     }
     let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
@@ -84,7 +126,7 @@ pub fn cell_pixmap(
     let unrotated = src.transform.inverse();
     // The source is one level below the layer it fills, not a fresh render (#1082).
     let depth = crate::draw::layer_depth() + 1;
-    nested(|| {
+    nested_source(pt.source, || {
         for (tx, ty) in &cell.tiles {
             let xf = Affine::scale_non_uniform(kx, ky) * Affine::translate((*tx, *ty)) * Affine::scale(cell.scale) * unrotated;
             draw_node(&ctx, &mut pix, src.id, xf, depth);
