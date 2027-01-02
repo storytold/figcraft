@@ -750,6 +750,9 @@ pub(crate) fn set_state(s: &mut Session, f: impl FnOnce(&mut VectorEdit)) -> Res
     Ok(())
 }
 
+/// Vector eraser diameter in screen pixels.
+pub const ERASER_SIZE: std::ops::RangeInclusive<f64> = 1.0..=256.0;
+
 pub fn set_tool(s: &mut Session, tool: VTool) -> Result<()> {
     s.tool.overlay = Default::default();
     set_state(s, |ve| {
@@ -1098,14 +1101,23 @@ pub fn specs() -> Vec<CommandSpec> {
                         "regionVertices": o.region_vertices, "regionHover": o.region_hover})
                 })
                 .collect();
-            Ok(json!({"id": ve.id, "tool": ve.tool.id(), "overlay": o, "network": net, "mirroring": mirroring,
+            Ok(json!({"id": ve.id, "tool": ve.tool.id(), "eraserSize": s.tool.vector_eraser_size(), "overlay": o, "network": net, "mirroring": mirroring,
                 "widthPoints": width_handles(doc, &ve, 1.0), "widthPoint": ve.width_point, "layers": layers, "others": others,
                 "handles": ve.handles, "regions": ve.regions, "regionVertices": ve.region_vertices, "regionHover": ve.region_hover}))
         }),
-        spec!("vector.edit.tool", "Vector edit tool", "{tool: move|pen|bend|paint|lasso|cut|eraser|width}", false, |s, p| {
+        spec!("vector.edit.tool", "Vector edit tool", "{tool: move|pen|bend|paint|lasso|cut|eraser|width, size? (eraser diameter in screen pixels, 1..256, initially 16)}", false, |s, p| {
             editing(s)?;
             let t = string(p, "tool").and_then(|t| VTool::from_id(&t)).ok_or_else(|| bad("vector.edit.tool", "unknown tool"))?;
+            let size = match get(p, "size") {
+                Some(v) if t == VTool::Eraser => Some(v.as_f64().filter(|n| ERASER_SIZE.contains(n))
+                    .ok_or_else(|| bad("vector.edit.tool", "eraser size must be a number from 1 to 256"))?),
+                Some(_) => return Err(bad("vector.edit.tool", "size applies only to the eraser")),
+                None => None,
+            };
             set_tool(s, t)?;
+            if let Some(size) = size {
+                s.tool.vector_eraser_size = Some(size);
+            }
             Ok(json!({"tool": t.id()}))
         }),
         spec!(

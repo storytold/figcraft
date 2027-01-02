@@ -153,8 +153,10 @@ enum SplitState {
 /// the same double-click.
 const SAME_CLICK_PX: f64 = 8.0;
 
-/// Eraser brush radius in screen pixels.
-const ERASER_PX: f64 = 8.0;
+/// Convert the tip's screen diameter to the radius on the page.
+fn eraser_radius(size: f64, zoom: f64) -> f64 {
+    size * 0.5 / zoom.max(1e-6)
+}
 
 /// A segment's midpoint is a point a press adds when the pointer is this close (screen pixels).
 const MIDPOINT_PX: f64 = 6.0;
@@ -544,6 +546,7 @@ impl Session {
             }),
             _ => None,
         };
+        let radius = eraser_radius(self.tool.vector_eraser_size(), ev.zoom);
         let ov = &mut self.tool.overlay;
         ov.vector_hover = shown.map(|x| x.1);
         ov.vector_hover_on = shown.map(|x| x.0);
@@ -552,7 +555,7 @@ impl Session {
         ov.face.clear();
         ov.rubber = None;
         ov.guides.clear();
-        ov.brush = (ve.tool == VTool::Eraser).then(|| [ev.x, ev.y, ERASER_PX / ev.zoom.max(1e-6)]);
+        ov.brush = (ve.tool == VTool::Eraser).then_some([ev.x, ev.y, radius]);
         // What a press here would do (see `vector_down`).
         ov.cursor = match (ve.tool, h) {
             (VTool::Bend, _) => Cursor::Pen(PenCursor::Bend),
@@ -1045,7 +1048,7 @@ impl Session {
             }
             VTool::Eraser => {
                 let scale = w.determinant().abs().sqrt().max(1e-9);
-                let radius = ERASER_PX / ev.zoom.max(1e-6) / scale;
+                let radius = eraser_radius(self.tool.vector_eraser_size(), ev.zoom) / scale;
                 let last = w.inverse() * ev.p();
                 let Some(mut erased) = network(&doc, id).cloned() else { return Ok(true) };
                 self.begin_interaction("Eraser")?;
@@ -1244,7 +1247,8 @@ impl Session {
                 self.vgesture(VGesture::Lasso { points, base });
             }
             VGesture::Erase { mut erased, last, radius } => {
-                self.tool.overlay.brush = Some([ev.x, ev.y, ERASER_PX / ev.zoom.max(1e-6)]);
+                // Keep the preview on the radius captured at press time, as the cut does.
+                self.tool.overlay.brush = Some([ev.x, ev.y, radius * w.determinant().abs().sqrt().max(1e-9)]);
                 // Stamps a third of the brush apart, filling gaps on fast strokes.
                 let step = (radius / 3.0).max(1e-6);
                 let n = ((lp - last).hypot() / step).floor().min(500.0) as usize;

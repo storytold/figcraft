@@ -648,6 +648,46 @@ fn every_command_survives_junk_params_while_editing() {
 }
 
 #[test]
+fn the_vector_eraser_remembers_its_size_and_rejects_bad_sizes_before_switching_tools() {
+    let mut s = Session::new();
+    rect(&mut s);
+    ex(&mut s, "vector.edit.tool", json!({"tool": "eraser", "size": 24}));
+    ex(&mut s, "vector.edit.tool", json!({"tool": "move"}));
+    for size in [json!(-1), json!(1e8), json!("large")] {
+        assert!(s.execute("vector.edit.tool", &json!({"tool": "eraser", "size": size})).is_err());
+        assert_eq!(ve(&s).tool, VTool::Move);
+    }
+    key(&mut s, "E", true, false, false).unwrap();
+    let state = ex(&mut s, "vector.edit.state", json!({}));
+    assert_eq!(state["tool"], "eraser");
+    assert_eq!(state["eraserSize"], 24.0);
+}
+
+#[test]
+fn vector_eraser_size_sets_both_the_tip_and_the_gap_in_screen_pixels() {
+    let cut = |size: f64, zoom: f64| {
+        let mut s = Session::new();
+        let id = rect(&mut s);
+        ex(&mut s, "vector.edit.tool", json!({"tool": "eraser", "size": size}));
+        for kind in [PointerKind::Hover, PointerKind::Down, PointerKind::Move, PointerKind::Up] {
+            let y = if matches!(kind, PointerKind::Move | PointerKind::Up) { 0.0 } else { -20.0 };
+            s.pointer(&PointerEvent::at(kind, 50.0, y, zoom)).unwrap();
+            if matches!(kind, PointerKind::Hover | PointerKind::Move) {
+                let radius = s.tool.overlay.brush.unwrap()[2];
+                assert!((radius * zoom * 2.0 - size).abs() < 1e-6);
+            }
+        }
+        let edge = net(&s, id).vertices.iter().map(|v| (v.point() - pt(50.0, 0.0)).hypot()).fold(f64::INFINITY, f64::min);
+        assert!(edge < 50.0, "the stroke split the edge");
+        edge
+    };
+    let small = cut(8.0, 1.0);
+    let large = cut(32.0, 1.0);
+    assert!(large > small);
+    assert!(cut(32.0, 2.0) < large);
+}
+
+#[test]
 fn eraser_strokes_cut_paths_in_one_step() {
     let mut s = Session::new();
     let id = rect(&mut s);
