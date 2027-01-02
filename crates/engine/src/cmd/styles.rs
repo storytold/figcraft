@@ -1628,6 +1628,46 @@ pub(crate) fn apply_paint_bindings_on_load(doc: &mut Document) {
     doc.mark_dirty(pending);
 }
 
+/// Settle the bound layers inside a `.fig` file's instances before the document is first shown.
+/// Where an instance is on another variable mode than its main, the file saves the sizes and places
+/// its layers have there, but a layer sized by a variable still has the main's size, and the other
+/// bound values are the main's too. They are set with no new layout, as the saved one is right
+/// already; only a layer that fills its parent along its other side takes that side from it.
+pub(crate) fn settle_instance_bindings_on_load(doc: &mut Document) {
+    use figcraft_doc::Sizing;
+    if doc.nodes().all(|n| n.var_modes.is_empty()) {
+        return;
+    }
+    let pending = doc.take_dirty();
+    let bound = doc.nodes().filter(|n| !n.bound.is_empty() && crate::components::inside_instance(doc, n.id)).map(|n| n.id).collect();
+    let is_size = |f: &str| matches!(f, "width" | "height");
+    apply_bindings_matching(doc, Some(&bound), |f| !is_size(f) && !f.starts_with(crate::components::PROP_BINDING));
+    let mut filled = std::collections::BTreeSet::new();
+    for id in bound {
+        let Some(n) = doc.node(id) else { continue };
+        let modes = doc.modes_for(id);
+        let size = |field: &str, saved: f64| match n.bound.get(field).and_then(|v| doc.variables.resolve(v, &modes)) {
+            Some(VariableValue::Number(x)) if x.is_finite() => (x * scale_of(doc, id)).max(0.0),
+            _ => saved,
+        };
+        let (w, h) = (size("width", n.width), size("height", n.height));
+        if (w, h) == (n.width, n.height) {
+            continue;
+        }
+        if [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill) {
+            filled.extend(n.parent);
+        }
+        if let Some(n) = doc.node_mut(id) {
+            (n.width, n.height) = (w, h);
+        }
+    }
+    for frame in filled {
+        figcraft_layout::layout_frame(doc, frame, &crate::measure::TextMeasure);
+    }
+    doc.take_dirty();
+    doc.mark_dirty(pending);
+}
+
 /// The bound fields holding a length: what the Scale tool scales, so what an instance's scale
 /// factor multiplies a number variable by (#2090).
 pub(crate) const LENGTH_FIELDS: &[&str] = &[

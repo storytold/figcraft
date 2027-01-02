@@ -90,3 +90,59 @@ fn opened_fig_links_instance_layers_by_identity_not_by_name() {
     assert_eq!(label.source, Some(doc.node(outer.children[0]).unwrap().children[0]));
     assert!(slot.overrides.contains("name") && label.overrides.contains("name"));
 }
+
+/// In a frame on another variable mode than the main's, a `.fig` file saves the layout an instance's
+/// layers have there but leaves the bound sizes and visibility at the main's values. Those take the
+/// mode's values when the file opens, and the saved layout stays.
+#[test]
+fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
+    let mut s = Session::new();
+    let make = |s: &mut Session, cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap()["id"].as_u64().map(figcraft_doc::NodeId).unwrap();
+    let card = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 700, "height": 80, "name": "Card"}));
+    let image = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 600, "height": 40, "parent": card, "name": "Image"}));
+    let rect = |parent, name| json!({"x": 0, "y": 0, "width": 600, "height": 20, "parent": parent, "props": {"name": name}});
+    make(&mut s, "shape.rectangle", rect(image, "Photo"));
+    let badge = make(&mut s, "shape.rectangle", rect(card, "Badge"));
+    let caption = make(&mut s, "shape.rectangle", rect(image, "Caption"));
+    s.execute("layout.add", &json!({"ids": [image]})).unwrap();
+    s.execute("node.set", &json!({"id": image, "props": {"layout": "vertical", "sizingH": "fixed"}})).unwrap();
+    s.execute("node.set", &json!({"id": caption, "props": {"sizingH": "fill"}})).unwrap();
+    let card = make(&mut s, "component.create", json!({"ids": [card]}));
+    s.execute("variable.createCollection", &json!({"name": "Screen", "modes": ["Desktop", "Mobile"]})).unwrap();
+    for (name, kind, desktop, mobile) in [("width", "number", json!(600), json!(300)), ("badge", "boolean", json!(true), json!(false))] {
+        let values = json!({"Desktop": desktop, "Mobile": mobile});
+        s.execute("variable.create", &json!({"collection": "Screen", "name": name, "type": kind, "values": values})).unwrap();
+    }
+    s.execute("variable.bind", &json!({"ids": [image], "field": "width", "variable": "width"})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [caption], "field": "height", "variable": "width"})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [badge], "field": "visible", "variable": "badge"})).unwrap();
+    for (name, y) in [("Desktop", 200), ("Phone", 500)] {
+        let frame = make(&mut s, "frame.create", json!({"x": 0, "y": y, "width": 700, "height": 200, "name": name}));
+        s.execute("instance.create", &json!({"component": card, "x": 0, "y": 0, "parent": frame})).unwrap();
+    }
+    let find = |doc: &figcraft_doc::Document, frame: &str, name: &str| {
+        let frame = doc.nodes().find(|n| n.name == frame).unwrap().id;
+        doc.subtree(frame).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == name).unwrap().clone()
+    };
+    // As the file has it: the mode is on the frame, the layout of the mode on the layers that
+    // aren't bound, and the main's values on the bound ones.
+    let mut doc = s.doc().unwrap().clone();
+    let screen = doc.variables.collection("Screen").unwrap();
+    let (screen, mobile) = (screen.id.clone(), screen.modes[1].id.clone());
+    let (phone, photo) = (find(&doc, "Phone", "Phone").id, find(&doc, "Phone", "Photo").id);
+    doc.node_mut(phone).unwrap().var_modes.insert(screen, mobile);
+    doc.node_mut(photo).unwrap().width = 300.0;
+
+    let (bytes, _) = figcraft_format::fig::export(&doc, None).unwrap();
+    let doc = crate::cmd::file::load_fig(&bytes, "x").unwrap().unwrap().doc;
+    let (wide, narrow) = (find(&doc, "Desktop", "Image"), find(&doc, "Phone", "Image"));
+    assert!(narrow.width < wide.width, "{} is not narrower than {}", narrow.width, wide.width);
+    assert_eq!(find(&doc, "Phone", "Photo").width, narrow.width, "the saved size fills the image");
+    // Its height is bound and its width fills the image: the file has neither for the mode.
+    let caption = find(&doc, "Phone", "Caption");
+    assert!(caption.height < find(&doc, "Desktop", "Caption").height);
+    assert_eq!(caption.width, narrow.width);
+    let hidden = find(&doc, "Phone", "Badge");
+    assert!(find(&doc, "Desktop", "Badge").visible && !hidden.visible);
+    assert!(narrow.overrides.is_empty() && hidden.overrides.is_empty(), "a mode's value is no override");
+}

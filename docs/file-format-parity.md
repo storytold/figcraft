@@ -253,6 +253,7 @@ scales and empty-style clears; they have not been checked in other software.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2027-01-02 | patch | #4414: `.fig` import: layers inside an instance that are bound to variables (size, visibility and the other bound fields) take the values of the variable mode set around the instance when the file opens, instead of the main's until the first edit. Test: `opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around`. Numbers unchanged |
 | 2026-12-28 | patch | #4280: `.xd` import keeps wrapped auto-height text, line breaks within a paragraph, superscript and subscript, the zoom, offset and horizontal flip of images that cover their layer, gradients whose stops are in the layer, and the fill of open paths. |
 | 2026-12-27 | patch | #4265: The pages of an opened or imported `.sketch` or `.xd` file take the canvas colour of the interface's theme, as a new file's pages do, also when the app starts with the file. They were light in the dark theme. |
 | 2026-12-26 | minor | Native desktop digital watchface reference ZIP: explicit ACTIVE/AOD pair, native 24-hour cell reconstruction checked across every minute, static backing and manifest, new-file save with no replacement. No HWT or headless export support. Tests: `watchface_` (engine and UI), including installed-font exhaustive samples and the native worker/picker callback. Parity estimates unchanged |
