@@ -218,8 +218,7 @@ message NodeChange GUID guid=1, NodePhase phase=2, ParentIndex parentIndex=3, No
 message NodeGenerationData NodeChange[] overrides=1
 message DiagramParentIndex GUID guid=1, string position=2
 message DerivedImmutableFrameData NodeChange[] overrides=1, uint version=2
-enum PasteAssetType UNKNOWN=0 VARIABLE=1 STYLE_PROPERTIES=2 STYLE_PROPERTIES_FILL=3 STYLE_PROPERTIES_STROKE=4 STYLE_PROPERTIES_EFFECT=5
-enum NodeChangeOrder GUID=0 PREORDER=1 TOPOLOGICAL=2
+enum PasteAssetType UNKNOWN=0 VARIABLE=1
 enum SelectionRegionFocusType NONE=0 PRIMARY=1 SECONDARY=2
 enum EditorType DESIGN=0 WHITEBOARD=1 SLIDES=2 DEV_HANDOFF=3 SITES=4 COOPER=5 ILLUSTRATION=6 FIGMAKE=7 FIGSPEC=8
 enum Directionality LTR=0 RTL=1
@@ -231,7 +230,7 @@ message FontMetaData FontName key=1, float fontLineHeight=2, byte[] fontDigest=3
 message DerivedTextLineData Directionality directionality=1
 message DerivedTextData Vector layoutSize=1, Baseline[] baselines=2, Glyph[] glyphs=3, FontMetaData[] fontMetaData=6, int truncationStartIndex=8, float truncatedHeight=9, float[] logicalIndexToCharacterOffsetMap=10, DerivedTextLineData[] derivedLines=12
 struct Blob byte[] bytes
-message Message MessageType type=1, uint sessionID=2, NodeChange[] nodeChanges=4, Blob[] blobs=6, int pasteID=12, Vector pasteOffset=13, string pasteFileKey=14, bool pasteIsPartiallyOutsideEnclosingFrame=19, GUID pastePageId=20, bool isCut=21, EditorType pasteEditorType=27, GUID[] publishedAssetGuids=29, ClipboardSelectionRegion[] clipboardSelectionRegions=33, PasteAssetType pasteAssetType=41, NodeChangeOrder nodeChangeOrder=48
+message Message MessageType type=1, uint sessionID=2, NodeChange[] nodeChanges=4, Blob[] blobs=6, int pasteID=12, Vector pasteOffset=13, string pasteFileKey=14, bool pasteIsPartiallyOutsideEnclosingFrame=19, GUID pastePageId=20, bool isCut=21, EditorType pasteEditorType=27, GUID[] publishedAssetGuids=29, ClipboardSelectionRegion[] clipboardSelectionRegions=33, PasteAssetType pasteAssetType=41
 ";
 
 /// Write `doc` as a `.fig` file, with `thumbnail` (a PNG) when given. Returns the bytes and the
@@ -294,8 +293,8 @@ pub fn pack_canvas(schema_source: &str, message: &Kv) -> Result<Vec<u8>, FormatE
 /// so they resolve the instances without being pasted themselves. Returns the canvas bytes and
 /// the warnings about what was left out.
 ///
-/// Figma reads a paste as `NODE_CHANGES` with `pasteID`, `pasteFileKey`, `pastePageId`, the
-/// selection regions and the layer order: without them the layers land as nothing, and the app
+/// Figma reads a paste as `NODE_CHANGES` with `pasteID`, `pasteFileKey`, `pastePageId` and the
+/// selection regions: without them the layers land as nothing, and the app
 /// falls back to whatever else the clipboard carries (an SVG, which it flattens into groups and
 /// masks). `file_key` names the source file the ids belong to; any value Figma accepts works, so a
 /// FigCraft document uses a key of its own.
@@ -322,7 +321,6 @@ pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result
         ("pasteEditorType", e("DESIGN")),
         ("publishedAssetGuids", arr(Vec::new())),
         ("pasteAssetType", e("UNKNOWN")),
-        ("nodeChangeOrder", e("GUID")),
         (
             "clipboardSelectionRegions",
             arr(vec![o(vec![

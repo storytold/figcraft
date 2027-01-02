@@ -56,7 +56,9 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     assert_eq!(msg.get("isCut").and_then(Kv::bool), Some(false));
     assert_eq!(msg.get("pasteEditorType").and_then(Kv::str), Some("DESIGN"));
     assert_eq!(msg.get("pasteAssetType").and_then(Kv::str), Some("UNKNOWN"));
-    assert_eq!(msg.get("nodeChangeOrder").and_then(Kv::str), Some("GUID"));
+    // Figma's schema stops at Message field 45; an unknown field id makes it reject the whole canvas
+    // and fall back to the SVG flavor, which pastes as flattened groups with outlined text.
+    assert_eq!(msg.get("nodeChangeOrder"), None);
     assert_eq!(msg.get("publishedAssetGuids").map(Kv::list), Some(&[][..]));
 
     let nodes = msg.get("nodeChanges").unwrap().list();
