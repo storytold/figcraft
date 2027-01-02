@@ -118,6 +118,7 @@ fn pages_can_be_inserted_onto_a_page_less_base() {
             prototype: Default::default(),
             opening: false,
             audio: Default::default(),
+            system_drawing: false,
         },
         "P",
         0.0,

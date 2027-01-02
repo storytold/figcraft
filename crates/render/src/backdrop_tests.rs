@@ -3,7 +3,7 @@
 //! (clipping frames, rounded clips, group opacity, masks). The expected composite is built here
 //! from first principles: the scene rendered without the layer, blurred, through the shape.
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{Document, Effect, EffectKind, Glass, NodeId, NodeKind};
 use tiny_skia::{PixmapPaint, Transform};
 
@@ -350,4 +350,37 @@ fn hostile_backdrop_values_do_not_crash() {
     assert!(render_node(&d, f, 1.0).is_some());
     d.get_mut(pane).unwrap().effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(1e12)), visible: true }];
     assert!(render_node(&d, f, 0.5).is_some());
+}
+
+/// A pane inside a plus lighter group reads what the group makes of what is under it. On a page
+/// drawn as the system draws, that adds the alphas up: half of a half on a half is 75%, not 62.5%.
+/// The pane puts that in the place of the group's half, and half of it adds to the half below.
+#[test]
+fn background_blur_in_a_plus_lighter_group_reads_the_groups_own_sum() {
+    for (system, want) in [(false, 180), (true, 224)] {
+        let mut d = Document::new("pane");
+        let p = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+            *system_drawing = system;
+        }
+        let half = |d: &mut Document, parent: NodeId| {
+            let id = d.create(parent, NodeKind::Rectangle, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+            solid(d, id, "666666");
+            d.get_mut(id).unwrap().fills[0].opacity = 0.5;
+        };
+        let frame = d.create(p, NodeKind::Frame, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+        d.get_mut(frame).unwrap().fills.clear();
+        half(&mut d, frame);
+        let group = d.create(frame, NodeKind::Group, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+        let g = d.get_mut(group).unwrap();
+        (g.opacity, g.blend) = (0.5, BlendMode::PlusLighter);
+        half(&mut d, group);
+        let pane = d.create(group, NodeKind::Rectangle, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+        solid(&mut d, pane, "666666");
+        let n = d.get_mut(pane).unwrap();
+        n.fills[0].opacity = 0.01;
+        n.effects = vec![Effect { visible: true, kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0)) }];
+        let got = render_node(&d, frame, 1.0).unwrap().pixel(40, 40).unwrap().alpha();
+        assert!(got.abs_diff(want) <= 2, "{system}: {got}, not {want}");
+    }
 }
