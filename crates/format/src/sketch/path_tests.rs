@@ -250,3 +250,42 @@ fn shape_group_operands_lose_their_borders() {
         assert!(node(&doc, name).strokes.is_empty(), "{name}: {:?}", node(&doc, name).strokes);
     }
 }
+
+/// A rectangle's points can stop short of its box with nothing in the file calling it edited: it
+/// is drawn as far as they go.
+#[test]
+fn a_rectangle_is_drawn_as_far_as_its_points_go() {
+    let mut line = rect("Line", 0.0, 0.0, 40.0, 10.0);
+    line["points"] = json!([point(0.0, 0.0), point(1.0, 0.0), point(1.0, 0.5), point(0.0, 0.5)]);
+    line["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "style": 0, "radii": [2, 1, 1, 0]});
+    let z = sketch_zip("2025.1", 173, document(&["P"]), &[page("P", "Page", vec![line, rect("Whole", 0.0, 20.0, 40.0, 10.0)])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap();
+    let NodeKind::Vector { network } = &named("Line").kind else { panic!("{:?}", named("Line").kind) };
+    let farthest = network.vertices.iter().fold((0.0, 0.0), |(x, y): (f64, f64), v| (x.max(v.x), y.max(v.y)));
+    assert_eq!(farthest, (40.0, 5.0));
+    assert_eq!(network.vertices.iter().map(|v| v.radius).collect::<Vec<_>>(), [2.0, 1.0, 1.0, 0.0], "its style's corners");
+    assert!(matches!(named("Whole").kind, NodeKind::Rectangle));
+}
+
+/// Half a unit short is short, however large the rectangle.
+#[test]
+fn a_large_rectangle_a_little_short_is_drawn_short() {
+    let mut tall = rect("Tall", 0.0, 0.0, 40.0, 10_000.0);
+    tall["points"] = json!([point(0.0, 0.0), point(1.0, 0.0), point(1.0, 0.99995), point(0.0, 0.99995)]);
+    assert!(!super::path::fills_box(&tall));
+    tall["points"] = json!([point(0.0, 0.0), point(1.0, 0.0), point(1.0, 1.0), point(0.0, 0.999_999_9)]);
+    assert!(super::path::fills_box(&tall));
+}
+
+/// An entry among a short rectangle's points that is none is skipped, whatever corners its style has.
+#[test]
+fn a_broken_point_of_a_short_rectangle_is_skipped() {
+    let mut line = rect("Line", 0.0, 0.0, 40.0, 10.0);
+    line["points"] = json!([point(0.0, 0.0), false, point(1.0, 0.0), point(1.0, 0.5), point(0.0, 0.5)]);
+    line["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "style": 0, "radii": [2]});
+    line["edited"] = json!(true);
+    let doc = open(vec![line]);
+    let NodeKind::Vector { network } = &node(&doc, "Line").kind else { panic!("{:?}", node(&doc, "Line").kind) };
+    assert_eq!(network.vertices.len(), 4);
+}
