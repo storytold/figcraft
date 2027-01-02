@@ -105,10 +105,10 @@ pub(super) fn segment_strokes_differ(a: &Node, b: &Node, equal_weight: impl Fn(f
 /// Property groups that differ between two versions of a node.
 pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = [
-        (a.fills != b.fills, "fills"),
-        (a.strokes != b.strokes || a.stroke != b.stroke, "strokes"),
+        (a.fills != b.fills || a.styles.fill != b.styles.fill, "fills"),
+        (a.strokes != b.strokes || a.stroke != b.stroke || a.styles.stroke != b.styles.stroke, "strokes"),
         (segment_strokes_differ(a, b, |x, y| x == y), "segmentStrokes"),
-        (a.effects != b.effects, "effects"),
+        (a.effects != b.effects || a.styles.effect != b.styles.effect, "effects"),
         (a.opacity != b.opacity || a.blend != b.blend, "opacity"),
         (a.visible != b.visible, "visible"),
         (a.locked != b.locked, "locked"),
@@ -125,7 +125,7 @@ pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
         if x.characters != y.characters {
             out.push("characters");
         }
-        if text_style_differs(x, y) {
+        if text_style_differs(x, y) || a.styles.text != b.styles.text {
             out.push("textStyle");
         }
     }
