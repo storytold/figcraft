@@ -117,7 +117,7 @@ fn an_absolute_child_follows_the_last_admitted_frame_resize() {
     d.get_mut(absolute).unwrap().child_layout.absolute = true;
     set_size(&mut d, root, 200.0, 100.0);
     with_layout_budget(|| {
-        FRAMES_LEFT.set(Some(1));
+        WORK_LEFT.set(Some(2));
         layout_up(&mut d, root, &NoMeasure);
         assert_eq!(width(&d, child), 200.0);
         assert_eq!(width(&d, absolute), 200.0);
@@ -127,4 +127,39 @@ fn an_absolute_child_follows_the_last_admitted_frame_resize() {
     });
     layout_page(&mut d, root, &NoMeasure);
     assert_eq!(width(&d, absolute), 400.0);
+}
+
+#[test]
+fn the_allowance_is_work_so_a_frame_with_many_children_costs_more_than_an_empty_one() {
+    let (mut d, root, _) = stretching_frames(0);
+    d.get_mut(root).unwrap().layout = Some(AutoLayout::default());
+    for _ in 0..10 {
+        d.create(root, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    }
+    assert!(!with_layout_budget(|| layout_frame(&mut d, root, &NoMeasure)), "the allowance covers it");
+    assert!(
+        with_layout_budget(|| {
+            WORK_LEFT.set(Some(10));
+            layout_frame(&mut d, root, &NoMeasure);
+        }),
+        "a frame of ten children costs eleven"
+    );
+    assert_eq!(WORK_LEFT.get(), None, "the allowance ends with the operation");
+}
+
+#[test]
+fn a_grid_pays_for_the_cells_its_children_span() {
+    let (mut d, root, _) = stretching_frames(0);
+    d.get_mut(root).unwrap().layout = Some(AutoLayout { mode: LayoutMode::Grid, grid_columns: 128, ..Default::default() });
+    let c = d.create(root, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(c).unwrap().child_layout.grid_column_span = 128;
+    d.get_mut(c).unwrap().child_layout.grid_row_span = 50;
+    let mut run = |left: usize| {
+        with_layout_budget(|| {
+            WORK_LEFT.set(Some(left));
+            layout_frame(&mut d, root, &NoMeasure);
+        })
+    };
+    assert!(run(50), "a span of fifty rows costs more than the frame and its child");
+    assert!(!run(1_000));
 }

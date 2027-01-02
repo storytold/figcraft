@@ -197,12 +197,14 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
     figcraft_text::fontdb::scan_system_fonts();
     let fonts: figcraft_format::sketch::FontLookup = Box::new(figcraft_text::fontdb::postscript_face);
     let r = figcraft_format::sketch::try_import_with_fonts(bytes, name, Some(fonts))?;
-    Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
+    Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, mut warnings)| {
         match_font_families(&mut doc);
         platform_tracking(&mut doc);
         sketch_line_heights(&mut doc);
         link_instances(&mut doc, false);
-        figcraft_layout::with_layout_budget(|| reflow_overridden_text(&mut doc));
+        if figcraft_layout::with_layout_budget(|| reflow_overridden_text(&mut doc)) {
+            warnings.push("The layout of this file is too large to re-flow in full: some stacks keep the sizes Sketch saved.".to_string());
+        }
         figcraft_format::Loaded { issues: warnings, uncoloured_pages: true, ..doc.into() }
     }))
 }

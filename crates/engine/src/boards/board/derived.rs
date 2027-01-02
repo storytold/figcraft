@@ -201,9 +201,11 @@ pub(crate) fn refit_after_layout(doc: &mut Document, widths: &[(NodeId, f64)], m
     }
     let mut frames: Vec<NodeId> = frames.into_iter().collect();
     frames.sort_by_key(|id| std::cmp::Reverse(doc.ancestors(*id).len()));
-    for f in frames {
-        figcraft_layout::layout_frame(doc, f, m);
-    }
+    figcraft_layout::with_layout_budget(|| {
+        for f in frames {
+            figcraft_layout::layout_frame(doc, f, m);
+        }
+    });
 }
 
 /// After layout: connectors run between their ends again (an end whose layer is gone stays where

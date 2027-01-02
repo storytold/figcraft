@@ -931,13 +931,15 @@ pub(crate) fn settle_cells(doc: &mut Document, touched: &BTreeSet<NodeId>, m: &d
         let rows = parts(doc, table).0;
         // Every cell hugs its text again (a cell stretched last time may now be too tall), then
         // its row and the table hug them.
-        for row in &rows {
-            for c in cells(doc, *row) {
-                figcraft_layout::layout_frame(doc, c, m);
+        figcraft_layout::with_layout_budget(|| {
+            for row in &rows {
+                for c in cells(doc, *row) {
+                    figcraft_layout::layout_frame(doc, c, m);
+                }
+                figcraft_layout::layout_frame(doc, *row, m);
             }
-            figcraft_layout::layout_frame(doc, *row, m);
-        }
-        figcraft_layout::layout_frame(doc, table, m);
+            figcraft_layout::layout_frame(doc, table, m);
+        });
         for row in rows {
             let Some(tall) = row_content(doc, row) else { continue };
             for c in cells(doc, row) {
