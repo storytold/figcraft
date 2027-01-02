@@ -106,6 +106,43 @@ fn a_pass_through_frames_fills_blend_with_the_backdrop_under_its_shadows() {
     }
 }
 
+/// A faint drop shadow doesn't change how a pass-through glass frame's fills look: they blend with
+/// the backdrop seen through the glass, as without the shadow.
+#[test]
+fn a_glass_frames_fills_blend_with_its_backdrop_under_a_shadow_too() {
+    let glass = || Effect { kind: EffectKind::Glass(figcraft_doc::Glass { light_intensity: 0.0, ..Default::default() }), visible: true };
+    let at = |effects| px(&scene(NodeKind::Frame, BlendMode::PassThrough, stack(), effects), 100, 100);
+    let (plain, shadowed) = (at(vec![glass()]), at(vec![glass(), faint()]));
+    assert!(near(shadowed, [plain[0], plain[1], plain[2]], 3), "{shadowed:?} with a faint shadow, {plain:?} without");
+    let grouped = px(&scene(NodeKind::Frame, BlendMode::Normal, stack(), vec![glass(), faint()]), 100, 100);
+    assert!(grouped[0] + 30 < shadowed[0], "a layer in a mode of its own still blends its fills among themselves: {grouped:?}, {shadowed:?}");
+}
+
+/// So does an image that leaves part of the frame empty, whose own pixels cast the inner shadow.
+#[test]
+fn a_glass_frames_image_blends_with_its_backdrop_under_a_shadow_and_an_inner_one_too() {
+    let mut img = Pixmap::new(12, 12).unwrap();
+    img.fill(tiny_skia::Color::from_rgba8(200, 120, 80, 255));
+    let image = figcraft_doc::ImageData::new(std::sync::Arc::new(encode_png(&img).unwrap()), 12, 12);
+    let glass = || Effect { kind: EffectKind::Glass(figcraft_doc::Glass { light_intensity: 0.0, ..Default::default() }), visible: true };
+    let inner = || shadow(EffectKind::InnerShadow, "000000", 1.0, (0.0, 0.0), 4.0, 0.0, BlendMode::Normal);
+    let draw = |effects: Vec<Effect>| {
+        let (mut d, p) = backdrop();
+        d.images.insert("tile".into(), image.clone());
+        let id = d.create(p, NodeKind::Frame, "L", 20.0, 40.0, 160.0, 120.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        n.fills = vec![Paint { blend: BlendMode::Multiply, ..Paint::image("tile", figcraft_color::ImageScaleMode::Fit) }];
+        (n.effects, n.blend) = (effects, BlendMode::PassThrough);
+        render(&d)
+    };
+    let (plain, shadowed) = (draw(vec![glass(), inner()]), draw(vec![glass(), inner(), faint()]));
+    // The image covers x 40 to 160. Its middle is out of the inner shadow's reach.
+    let at = px(&plain, 100, 100);
+    assert!(near(px(&shadowed, 100, 100), [at[0], at[1], at[2]], 3), "{:?} with a faint shadow, {at:?} without", px(&shadowed, 100, 100));
+    assert!(px(&shadowed, 158, 100)[0] + 20 < at[0], "dark inside the image's edge: {:?}", px(&shadowed, 158, 100));
+    assert!(px(&shadowed, 163, 100)[0] > at[0], "not outside it: {:?}", px(&shadowed, 163, 100));
+}
+
 #[test]
 fn drop_shadows_blend_among_themselves_not_with_the_backdrop() {
     let burn = |c, x: f64, spread| shadow(EffectKind::DropShadow, c, 1.0, (x, 0.0), 0.0, spread, BlendMode::PlusDarker);
