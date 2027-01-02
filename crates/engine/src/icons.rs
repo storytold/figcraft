@@ -360,6 +360,52 @@ fn state_json(lib: &Library) -> Value {
     out
 }
 
+impl Library {
+    pub fn display_name<'a>(&self, prefs: &'a crate::Prefs) -> &'a str {
+        prefs.icon_libraries.get(self.id).map(|p| p.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(self.name)
+    }
+
+    pub fn hidden(&self, prefs: &crate::Prefs) -> bool {
+        prefs.icon_libraries.get(self.id).is_some_and(|p| p.hidden)
+    }
+
+    fn listing(&self, prefs: &crate::Prefs) -> Value {
+        let mut item = state_json(self);
+        item["displayName"] = json!(self.display_name(prefs));
+        item["hidden"] = json!(self.hidden(prefs));
+        item
+    }
+}
+
+fn configure(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "icons.configure";
+    let lib = lib_param(CMD, p)?;
+    let mut next = s.prefs.icon_libraries.get(lib.id).cloned().unwrap_or_default();
+    if let Some(value) = p.get("displayName") {
+        let name = value.as_str().ok_or_else(|| bad(CMD, "displayName must be text"))?.trim();
+        if name.chars().count() > 48 || name.chars().any(char::is_control) {
+            return Err(bad(CMD, "use a single line of up to 48 characters"));
+        }
+        let key = name.to_lowercase();
+        if LIBRARIES
+            .iter()
+            .any(|other| other.id != lib.id && (other.name.to_lowercase() == key || other.display_name(&s.prefs).to_lowercase() == key))
+        {
+            return Err(bad(CMD, "another icon library already uses this name"));
+        }
+        next.name = if name == lib.name { String::new() } else { name.to_owned() };
+    }
+    if let Some(value) = p.get("hidden") {
+        next.hidden = value.as_bool().ok_or_else(|| bad(CMD, "hidden must be true or false"))?;
+    }
+    if next.name.is_empty() && !next.hidden {
+        s.prefs.icon_libraries.remove(lib.id);
+    } else {
+        s.prefs.icon_libraries.insert(lib.id.to_owned(), next);
+    }
+    Ok(lib.listing(&s.prefs))
+}
+
 /// `icons.download`: download and unpack a library on a thread of its own.
 fn download(_: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "icons.download";
@@ -453,7 +499,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Icon libraries",
             "{}  the icon libraries (Phosphor Icons, Bootstrap Icons, Hugeicons Free, Tabler Icons, Lucide), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
             false,
-            |_, _| Ok(json!({"allowed": downloads_allowed(), "libraries": LIBRARIES.iter().map(state_json).collect::<Vec<_>>()}))
+            |s, _| Ok(json!({"allowed": downloads_allowed(), "libraries": LIBRARIES.iter().map(|lib| lib.listing(&s.prefs)).collect::<Vec<_>>()}))
         ),
         spec!(
             "icons.download",
@@ -475,6 +521,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{library, name, variant? (Phosphor: regular|thin|light|bold|fill|duotone; Bootstrap and Tabler: regular|fill; Hugeicons Free and Lucide: regular), size? (px, 1–4096, default 24), color? (hex or CSS name, default black), x?, y? (its centre; default: the middle of the view)}  places a downloaded icon as a frame of vector layers on the current page and selects it → {id}",
             true,
             insert
+        ),
+        spec!(
+            "icons.configure",
+            "Configure icon library",
+            "{library, displayName? (empty resets), hidden?}  set local display preferences in the Icons tab without changing package files or command ids. icons.libraries also returns displayName and hidden.",
+            false,
+            configure
         ),
         sketch::spec(),
     ]

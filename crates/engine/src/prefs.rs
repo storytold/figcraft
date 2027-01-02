@@ -67,6 +67,14 @@ fn read_accent<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<St
     Ok(Value::deserialize(d)?.as_str().and_then(parse_accent).unwrap_or_default())
 }
 
+/// How the Icons tab presents a library. The package name and id stay unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconDisplay {
+    pub name: String,
+    pub hidden: bool,
+}
+
 /// App-wide preferences that commands read (nudge amounts, behaviours).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -212,6 +220,9 @@ pub struct Prefs {
     /// (the notice's "Don't show this again"; `proto.linkNotice` shows it again). A link a delay
     /// or the pointer passing over a layer fired still shows the notice (#1096).
     pub link_notice_skipped: bool,
+    /// Local display choices keyed by the library's stable id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub icon_libraries: BTreeMap<String, IconDisplay>,
     /// How each home screen section shows its files, by section id (`"recents"`): `"grid"` (cards
     /// with the picture each file carries) or `"list"` (a table). Missing: the grid.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -384,6 +395,7 @@ impl Default for Prefs {
             kept_ports: Vec::new(),
             getting_started_dismissed: false,
             link_notice_skipped: false,
+            icon_libraries: BTreeMap::new(),
             home_views: BTreeMap::new(),
             home_sort: "modified".into(),
             home_order: "desc".into(),
