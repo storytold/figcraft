@@ -335,3 +335,45 @@ fn swap_keeps_the_mode_of_a_collection_that_still_has_a_variable_on_the_old_libr
     let doc = s.doc().unwrap();
     assert!(doc.node(frame).unwrap().var_modes.keys().all(|c| doc.libraries.collection_import(c).is_some_and(|r| r.library == b)));
 }
+
+/// Layers that look alike, or hold the same text, hold it once after a swap as before it: those it
+/// re-points and those it leaves alone. (Both libraries have the same colour: a new one is written
+/// to each layer once the swap is done.)
+#[test]
+fn a_swap_keeps_what_equal_layers_share() {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-sharing-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut s = Session::new();
+    let [a, b] = ["a", "b"].map(|name| {
+        let path = dir.0.join(format!("{name}.figcraft")).to_string_lossy().into_owned();
+        let id = library(&path, "#0000ff", &[]);
+        ex(&mut s, "library.add", json!({"path": path}));
+        id
+    });
+    let copy = |s: &mut Session, id: NodeId| id_of(&ex(s, "edit.duplicate", json!({"ids": [id]}))["ids"][0]).unwrap();
+    let plain = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let text = idv(&ex(&mut s, "text.create", json!({"text": "Same", "x": 0, "y": 50})));
+    let bound = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 100, "width": 10, "height": 10})));
+    ex(&mut s, "library.bindVariable", json!({"library": a, "variable": "accent", "field": "stroke", "ids": [bound]}));
+    let pairs = [plain, text, bound].map(|id| (id, copy(&mut s, id)));
+    let assert_shared = |s: &Session, when: &str| {
+        let node = |id: NodeId| s.doc().unwrap().node(id).unwrap();
+        for (x, y) in pairs {
+            assert!(node(x).look.ptr_eq(&node(y).look), "the looks of {x} and {y} {when}");
+        }
+        let (NodeKind::Text(x), NodeKind::Text(y)) = (&node(pairs[1].0).kind, &node(pairs[1].1).kind) else { panic!("not texts") };
+        assert!(x.ptr_eq(y), "the texts {when}");
+    };
+    assert_shared(&s, "before the swap");
+    let json = |s: &Session| serde_json::to_string(s.doc().unwrap()).unwrap();
+    let before = json(&s);
+
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b}));
+    assert_eq!(r["variables"], 1, "{r}");
+    assert_shared(&s, "after the swap");
+    let after = json(&s);
+    s.undo().unwrap();
+    assert_eq!(json(&s), before);
+    s.redo().unwrap();
+    assert_eq!(json(&s), after);
+}

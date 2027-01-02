@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
-    Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
+    Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LayerPool, LibraryAsset, LibraryCollection, LibraryLink,
     LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind,
     Variable, VariableId, Variables, node_images, paint_images, used_images,
 };
@@ -1308,11 +1308,14 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         }
     }
     let mut hashes = BTreeSet::new();
+    // `localize` gives each layer its own copy of what it shared: those that are equal share again.
+    let mut pool = LayerPool::default();
     for (u, sub) in &write {
         let mut nodes = Vec::with_capacity(sub.len());
         for id in sub {
             let Some(mut n) = src.node(*id).cloned() else { continue };
             localize(&mut n, src, &map, Some(&styles), Some((&vars, &doc.variables)));
+            pool.share(&mut n);
             node_images(&n, &mut hashes);
             nodes.push(n);
         }
