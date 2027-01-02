@@ -188,6 +188,40 @@ fn a_mask_doesnt_read_its_groups_inner_shadow() {
     assert!(diff <= 4, "{diff}");
 }
 
+/// A mask reads its group's drop shadow only where that is drawn before the group's layers: in a pass-through group with
+/// a layer that blends with what lies under the group.
+#[test]
+fn a_mask_reads_its_groups_drop_shadow_as_in_the_png() {
+    use figcraft_color::BlendMode;
+    for blend in [BlendMode::Normal, BlendMode::PassThrough] {
+        let (mut d, f, mask) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0)));
+        for c in d.node(f).unwrap().children.clone() {
+            if c != mask {
+                d.remove(c).unwrap();
+            }
+        }
+        d.get_mut(f).unwrap().fills.clear();
+        let g = d.create(f, NodeKind::Group, "Group", 0.0, 0.0, 1.0, 1.0).unwrap();
+        // Its shadow falls under the mask.
+        let side = d.create(g, NodeKind::Rectangle, "Side", 0.0, 40.0, 50.0, 80.0).unwrap();
+        solid(&mut d, side, "FFFFFF");
+        d.reparent(mask, g, None).unwrap();
+        let n = d.get_mut(mask).unwrap();
+        (n.fills, n.is_mask) = (vec![Paint::solid(Color { a: 0.2, ..Color::WHITE })], true);
+        let content = d.create(g, NodeKind::Rectangle, "Content", 80.0, 40.0, 120.0, 80.0).unwrap();
+        solid(&mut d, content, "0000FF");
+        d.get_mut(content).unwrap().blend = BlendMode::Screen;
+        let mut shadow = Effect::drop_shadow();
+        if let EffectKind::DropShadow(s) = &mut shadow.kind {
+            (s.offset, s.radius, s.color, s.show_behind) = ((120.0, 0.0), 0.0, Color::BLACK, true);
+        }
+        let n = d.get_mut(g).unwrap();
+        (n.effects, n.blend) = (vec![shadow], blend);
+        let (diff, _) = crate::plus_darker_tests::pdf_vs_png(&d, f);
+        assert!(diff <= 4, "{blend:?}: {diff}");
+    }
+}
+
 /// A frame's fill goes on into the print bleed under a mask with a background blur, so the blur doesn't fade at the trim.
 #[test]
 fn a_masks_background_blur_doesnt_fade_at_the_trim() {

@@ -1315,6 +1315,12 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     composite(pix, (lx, ly), &layer, op, n.blend);
 }
 
+/// Whether the drop shadows of `n` are on the canvas before its content draws, which then lies over them; else they go
+/// under it once it is drawn.
+pub(crate) fn shadows_first(doc: &Document, n: &Node) -> bool {
+    shadows_only(n) && outline_cast(doc, n, false).is_some() || blends_through(doc, n, backdrop::has_effects(n))
+}
+
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
 /// a layer: fully opaque, with no effect but drop and inner shadows (`backdrop`: it has background
 /// blur or glass) and with paints or layers inside in a blend mode of their own, which would
