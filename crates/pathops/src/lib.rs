@@ -9,7 +9,8 @@
 //!   as a boolean group draws its result.
 //!
 //! Every sweep is capped ([`MAX_SEGMENTS`], [`MAX_CROSSINGS`], and [`MAX_FOLD_SEGMENTS`] over a
-//! fold): past the caps an operation is refused with [`PathOpsError::TooComplex`].
+//! fold; [`faces`] also caps the work of extracting faces, coverages × segments at 200 million):
+//! past the caps an operation is refused with [`PathOpsError::TooComplex`].
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod brush;
@@ -66,8 +67,9 @@ pub use round::round_corners;
 pub enum PathOpsError {
     /// The inputs contain NaN or infinite coordinates.
     BadInput,
-    /// The inputs are past [`MAX_SEGMENTS`] or [`MAX_CROSSINGS`]: the operation is refused rather
-    /// than run for unbounded time and memory.
+    /// The inputs are past [`MAX_SEGMENTS`] or [`MAX_CROSSINGS`], or [`faces`] would spend more
+    /// than 200 million segment visits (coverages × stored segments) extracting faces: the
+    /// operation is refused rather than run for unbounded time and memory.
     TooComplex,
 }
 
@@ -76,7 +78,10 @@ impl std::fmt::Display for PathOpsError {
         match self {
             Self::BadInput => write!(f, "path contains invalid coordinates"),
             Self::TooComplex => {
-                write!(f, "the shapes are too complex to combine (over {MAX_SEGMENTS} segments or {MAX_CROSSINGS} possible crossings)")
+                write!(
+                    f,
+                    "the shapes are too complex to combine (over {MAX_SEGMENTS} segments, {MAX_CROSSINGS} possible crossings or {MAX_EXTRACTION_WORK} extraction steps)"
+                )
             }
         }
     }
@@ -302,6 +307,13 @@ pub struct ArrangementFace {
 /// The most inputs [`faces`] accepts, and the most faces it returns.
 pub const MAX_ARRANGEMENT_INPUTS: usize = 256;
 const MAX_FACES: usize = 4096;
+/// Most segment visits [`faces`] spends extracting the faces of every coverage (coverages × segments).
+const MAX_EXTRACTION_WORK: usize = 200_000_000;
+
+/// Whether extracting `covers` coverages from a topology of `segments` segments is past the allowance.
+fn extraction_too_large(covers: usize, segments: usize, work_limit: usize) -> bool {
+    covers.saturating_mul(segments) > work_limit
+}
 
 /// Split the plane by the outlines of `paths` (each filled with its own rule: `true` = even-odd)
 /// into faces: the connected areas covered by the same inputs. Areas no input covers are left
@@ -327,7 +339,7 @@ pub fn faces(paths: &[(BezPath, bool)]) -> Result<Vec<ArrangementFace>, PathOpsE
     let eps = (m * f64::EPSILON * 64.0).max(1e-6);
     // Simplifying split the inputs where they crossed themselves: the arrangement is checked too.
     budget::check(&closed_paths)?;
-    sweep(|| arrange(&closed_paths, eps))
+    sweep(|| arrange(&closed_paths, eps, MAX_EXTRACTION_WORK))
 }
 
 /// The area `path` fills under `even_odd` as simple contours (self-intersections and overlapping
@@ -344,7 +356,7 @@ fn plain(path: &BezPath, even_odd: bool) -> BezPath {
 }
 
 /// [`faces`] of the closed, simple `paths`, swept with tolerance `eps`.
-fn arrange(closed_paths: &[BezPath], eps: f64) -> Result<Vec<ArrangementFace>, PathOpsError> {
+fn arrange(closed_paths: &[BezPath], eps: f64, work_limit: usize) -> Result<Vec<ArrangementFace>, PathOpsError> {
     let topo = linesweeper::topology::Topology::<Windings>::from_paths(closed_paths.iter().enumerate().map(|(i, p)| (p, i)), eps)
         .map_err(|_| PathOpsError::BadInput)?;
     // Every path was reduced to simple contours, so either rule covers the same area: non-zero.
@@ -361,6 +373,15 @@ fn arrange(closed_paths: &[BezPath], eps: f64) -> Result<Vec<ArrangementFace>, P
         }
     }
     let mut out = Vec::new();
+    // Each coverage walks the whole topology once more: together they stay within
+    // `MAX_EXTRACTION_WORK` segment visits, so many coverages over a large topology are refused
+    // rather than multiplied.
+    // contours visits every stored output slot, including merged segments
+    // filtered out by segment_indices().
+    let segments = topo.orig_seg.len().max(1);
+    if extraction_too_large(covers.len(), segments, work_limit) {
+        return Err(PathOpsError::TooComplex);
+    }
     for cover in covers {
         let contours = topo.contours(|w| cover_of(w) == cover);
         let all: Vec<&linesweeper::topology::Contour> = contours.contours().collect();
@@ -842,6 +863,27 @@ mod tests {
         let x = boolean(&[a, b], BoolOp::Exclude).unwrap();
         let bb = x.bounding_box();
         assert_eq!((bb.x0, bb.y0, bb.x1, bb.y1), (0.0, 0.0, 15.0, 15.0));
+    }
+
+    #[test]
+    fn many_coverages_over_a_large_topology_are_refused_without_building_one() {
+        assert!(!extraction_too_large(4096, 1000, MAX_EXTRACTION_WORK));
+        assert!(extraction_too_large(4096, MAX_SEGMENTS, MAX_EXTRACTION_WORK));
+        assert!(extraction_too_large(usize::MAX, usize::MAX, MAX_EXTRACTION_WORK));
+    }
+
+    #[test]
+    fn coincident_squares_charge_for_stored_segment_slots() {
+        let squares = [sq(0.0, 0.0, 4.0), sq(0.0, 0.0, 4.0)];
+        let eps = 1e-6;
+        let topo = linesweeper::topology::Topology::<Windings>::from_paths(squares.iter().enumerate().map(|(i, p)| (p, i)), eps).unwrap();
+        let live = topo.segment_indices().count();
+        let stored = topo.orig_seg.len();
+        assert!(live < stored);
+        assert!(matches!(arrange(&squares, eps, live), Err(PathOpsError::TooComplex)));
+        let faces = arrange(&squares, eps, stored).unwrap();
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].cover, [0, 1]);
     }
 
     #[test]
