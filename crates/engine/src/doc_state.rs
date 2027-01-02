@@ -293,6 +293,10 @@ pub struct DocState {
     pub page: NodeId,
     pub history: History,
     pub(crate) saved_doc: Arc<Document>,
+    /// Whether `saved_doc` is a real saved baseline rather than a placeholder from
+    /// [`Self::unsaved`] (a recovered document stays dirty until saved even if its contents match
+    /// `saved_doc`).
+    pub(crate) has_saved_baseline: bool,
     dirty_cache: DirtyCache,
     pub path: Option<String>,
     pub revision: u64,
@@ -421,6 +425,7 @@ impl DocState {
         let mut st = Self {
             checkpoint: None,
             saved_doc: doc.clone(),
+            has_saved_baseline: true,
             dirty_cache: DirtyCache::default(),
             doc,
             selection: Vec::new(),
@@ -621,7 +626,7 @@ impl DocState {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.versions_changed || self.dirty_cache.is_different(self.document_itself(), &self.saved_doc)
+        !self.has_saved_baseline || self.versions_changed || self.dirty_cache.is_different(self.document_itself(), &self.saved_doc)
     }
 
     /// The document isn't one to keep yet: it is in the middle of a gesture or of a live text
@@ -677,13 +682,23 @@ impl DocState {
     /// Shown as having unsaved changes until it is saved (a document recovered after a crash).
     pub fn unsaved(mut self) -> Self {
         self.saved_doc = Arc::new(Document::new(self.doc.name.clone()));
+        self.has_saved_baseline = false;
+        self.dirty_cache.clear();
         self
     }
 
-    pub fn mark_saved(&mut self) {
-        self.saved_doc = self.doc.clone();
-        self.versions_changed = false;
+    /// Record `doc` as this tab's saved baseline, clearing any recovered-unsaved state and cached
+    /// dirty comparison.
+    pub(crate) fn set_saved_baseline(&mut self, doc: Arc<Document>) {
+        self.saved_doc = doc;
+        self.has_saved_baseline = true;
         self.dirty_cache.clear();
+    }
+
+    pub fn mark_saved(&mut self) {
+        let doc = self.doc.clone();
+        self.set_saved_baseline(doc);
+        self.versions_changed = false;
     }
 
     /// Identity alone is insufficient: undo may restore the exact captured Arc.

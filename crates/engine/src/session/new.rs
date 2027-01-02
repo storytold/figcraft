@@ -87,7 +87,7 @@ impl Session {
             }
             // Still a file without changes.
             ds.doc = Arc::new(doc);
-            ds.saved_doc = ds.doc.clone();
+            ds.set_saved_baseline(ds.doc.clone());
             ds.revision += 1;
         }
     }

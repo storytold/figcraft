@@ -402,7 +402,7 @@ impl Session {
             && Arc::ptr_eq(ds.document_itself(), &synced)
             && ds.is_dirty()
         {
-            ds.saved_doc = synced;
+            ds.set_saved_baseline(synced);
         }
     }
 

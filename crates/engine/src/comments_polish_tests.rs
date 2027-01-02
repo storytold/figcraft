@@ -749,3 +749,61 @@ fn reading_and_unreading_a_comment_leaves_a_saved_file_clean() {
     assert!(s.execute("file.close", &json!({})).is_ok(), "closing after only reading comments must not prompt");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reading_a_comment_on_a_branch_tab_leaves_the_main_file_clean() {
+    let mut s = Session::new();
+    let c = add(&mut s, 10.0, 20.0, "Branch note", "Sam");
+    let dir = std::env::temp_dir().join(format!("figcraft-4408-branch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("branch-comments.figcraft").to_string_lossy().into_owned();
+    s.execute("branch.create", &json!({"name": "Explore"})).unwrap();
+    assert_eq!(s.active, 1);
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    assert!(!s.docs[0].is_dirty(), "main file clean after save");
+    assert!(!s.docs[1].is_dirty(), "branch tab clean after save");
+
+    // Reading a comment on the branch tab and running another command (which runs branches::sync)
+    // must carry the receipt into the branch without marking the main file dirty.
+    s.execute("comment.open", &json!({"id": c, "view": "keep"})).unwrap();
+    assert!(!comment(&s, c).is_unread("You"));
+    s.execute("branch.list", &json!({})).unwrap();
+    assert!(!s.docs[1].is_dirty(), "branch tab remains clean");
+    assert!(!s.docs[0].is_dirty(), "reading a comment on a branch tab must not dirty the main file");
+    assert!(!crate::branches::needs_copy(&s, &s.docs[0]), "main file needs no recovery copy");
+    assert!(!s.docs[0].branches[0].head.comment(c).unwrap().is_unread("You"), "read receipt carried into branch head");
+
+    // Marking unread on the branch tab and switching tabs also leaves the main file clean.
+    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    assert!(!s.docs[0].is_dirty(), "unreading a comment on a branch tab must not dirty the main file");
+    assert!(s.docs[0].branches[0].head.comment(c).unwrap().is_unread("You"));
+
+    // A real content edit on the branch tab must still mark the main file dirty.
+    s.execute("doc.switch", &json!({"index": 1})).unwrap();
+    s.execute("comment.markRead", &json!({"id": c})).unwrap();
+    s.execute("comment.resolve", &json!({"id": c})).unwrap();
+    s.execute("branch.list", &json!({})).unwrap();
+    assert!(s.docs[0].is_dirty(), "a real comment edit on a branch tab must dirty the main file");
+
+    // Saving persists both the edit and carried read receipt and clears dirty.
+    s.execute("file.save", &json!({})).unwrap();
+    assert!(!s.docs[0].is_dirty() && !s.docs[1].is_dirty());
+    let persisted = figcraft_format::load_file_with_versions(std::path::Path::new(&path)).unwrap();
+    let saved_comment = persisted.branches[0].head.comment(c).unwrap();
+    assert!(saved_comment.resolved && !saved_comment.is_unread("You"));
+
+    // Saving a version on the branch tab must still mark the main file dirty.
+    s.execute("file.saveVersion", &json!({"name": "Branch checkpoint"})).unwrap();
+    s.execute("branch.list", &json!({})).unwrap();
+    assert!(s.docs[0].is_dirty(), "a version saved on a branch tab must dirty the main file");
+
+    // After saving again, reading/unreading on the branch tab still lets main close without prompt.
+    s.execute("file.save", &json!({})).unwrap();
+    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    assert!(!s.docs[0].is_dirty());
+    assert!(s.execute("file.close", &json!({"index": 0})).is_ok(), "main closes cleanly without force");
+    let _ = std::fs::remove_dir_all(&dir);
+}
