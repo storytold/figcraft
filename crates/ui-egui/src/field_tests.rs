@@ -2511,3 +2511,16 @@ fn draft_is_dropped_when_layer_value_changes_externally() {
     assert_eq!(h_editing, None, "draft must be dropped when layer size changes");
     assert_eq!(field(&mut u, "Height").1, "75", "Height field must show the new layer size");
 }
+
+#[test]
+fn centered_grid_total_edits_the_band_size_without_changing_the_gutter() {
+    let total = Id::unique(("grid_field", "total", 0usize));
+    for kind in ["columns", "rows"] {
+        let (mut u, f) = grid_ui(json!({"kind": kind, "align": "center", "count": 4, "size": 25, "gutter": 10}));
+        scroll_to(&mut u, total);
+        type_at(&mut u, total, "250");
+        let g = &u.app.session.doc().unwrap().node(f).unwrap().grids[0];
+        assert_eq!(g.gutter, 10.0);
+        assert_eq!(g.size * 4.0 + g.gutter * 3.0, 250.0);
+    }
+}

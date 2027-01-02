@@ -302,3 +302,26 @@ fn binding_a_paint_through_another_key_replaces_its_binding() {
     ex(&mut s, "variable.bind", json!({"ids": [r], "field": "fill", "variable": null}));
     assert!(node(&s, r).bound.is_empty(), "the old binding is gone too: {:?}", node(&s, r).bound);
 }
+
+#[test]
+fn centered_grid_total_counts_only_interior_gutters_and_respects_bound_sizes() {
+    let mut s = Session::new();
+    let f = id(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300})));
+    vars(&mut s);
+    for kind in ["columns", "rows"] {
+        ex(&mut s, "grid.add", json!({"id": f, "grid": {"kind": kind, "align": "center", "count": 3, "size": 20, "gutter": 8}}));
+    }
+    let before = node(&s, f).grids;
+    let set = |i, total| json!({"id": f, "index": i, "total": total});
+    ex(&mut s, "grid.setTotal", set(0, 271));
+    let grids = node(&s, f).grids;
+    let bands = figcraft_layout::grid_lines(&grids[0], 400.0, 300.0);
+    assert!((bands.last().unwrap().x1 - bands[0].x0 - 271.0).abs() < 1e-8);
+    assert_eq!(grids[1], before[1]);
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(node(&s, f).grids, before);
+    assert!(s.execute("grid.setTotal", &set(1, 16)).is_err());
+    ex(&mut s, "variable.bind", json!({"ids": [f], "field": "layoutGrids/1/size", "variable": "gap"}));
+    assert!(s.execute("grid.setTotal", &set(1, 200)).is_err());
+    assert!(node(&s, f).bound.contains_key("layoutGrids/1/size"));
+}

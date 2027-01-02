@@ -649,6 +649,17 @@ fn grid_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], list: &[LayoutGr
                     field(app, ui, "size", g.size, &size);
                     field(app, ui, "gutter", g.gutter, &gutter);
                 });
+                if let Some(total) = figcraft_engine::cmd::edit::grid_total(g) {
+                    let label = if cols { tr("Total width") } else { tr("Total height") };
+                    let key = format!("layoutGrids/{i}/size");
+                    let bound = app.session.doc().is_ok_and(|doc| ids.iter().any(|id| doc.node(*id).is_some_and(|n| n.bound.contains_key(&key))));
+                    widgets::sublabels(ui, label, None);
+                    row(ui, 32.0, |ui| {
+                        let id = Id::unique(("grid_field", "total", i));
+                        let edit = ui.add_enabled_ui(!bound, |ui| widgets::number_field(ui, id, Lead::Named(label), Some(total), "", col, 1.0));
+                        app.field_run(edit.inner, "grid.setTotal", |v| json!({"ids": ids, "index": i, "total": v}));
+                    });
+                }
             }
             GridAlign::Min | GridAlign::Max => {
                 widgets::sublabels(ui, span, Some(tr("Offset")));
