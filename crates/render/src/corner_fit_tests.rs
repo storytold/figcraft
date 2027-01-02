@@ -51,8 +51,8 @@ fn clip_and_hit_tests_follow_the_full_corner() {
     assert!(in_box(n, Point::new(12.0, 12.0)));
     assert!(in_box(n, Point::new(3.0, 35.0)), "inside the small bottom-left corner");
     assert!(!in_box(n, Point::new(0.5, 36.8)), "outside it");
-    assert!(!clip_covers(n, Affine::translate((-7.0, -7.0)), (1, 1)));
-    assert!(clip_covers(n, Affine::translate((-100.0, -10.0)), (20, 20)));
+    assert!(!clip_covers(n, Affine::translate((-7.0, -7.0)), (1, 1), false));
+    assert!(clip_covers(n, Affine::translate((-100.0, -10.0)), (20, 20), false));
 }
 
 /// Zoomed out, a shape under a pixel across is splatted by its fill's share of its box: large
