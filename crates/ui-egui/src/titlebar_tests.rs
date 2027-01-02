@@ -16,6 +16,7 @@ struct Ui {
     time: f64,
     /// What the system reports about the window.
     maximized: bool,
+    fullscreen: bool,
     /// Modifier keys held during the next frames.
     modifiers: egui::Modifiers,
 }
@@ -24,7 +25,8 @@ impl Ui {
     fn new(title_bar: TitleBar) -> Self {
         let mut app = FigApp::new(Session::new(), Box::new(NoServices));
         app.ui.title_bar = title_bar;
-        let mut u = Self { ctx: crate::framework::headless_context(), app, time: 0.0, maximized: false, modifiers: egui::Modifiers::NONE };
+        let mut u =
+            Self { ctx: crate::framework::headless_context(), app, time: 0.0, maximized: false, fullscreen: false, modifiers: egui::Modifiers::NONE };
         for _ in 0..3 {
             u.frame(vec![]);
         }
@@ -36,7 +38,9 @@ impl Ui {
         self.time += 1.0 / 60.0;
         events.insert(0, Event::ModifiersChanged(self.modifiers));
         let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)), time: Some(self.time), events, ..Default::default() };
-        input.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.maximized);
+        let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
+        viewport.maximized = Some(self.maximized);
+        viewport.fullscreen = Some(self.fullscreen);
         let app = &mut self.app;
         app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
@@ -120,6 +124,24 @@ fn empty_bar_drags_the_window_and_double_click_maximises() {
     // A single click on the bar does nothing to the window.
     u.time += 1.0;
     assert!(u.click(EMPTY).is_empty());
+}
+
+/// #3141: a full-screen window's bar neither moves it (the system's move left it off the screen's
+/// corner, the desktop showing beside it) nor maximizes it; out of full screen the bar drags again.
+#[test]
+fn a_full_screen_window_stays_put_by_its_bar() {
+    let mut u = Ui::new(TitleBar::Custom);
+    u.fullscreen = true;
+    u.frame(vec![]);
+    let mut cmds = u.drag(EMPTY, vec2(40.0, 10.0));
+    u.time += 1.0;
+    cmds.extend(u.click(EMPTY));
+    cmds.extend(u.click(EMPTY));
+    assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag | ViewportCommand::Maximized(_))), "{cmds:?}");
+    u.fullscreen = false;
+    u.time += 1.0;
+    u.frame(vec![]);
+    assert!(u.drag(EMPTY, vec2(40.0, 10.0)).contains(&ViewportCommand::StartDrag));
 }
 
 #[test]

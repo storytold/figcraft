@@ -172,6 +172,59 @@ fn another_window_moved_by_the_person_gets_no_move_or_resize_back() {
     assert_eq!(rect, json!([-1500.0, 400.0, 1200.0, 800.0]));
 }
 
+/// Asserts another window placed full screen opens at its place and enters full screen on its
+/// first frame, once: opened full screen, it kept its windowed place on Windows, with the desktop
+/// showing above and left of it (#3141).
+#[test]
+fn another_window_placed_full_screen_enters_it_once_it_is_open() {
+    use egui::{ViewportCommand, pos2, vec2};
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    let at = crate::restore::Geometry {
+        pos: Some(pos2(300.0, 200.0)),
+        size: vec2(1000.0, 700.0),
+        maximized: false,
+        fullscreen: true,
+        ..Default::default()
+    };
+    let w = crate::windows::push(&mut app, crate::UiState::default(), at);
+    crate::windows::take_tabs(&mut app, w, &[a], Some(a));
+    crate::windows::install(app);
+    let other = crate::windows::viewport(w);
+    let full_screen = |cmds: &[ViewportCommand]| cmds.iter().filter(|c| matches!(c, ViewportCommand::Fullscreen(_))).cloned().collect::<Vec<_>>();
+    // A main-window frame shows the window, which then draws its own frame.
+    let pass = || {
+        with_app(|app| app.before_input(&ctx));
+        let mut out = ctx.run_ui(RawInput::default(), |ui| with_app(|app| app.ui(ui)));
+        out.textures_delta.clear();
+        let shown = out.viewport_output.remove(&other).expect("the window is shown");
+        let draw = shown.viewport_ui_cb.expect("the window draws itself");
+        with_app(|app| app.before_input(&ctx));
+        let mut input = RawInput { viewport_id: other, ..Default::default() };
+        input.viewports.insert(other, ViewportInfo::default());
+        let mut out = ctx.run_ui(input, |ui| draw(ui));
+        out.textures_delta.clear();
+        let own = out.viewport_output.remove(&other).map(|v| v.commands).unwrap_or_default();
+        (shown.builder, [shown.commands, own].concat())
+    };
+    let (opened, sent) = pass();
+    assert_ne!(opened.fullscreen, Some(true), "not opened full screen");
+    assert_eq!(opened.position, at.pos, "opened at its place");
+    assert_eq!(full_screen(&sent), [ViewportCommand::Fullscreen(true)], "its first frame enters full screen");
+    // Later frames leave it be.
+    let (later, sent) = pass();
+    assert!(full_screen(&sent).is_empty(), "asked once: {sent:?}");
+    let (patch, _) = opened.clone().patch(later);
+    assert!(full_screen(&patch).is_empty(), "{patch:?}");
+}
+
 /// Asserts a hidden other window answers edits and inspection in its own file while the main
 /// window keeps its file, and a capture parks with a deadline and times out once.
 #[test]

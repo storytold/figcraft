@@ -223,6 +223,9 @@ fn with_owner<R>(app: &mut FigApp, owner: Option<u64>, f: impl FnOnce(&mut FigAp
 /// A window without the system's title bar moves by the free space of the presenter's top bar
 /// (`bar_h` high; its buttons, drawn later, keep their clicks), and a double click maximizes it.
 fn drag_by_bar(ui: &mut Ui, bar_h: f32) {
+    if crate::tabs::full_screen(ui.ctx()) {
+        return;
+    }
     let r = ui.max_rect();
     let bar = Rect::from_min_size(r.min, vec2(r.width(), bar_h));
     let drag = ui.interact(bar, ui.scope_id().with("present_window_drag"), Sense::click_and_drag());
