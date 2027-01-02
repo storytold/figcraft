@@ -550,6 +550,25 @@ impl Document {
         self.file_data() == other.file_data()
     }
 
+    /// Whether this document has the same saved content as `other`, ignoring per-person comment
+    /// read receipts (`Comment::read_by`).
+    pub fn same_saved_content(&self, other: &Document) -> bool {
+        if self.comments.len() != other.comments.len() {
+            return false;
+        }
+        if self.comments.iter().zip(&other.comments).all(|(a, b)| a.read_by == b.read_by) {
+            return self == other;
+        }
+        if !self.comments.iter().zip(&other.comments).all(|(a, b)| a.same_content(b)) {
+            return false;
+        }
+        self.without_comments() == other.without_comments()
+    }
+
+    fn without_comments(&self) -> Document {
+        Document { comments: Vec::new(), ..self.clone() }
+    }
+
     /// Take everything of the file but its nodes, page order, id counter, image store and the
     /// pages' own settings from `src` (see [`same_file_data`](Self::same_file_data)).
     pub fn take_file_data_from(&mut self, src: &Document) {

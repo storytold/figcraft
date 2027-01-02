@@ -1379,3 +1379,40 @@ fn a_one_sided_border_is_hit_across_its_width() {
     assert_eq!(hit(50.0, 50.0), Some(r));
     assert_eq!(hit(1.0, 59.0), None);
 }
+
+#[test]
+fn same_saved_content_ignores_only_comment_read_receipts() {
+    let mut a = Document::new("Doc");
+    let p = page(&a);
+    let r = a.create(p, NodeKind::Rectangle, "Box", 0.0, 0.0, 20.0, 20.0).unwrap();
+    a.comments.push(Comment {
+        id: 1,
+        page: p,
+        x: 5.0,
+        y: 5.0,
+        anchor: Some(r),
+        area: None,
+        first: Message::new("Sam", "Hello", 1),
+        resolved: false,
+        replies: Vec::new(),
+        read_by: Some(vec!["Sam".into()]),
+    });
+    let mut b = a.clone();
+    assert!(a.same_saved_content(&b));
+
+    // Read-state transitions (Some->Some and None->Some) are ignored.
+    b.comments[0].set_read("You", true);
+    assert_ne!(a, b);
+    assert!(a.same_saved_content(&b));
+    b.comments[0].read_by = None;
+    assert!(a.same_saved_content(&b));
+
+    // Any real comment or layer change is detected even when read_by also differs.
+    let mut resolved = b.clone();
+    resolved.comments[0].resolved = true;
+    assert!(!a.same_saved_content(&resolved));
+
+    let mut moved = b.clone();
+    moved.get_mut(r).unwrap().name = "Renamed".into();
+    assert!(!a.same_saved_content(&moved));
+}

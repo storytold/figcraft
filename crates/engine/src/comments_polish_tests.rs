@@ -691,3 +691,61 @@ fn area_comments_follow_their_frame_and_keep_the_thread_workflow() {
     let old: Comment = serde_json::from_str(&serde_json::to_string(&comment(&s, point)).unwrap()).unwrap();
     assert!(old.area.is_none() && !serde_json::to_string(&old).unwrap().contains("area"));
 }
+
+#[test]
+fn reading_and_unreading_a_comment_leaves_a_saved_file_clean() {
+    let mut s = Session::new();
+    let c = add(&mut s, 10.0, 20.0, "Check the spacing", "Sam");
+    let dir = std::env::temp_dir().join(format!("figcraft-4408-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("comments-clean.figcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    assert!(!s.ds().unwrap().is_dirty(), "just saved");
+    assert!(comment(&s, c).is_unread("You"));
+
+    // Reading via comment.open (also permitted in Dev Mode) marks the thread read without dirtying the file.
+    assert!(crate::devinspect::dev_mode_allows("comment.open") && crate::devinspect::dev_mode_allows("comment.markRead"));
+    let undo_before = s.ds().unwrap().history.undo.len();
+    s.execute("comment.open", &json!({"id": c, "view": "keep"})).unwrap();
+    assert!(!comment(&s, c).is_unread("You"));
+    assert_eq!(s.ds().unwrap().history.undo.len(), undo_before);
+    assert!(!s.ds().unwrap().is_dirty(), "opening an unread comment must not dirty a saved file");
+
+    // Marking unread and stepping via comment.next also keep the file clean.
+    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
+    assert!(comment(&s, c).is_unread("You"));
+    assert!(!s.ds().unwrap().is_dirty(), "marking a comment unread must not dirty a saved file");
+    s.execute("comment.next", &json!({"filter": "unread"})).unwrap();
+    assert!(!comment(&s, c).is_unread("You"));
+    assert!(!s.ds().unwrap().is_dirty(), "stepping to an unread comment must not dirty a saved file");
+
+    // An autosave checkpoint after a read receipt must not see a fake change.
+    s.prefs.auto_save = true;
+    let checkpoint = s.ds().unwrap().doc.clone();
+    s.ds_mut().unwrap().mark_checkpoint("v1".into());
+    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&checkpoint, &s.ds().unwrap().doc));
+    assert!(!s.ds().unwrap().changed_since_checkpoint(), "read receipt alone must not trigger a checkpoint");
+    assert_eq!(s.execute("version.autosave", &json!({})).unwrap()["saved"], false);
+
+    // An external save on disk refreshes cleanly without a false conflict when only read state changed.
+    let mut external = Session::empty();
+    external.execute("file.open", &json!({"path": path})).unwrap();
+    external.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 30, "height": 20})).unwrap();
+    external.execute("file.save", &json!({})).unwrap();
+    let refreshed = s.execute("file.refresh", &json!({})).unwrap();
+    assert_eq!(refreshed["refreshed"].as_array().map(Vec::len), Some(1), "external save must reload without conflict: {refreshed}");
+    assert!(refreshed["conflicts"].as_array().is_none_or(Vec::is_empty), "no disk conflict: {refreshed}");
+
+    // Real comment edits still dirty the file; undoing them clears dirty even after a read receipt.
+    s.execute("comment.markRead", &json!({"id": c})).unwrap();
+    assert!(!s.ds().unwrap().is_dirty());
+    s.execute("comment.resolve", &json!({"id": c})).unwrap();
+    assert!(s.ds().unwrap().is_dirty(), "resolving a comment is a real document edit");
+    assert!(s.undo().unwrap());
+    assert!(!s.ds().unwrap().is_dirty(), "undoing the real edit clears dirty even with a read receipt");
+
+    // Closing a tab whose only change is comment read state succeeds without force.
+    assert!(s.execute("file.close", &json!({})).is_ok(), "closing after only reading comments must not prompt");
+    let _ = std::fs::remove_dir_all(&dir);
+}

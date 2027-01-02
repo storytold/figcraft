@@ -236,6 +236,55 @@ pub struct Preedit {
     pub cursor: usize,
 }
 
+struct DirtyEntry {
+    doc: std::sync::Weak<Document>,
+    saved: std::sync::Weak<Document>,
+    different: bool,
+}
+
+/// Cached result of comparing a document against `saved_doc` (ignoring comment read receipts),
+/// keyed by their `Arc` allocations (`Weak::as_ptr`) so `is_dirty()` stays O(1) per frame without
+/// holding strong references that would retain old documents or force `Arc::make_mut` clones.
+#[derive(Default)]
+struct DirtyCache(std::sync::Mutex<Option<DirtyEntry>>);
+
+impl Clone for DirtyCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for DirtyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirtyCache").finish_non_exhaustive()
+    }
+}
+
+impl DirtyCache {
+    fn is_different(&self, doc: &Arc<Document>, saved: &Arc<Document>) -> bool {
+        if Arc::ptr_eq(doc, saved) {
+            return false;
+        }
+        {
+            let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.as_ref()
+                && entry.doc.as_ptr() == Arc::as_ptr(doc)
+                && entry.saved.as_ptr() == Arc::as_ptr(saved)
+            {
+                return entry.different;
+            }
+        }
+        let different = !doc.same_saved_content(saved);
+        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(DirtyEntry { doc: Arc::downgrade(doc), saved: Arc::downgrade(saved), different });
+        different
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 /// Per-document editing state.
 #[derive(Clone, Debug)]
 pub struct DocState {
@@ -244,6 +293,7 @@ pub struct DocState {
     pub page: NodeId,
     pub history: History,
     pub(crate) saved_doc: Arc<Document>,
+    dirty_cache: DirtyCache,
     pub path: Option<String>,
     pub revision: u64,
     // A source-specific generation: read-only commands and checkpoints also advance revision,
@@ -371,6 +421,7 @@ impl DocState {
         let mut st = Self {
             checkpoint: None,
             saved_doc: doc.clone(),
+            dirty_cache: DirtyCache::default(),
             doc,
             selection: Vec::new(),
             page,
@@ -540,8 +591,9 @@ impl DocState {
     /// The document changed since the last version was saved or restored (always, before one).
     pub fn changed_since_checkpoint(&self) -> bool {
         let doc = self.preview.as_ref().map_or(&self.doc, |p| &p.doc);
-        // Normalising after a command can copy a document without changing it: compare contents then.
-        self.checkpoint.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(doc, c) && **doc != **c)
+        // Normalising after a command can copy a document without changing it, and comment read
+        // receipts are not versionable edits: compare saved contents then.
+        self.checkpoint.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(doc, c) && !doc.same_saved_content(c))
     }
 
     /// The document as it is now is held by a version still in the history (not deleted since).
@@ -569,7 +621,7 @@ impl DocState {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !Arc::ptr_eq(self.document_itself(), &self.saved_doc) || self.versions_changed
+        self.versions_changed || self.dirty_cache.is_different(self.document_itself(), &self.saved_doc)
     }
 
     /// The document isn't one to keep yet: it is in the middle of a gesture or of a live text
@@ -631,6 +683,7 @@ impl DocState {
     pub fn mark_saved(&mut self) {
         self.saved_doc = self.doc.clone();
         self.versions_changed = false;
+        self.dirty_cache.clear();
     }
 
     /// Identity alone is insufficient: undo may restore the exact captured Arc.
