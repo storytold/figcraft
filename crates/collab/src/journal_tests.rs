@@ -136,6 +136,9 @@ fn the_journal_replayed_over_the_last_state_restores_the_server() {
     assert_eq!(live.session, back.session);
     live.snapshot.clear();
     back.snapshot.clear();
+    // The journal carries the digest of the secret each id it issues resumes with (never the
+    // secret), so after a replay `b`'s id is checked like the ones in the saved state.
+    assert!(back.resume_digests.contains_key(&b.id()));
     assert_eq!(live, back);
     // Replaying again changes nothing (a log that outlived a compaction).
     for j in journal {
@@ -143,6 +146,11 @@ fn the_journal_replayed_over_the_last_state_restores_the_server() {
     }
     assert_eq!(r.replica(), s.replica());
     assert!(r.take_journal().is_empty(), "replays aren't journaled");
+    // An id the journal issued is not taken over by a secret of someone else's.
+    let forged = message::Resume { secret: b.resume().secret ^ 1, ..b.resume() };
+    let (other, _) = r.join(Hello { resume: Some(forged), ..hello() }).unwrap();
+    assert_ne!(other, b.id(), "a forged resume joins as new");
+    r.leave(other);
     // Every client resumes into the restarted server with nothing to send again, and a newcomer
     // gets an id nobody had.
     for c in [&mut a, &mut b] {

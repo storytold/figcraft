@@ -384,15 +384,47 @@ fn snapshots_with_edge_recovery_data_identify_the_new_body_before_opening() {
     let ClientMsg::Hello(hello) = Client::hello("f", "tok", "Ada", "#FF8800") else { panic!("expected hello") };
     let (client, _) = server.join(hello).unwrap();
     server.receive(client, ClientMsg::Changes { base_seq: 0, batch_id: 1, changes: vec![Change::Delete { id }] });
-    let state = server.state().unwrap();
+    let mut state = server.state().unwrap();
     assert!(!state.deleted_strokes.is_empty());
-    let body = figcraft_collab::message::encode(&state).unwrap();
-    let mut expected = b"FCSN\x02".to_vec();
-    expected.extend_from_slice(&37u64.to_le_bytes());
-    expected.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
-    expected.extend_from_slice(&body);
+    // The joined client's resume digest takes the newest layout: the whole state.
+    assert!(!state.resume_digests.is_empty());
+    let framed = |format: u8, body: &[u8]| {
+        let mut out = vec![b'F', b'C', b'S', b'N', format];
+        out.extend_from_slice(&37u64.to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    };
     let encoded = disk::encode_snapshot(37, &state).unwrap();
-    assert_eq!(encoded, expected);
+    assert_eq!(encoded, framed(3, &figcraft_collab::message::encode(&state).unwrap()));
+    assert_eq!(disk::check_snapshot(&encoded).unwrap(), 37);
+    assert_eq!(disk::decode_snapshot(&encoded).unwrap(), (37, state.clone()));
+    // Without digests the strokes' layout is the one written: the older layout and the two maps.
+    state.resume_digests.clear();
+    let body = figcraft_collab::message::encode(&(
+        (
+            state.session,
+            &state.snapshot,
+            state.seq,
+            state.next_client,
+            &state.issued,
+            &state.deleted,
+            &state.removed,
+            &state.log,
+            &state.branches,
+            &state.branch_versions,
+            &state.deleted_guids,
+            &state.branch_deleted_guids,
+            &state.branch_base_deleted_guids,
+            &state.deleted_repeats,
+            &state.branch_deleted_repeats,
+        ),
+        &state.deleted_strokes,
+        &state.branch_deleted_strokes,
+    ))
+    .unwrap();
+    let encoded = disk::encode_snapshot(37, &state).unwrap();
+    assert_eq!(encoded, framed(2, &body));
     assert_eq!(disk::check_snapshot(&encoded).unwrap(), 37);
     assert_eq!(disk::decode_snapshot(&encoded).unwrap(), (37, state));
 }
@@ -403,7 +435,7 @@ fn random_bytes_never_panic_the_readers() {
     let state = Server::new(doc("Fuzz"), "", figcraft_collab::Limits::default()).state().unwrap();
     let snap = disk::encode_snapshot(3, &state).unwrap();
     let mut log = disk::log_header(3);
-    log.extend(disk::record(&figcraft_collab::Journal::Issued { client: 9 }).unwrap());
+    log.extend(disk::record(&figcraft_collab::Journal::Issued { client: 9, digest: None }).unwrap());
     assert_eq!(disk::decode_snapshot(&snap).unwrap().1, state);
     assert_eq!(disk::read_log(&log).unwrap().entries.len(), 1);
     for round in 0..5_000 {

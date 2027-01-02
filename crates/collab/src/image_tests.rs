@@ -169,8 +169,11 @@ fn a_snapshot_holding_an_image_the_checks_refuse_still_opens_without_it() {
     let mut snapshot = crate::Replica::new(crate::sim_tests::base()).snapshot().unwrap();
     let (key, bytes) = forged();
     snapshot.push(put(&key, 2, 1, bytes));
+    let good = b"an honest image";
+    snapshot.push(put(&sha256_hex(good), 2, 1, good));
     let r = crate::Replica::from_snapshot(snapshot).expect("the snapshot opens");
     assert!(!r.document().images.contains_key(&key));
+    assert!(r.document().images.contains_key(&sha256_hex(good)));
 }
 
 /// A server's log written before these checks may hold an image they refuse: a restart replays
@@ -182,8 +185,11 @@ fn a_restart_keeps_the_edits_after_an_image_the_checks_refuse() {
     let (key, bytes) = forged();
     let good = b"an honest image after it".as_slice();
     let accepted = |seq, changes| crate::Journal::Accepted(crate::message::Accepted { seq, author: 1, batch_id: seq, changes });
-    for j in [crate::Journal::Issued { client: 1 }, accepted(1, vec![put(&key, 2, 1, bytes)]), accepted(2, vec![put(&sha256_hex(good), 2, 1, good)])]
-    {
+    for j in [
+        crate::Journal::Issued { client: 1, digest: None },
+        accepted(1, vec![put(&key, 2, 1, bytes)]),
+        accepted(2, vec![put(&sha256_hex(good), 2, 1, good)]),
+    ] {
         r.replay(j).expect("the log replays");
     }
     assert_eq!(r.seq(), 2, "both batches count");
@@ -201,7 +207,7 @@ fn a_restart_replays_past_a_logged_image_replacement() {
     let good = b"an honest image after it".as_slice();
     let accepted = |seq, changes| crate::Journal::Accepted(crate::message::Accepted { seq, author: 1, batch_id: seq, changes });
     let journal = [
-        crate::Journal::Issued { client: 1 },
+        crate::Journal::Issued { client: 1, digest: None },
         accepted(1, vec![put("img1", 2, 1, b"the first bytes")]),
         accepted(2, vec![put("img1", 2, 1, b"other bytes")]),
         accepted(3, vec![put(&sha256_hex(good), 2, 1, good)]),
@@ -259,4 +265,68 @@ fn a_snapshot_with_a_broken_layer_change_still_fails_to_open() {
     let missing = figcraft_doc::NodeId(u64::MAX);
     snapshot.push(Change::Set { id: missing, prop: crate::change::Prop::Name, value: Json(json!("x")) });
     assert!(crate::Replica::from_snapshot(snapshot).is_err());
+}
+
+/// A refused image among valid changes is left out on its own: the changes around it apply as one
+/// batch (no per-change replay of the whole snapshot), and the count says one was left out.
+#[test]
+fn a_refused_image_is_left_out_and_the_changes_around_it_are_kept() {
+    let mut snapshot = crate::Replica::new(crate::sim_tests::base()).snapshot().unwrap();
+    let (key, bytes) = forged();
+    let good = b"an honest image after it".as_slice();
+    snapshot.push(put(&key, 2, 1, bytes));
+    snapshot.push(put(&sha256_hex(good), 2, 1, good));
+    let (r, left_out, _) = crate::Replica::from_snapshot_leaving_out(snapshot).expect("the snapshot opens");
+    assert_eq!(left_out, 1);
+    assert!(!r.document().images.contains_key(&key));
+    assert!(r.document().images.contains_key(&sha256_hex(good)));
+}
+
+/// A snapshot holding honest and refused images is recovered as one batch: each image is judged
+/// at its own position and the document is checked once at the end. The per-change fallback
+/// applies every change alone, so an honest image listed before the first page would fail that
+/// lone apply's page check and be left out with the refused one; keeping it tells the paths apart.
+#[test]
+fn a_mixed_snapshot_is_recovered_as_one_batch() {
+    let mut snapshot = crate::Replica::new(crate::sim_tests::base()).snapshot().unwrap();
+    let good = b"an honest image before the first page".as_slice();
+    snapshot.insert(0, put(&sha256_hex(good), 2, 1, good));
+    let (key, bytes) = forged();
+    snapshot.push(put(&key, 2, 1, bytes));
+    let (r, left_out, _) = crate::Replica::from_snapshot_leaving_out(snapshot).expect("the snapshot opens");
+    assert_eq!(left_out, 1, "only the refused image is left out");
+    assert!(r.document().images.contains_key(&sha256_hex(good)), "the honest image before the first page is kept");
+    assert!(!r.document().images.contains_key(&key));
+}
+
+/// A logged batch that stops showing an image, removes it, puts other bytes under its key (a
+/// legacy key claims no hash) and shows it again is valid at each change's own position, though
+/// its removal and replacement fail alone against the state before the batch (the layer shows the
+/// image) and after it (it shows it again). A restart replays it whole around a refused image, so
+/// the layer ends with the new bytes.
+#[test]
+fn a_restart_keeps_an_in_order_image_replacement_around_a_refused_image() {
+    let (doc, id) = in_use();
+    let shown = Json::of(&doc.get(id).unwrap().fills).unwrap();
+    let s = crate::Server::new(doc, "", crate::Limits::default());
+    let mut r = crate::Server::restore(s.state().unwrap(), "", crate::Limits::default()).unwrap();
+    let (key, bytes) = forged();
+    let batch = vec![
+        Change::Set { id, prop: crate::change::Prop::Fills, value: Json(json!([])) },
+        Change::Remove { entry: Entry::Image("img1".into()) },
+        put("img1", 2, 1, b"the second bytes"),
+        Change::Set { id, prop: crate::change::Prop::Fills, value: shown },
+        put(&key, 2, 1, bytes),
+    ];
+    let accepted = crate::Journal::Accepted(crate::message::Accepted { seq: 1, author: 1, batch_id: 1, changes: batch });
+    for j in [crate::Journal::Issued { client: 1, digest: None }, accepted] {
+        r.replay(j).expect("the log replays");
+    }
+    assert_eq!(r.seq(), 1, "the batch counts");
+    assert_eq!(
+        r.document().images.get("img1").and_then(|i| i.bytes()).as_deref().map(Vec::as_slice),
+        Some(b"the second bytes".as_slice()),
+        "the in-order replacement is kept"
+    );
+    assert!(!r.document().images.contains_key(&key), "the refused image is left out");
 }

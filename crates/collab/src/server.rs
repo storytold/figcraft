@@ -47,8 +47,14 @@ pub const NO_SESSION_SPACE: u32 = 1 << 31;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Journal {
-    /// A client id was handed out.
-    Issued { client: u32 },
+    /// A client id was handed out. `digest` is the digest of the secret it resumes with (never
+    /// the secret), so a replay after a restart can check a later resume for it. Absent in
+    /// entries written before digests were journaled: those ids keep the first-comer rule.
+    Issued {
+        client: u32,
+        #[serde(default)]
+        digest: Option<String>,
+    },
     /// A batch was accepted.
     Accepted(Accepted),
     /// A client's batch was refused.
@@ -334,9 +340,13 @@ pub struct Server {
     /// Every client id handed out (a reconnecting client keeps its id) and what was done with
     /// its batches.
     issued: BTreeMap<u32, Processed>,
-    /// The secret each client id resumes with (sent only in that client's welcome). Not saved:
-    /// after a restart, the first to come back for an id that isn't connected sets it.
+    /// The secret each client id resumes with (sent only in that client's welcome). Not saved
+    /// itself: its digest is ([`SessionState::resume_digests`], restored into `verifiers`).
     secrets: BTreeMap<u32, u64>,
+    /// A digest of the secret each restored client id was given (saved in [`SessionState`], where
+    /// the secret itself is not): the first to come back for such an id must show a secret that
+    /// matches it. Ids saved before digests existed have none, and keep the first-comer rule.
+    verifiers: BTreeMap<u32, String>,
     /// The latest accepted batches, oldest first (a reconnecting client gets what it missed).
     log: VecDeque<Accepted>,
     /// Changes in `log`, and about how many bytes it holds ([`weight`]).
@@ -474,6 +484,16 @@ pub struct SessionState {
     /// The corresponding records for each shared branch's base and head.
     #[serde(default)]
     pub branch_deleted_strokes: BTreeMap<String, (DeletedStrokes, DeletedStrokes)>,
+    /// Client id → a digest of the secret it resumes with (never the secret). Absent in states
+    /// saved before digests were kept: those ids are taken back by the first to ask, as before.
+    #[serde(default)]
+    pub resume_digests: BTreeMap<u32, String>,
+}
+
+/// A digest of a resume secret, to keep in saved state in its place.
+fn secret_digest(secret: u64) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(secret.to_be_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Server {
@@ -499,6 +519,7 @@ impl Server {
             removed: BTreeSet::new(),
             issued: BTreeMap::new(),
             secrets: BTreeMap::new(),
+            verifiers: BTreeMap::new(),
             log: VecDeque::new(),
             log_changes: 0,
             log_bytes: 0,
@@ -538,6 +559,11 @@ impl Server {
                 .map(|b| (b.id.clone(), (b.base_deleted_strokes.clone(), b.head_deleted_strokes.clone())))
                 .collect(),
             branch_deleted_repeats: self.branches.iter().map(|b| (b.id.clone(), b.head_deleted_repeats.clone())).collect(),
+            resume_digests: self
+                .issued
+                .keys()
+                .filter_map(|id| Some((*id, self.secrets.get(id).map(|s| secret_digest(*s)).or_else(|| self.verifiers.get(id).cloned())?)))
+                .collect(),
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
@@ -567,6 +593,7 @@ impl Server {
         };
         server.next_client = server.next_client.max(saved);
         server.issued = state.issued.into_iter().filter(|(id, _)| *id < server.next_client).collect();
+        server.verifiers = state.resume_digests.into_iter().filter(|(id, _)| server.issued.contains_key(id)).collect();
         server.deleted = state.deleted;
         server.deleted_guids = state.deleted_guids;
         server.deleted_repeats = state.deleted_repeats;
@@ -667,11 +694,16 @@ impl Server {
     /// error (the rest of that log can't be trusted). Replayed entries aren't journaled again.
     pub fn replay(&mut self, j: Journal) -> Result<(), Error> {
         match j {
-            Journal::Issued { client } => {
+            Journal::Issued { client, digest } => {
                 if let std::collections::btree_map::Entry::Vacant(v) = self.issued.entry(client) {
                     v.insert(Processed::default());
                     self.next_client = self.next_client.max(client.saturating_add(1));
                     self.forget_oldest();
+                }
+                // An id the replay keeps is checked against the secret it was issued with, unless
+                // the state already holds a digest or a live secret for it.
+                if let Some(d) = digest.filter(|_| self.issued.contains_key(&client) && !self.secrets.contains_key(&client)) {
+                    self.verifiers.entry(client).or_insert(d);
                 }
                 Ok(())
             }
@@ -806,6 +838,7 @@ impl Server {
         {
             self.issued.remove(&old);
             self.secrets.remove(&old);
+            self.verifiers.remove(&old);
         }
     }
 
@@ -905,7 +938,7 @@ impl Server {
                 let secret = new_session_id().max(1);
                 self.secrets.insert(id, secret);
                 self.forget_oldest();
-                self.note(Journal::Issued { client: id });
+                self.note(Journal::Issued { client: id, digest: Some(secret_digest(secret)) });
                 (id, secret)
             }
         };
@@ -990,17 +1023,23 @@ impl Server {
     }
 
     /// Whether `r` may take its client id back: it carries the secret that id was given with, or
-    /// (after a restart, which forgets secrets) a secret for an id nobody is connected as.
+    /// (after a restart, which keeps only a digest of each secret) a secret matching the saved
+    /// digest for an id nobody is connected as. An id saved without a digest (before digests were
+    /// kept) goes to the first to come back for it.
     fn may_resume(&self, r: &Resume) -> bool {
         r.secret != 0
             && match self.secrets.get(&r.client_id) {
                 Some(s) => *s == r.secret,
-                None => !self.peers.contains_key(&r.client_id),
+                // After a restart: the saved digest decides when there is one.
+                None => match self.verifiers.get(&r.client_id) {
+                    Some(d) => !self.peers.contains_key(&r.client_id) && crate::same_secret(d, &secret_digest(r.secret)),
+                    None => !self.peers.contains_key(&r.client_id),
+                },
             }
     }
 
     /// `r` proves it is a client this session welcomed: its secret is the one that client got. (Not
-    /// `may_resume`, which also lets in an id whose secret was forgotten.)
+    /// `may_resume`, which can also check a saved digest or accept a legacy id.)
     pub fn proves(&self, r: &Resume) -> bool {
         r.secret != 0 && r.session == self.session && self.secrets.get(&r.client_id).is_some_and(|s| *s == r.secret)
     }

@@ -417,7 +417,7 @@ Client → server:
 
 | Message | Meaning |
 |---|---|
-| `Hello {protocol, file, token, name, color, client_version, resume?}` | Join a file's session; `resume {session, client_id, seq}` when coming back after a dropped connection. |
+| `Hello {protocol, file, token, name, color, client_version, resume?}` | Join a file's session; `resume {session, client_id, seq, secret}` when coming back after a dropped connection. |
 | `Changes {base_seq, batch_id, changes: [Change]}` | One user action's changes (one undo step). |
 | `Presence {cursor?, selection?, viewport?, editing_text? {node, caret, selection?}}` | Ephemeral; throttled to ~30 Hz, latest wins. |
 | `Ack {seq}` | Highest sequence applied (lets the server trim per-client buffers). |
@@ -443,7 +443,7 @@ Server → client:
 
 | Message | Meaning |
 |---|---|
-| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta, Packed or DeltaSnapshot, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; `DeltaSnapshot` is a direct compressed mirror-delta and deduplicated-vector snapshot (`FCDS` header + version byte + exact inflated length + deflate), sent only to clients whose hello announced `delta-snapshot` (and `design-review`), enforcing inflated-byte, node-count and materialized-memory budgets during streaming decode; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
+| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta, Packed or DeltaSnapshot, processed, peers, access, secret}` | Use the nonzero `secret` for reconnect. Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; `DeltaSnapshot` is a direct compressed mirror-delta and deduplicated-vector snapshot (`FCDS` header + version byte + exact inflated length + deflate), sent only to clients whose hello announced `delta-snapshot` (and `design-review`), enforcing inflated-byte, node-count and materialized-memory budgets during streaming decode; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
 | `Changes {seq, author, batch_id, changes}` | Accepted changes, in order, to everyone (the author gets its own back as confirmation). |
 | `Reject {batch_id, reason, fixes: [Change]}` | A batch (or part of it) was invalid: the current values to roll back to. |
 | `Presence {client_id, …}` / `PeerJoined` / `PeerLeft` | Other people's cursors, selections and arrivals. |
@@ -776,9 +776,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   ways keeps the other person's, and layers a new client can't make aren't sent; in those cases
   your whole version also opens beside it as an unsaved "offline copy", so nothing is lost. A
   session that gets out of step, or a server that no longer knows you, does the same by itself. A
-  reconnect resumes as the same
-  client: the guest's connection keeps the session id, client id and last sequence number from
-  the messages it read and sends them in its next `Hello` (see Offline and reconnect).
+  reconnecting guest sends `Hello.resume` (see Offline and reconnect).
 - Upload status (#2945): a session you joined or published says where your changes stand, and
   calls them saved only once the server has confirmed them (a live connection or a saved local
   file says nothing about that). Publishing goes Preparing, Uploading, Waiting for the server to
@@ -968,11 +966,10 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   open already comes to the front instead.
 - **After a crash, nothing is lost** (`collab.recoverFile`, the desktop app's recovery). The
   recovery copy of a recorded file has a note written after it: the server, the file, and the
-  app's `resume` there when the copy was made (session, client id, the last sequence number it
-  had); so the copy is that confirmed state plus the app's own unconfirmed changes. The next start
+  app's `resume` there when the copy was made, including its last sequence number; so the copy is that confirmed state plus the app's own unconfirmed changes. The next start
   joins the file as its owner with that `resume`, its `seq` set past any real one so the welcome
-  carries the whole document, and keeps the copy until the file arrives. A server that still
-  knows the client gives it its id back, and the new sync client numbers its batches after the
+  carries the whole document, and keeps the copy until the file arrives. If the resume succeeds,
+  the sync client numbers its batches after the
   last one the server processed for that id (`Welcome.processed`), so they aren't taken for
   repeats. Then the copy is compared with the server's document (the same diff an edit syncs as):
   nothing differs: the copy goes; it differs, the app is the same client and the server's
@@ -1271,11 +1268,17 @@ rejected if their objects were deleted meanwhile).
 
 Decisions, as built:
 
-- **Same identity.** `Hello.resume` carries the session id (random per server, kept in its saved
-  state), the client id and the last sequence number applied. A client this session gave its id to
-  keeps it (a stale connection with that id is taken over); anyone else joins as new. A client
-  welcomed as new after all (the server restarted without its state) starts over from the
-  snapshot and is told how many unsent changes couldn't be kept.
+- **Same identity.** `Hello.resume` carries `session`, `client_id`, `seq` and the nonzero `secret`
+  from `Welcome`. `seq` is the last sequence number the client applied. The session id must match.
+  The server must still recognize the client id as one it issued. If the server has a live secret
+  for that id, the secret must match. A successful resume can replace a stale connection.
+  After a restart, a disconnected id with a saved verifier requires the matching secret.
+  For a disconnected id without a verifier, the first eligible resume sets its secret.
+  A journal entry that issued an id carries the digest of its secret, so journal replay restores a
+  verifier for it too; an entry written before that carries none, and its id keeps the first-comer
+  rule. A failed resume does not claim the old id.
+  If the join succeeds as a new client, the client starts from the snapshot and is told how many
+  unsent changes it could not keep.
 - **Catch-up.** The server keeps a log of accepted batches (`Limits::max_log_batches`, default
   10 000, `max_log_changes`, default 1 000 000, and `max_log_bytes`, default 64 MiB, which a
   desktop host uses as they are and `figcraft-server` takes from its `max_log_mb`). If every batch
@@ -1299,7 +1302,7 @@ Decisions, as built:
   value can't be told apart). An undo or redo lost in flight is made again from the caught-up
   state, treating what others wrote meanwhile as later than the step.
 - **Over the network.** The guest's connection keeps what it needs to resume from the messages it
-  reads (the welcome's session and client id, the last sequence number) and sends it in the next
+  reads (the session id, client id and secret from `Welcome`, and the last sequence number applied) and sends it in the next
   `Hello`; the engine takes the connection's "reconnecting" status as the client going offline and
   the next welcome as its catch-up, in order with the batches before it. What the engine sent for
   a dropped connection is not carried over (the client sends again what the server didn't get),
@@ -1310,6 +1313,12 @@ Decisions, as built:
   reconnect and what was done with their batches, deleted ids, the log), as one serde value; the
   standalone server stores it as each file's snapshot, with a journal of the changes since
   (`Server::journaling`, `Server::replay`).
+  The snapshot stores a server-only verifier for each issued id that has one. It does not store
+  the resume secret. With no verifiers, the writer uses format 1 if both stroke fields are empty.
+  It uses format 2 if either stroke field has entries and there are no verifiers. Format 2 stores
+  the main stroke records first, then the branch records in `(base, head)` order. With a verifier,
+  the writer uses format 3. The verifier map follows both stroke fields. Older servers that read
+  only formats 1 and 2 cannot open format 3. The journal still uses format 1.
 
 Tests: random sessions where clients drop and come back mid-session converge, with the default log
 and with logs short enough that long absences fall back to snapshots; targeted tests cover a lost

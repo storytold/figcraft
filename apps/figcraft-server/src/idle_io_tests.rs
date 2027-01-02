@@ -121,6 +121,26 @@ fn edits_while_kept_loaded_are_still_saved() {
 }
 
 #[test]
+fn a_compacted_store_checks_the_resume_secret_after_restart() {
+    let dir = TempDir::new("resume-after-compaction");
+    let (mut store, id, client, cfg) = published(&dir);
+    let client = cycle(&mut store, &id, client, Some("Saved page"));
+    assert!(store.compactions() > 0);
+    let ticket = client.resume();
+    drop(store);
+
+    let mut store = Store::open(dir.path(), cfg).unwrap();
+    let mut server = store.open(&id).unwrap();
+    let mut stale = ticket;
+    stale.secret ^= 1;
+    let (fresh, _) = server.join_as(Hello { resume: Some(stale), ..hello() }, Access::Edit).unwrap();
+    assert_ne!(fresh, client.id());
+    server.leave(fresh);
+    let (resumed, _) = server.join_as(Hello { resume: Some(ticket), ..hello() }, Access::Edit).unwrap();
+    assert_eq!(resumed, client.id());
+}
+
+#[test]
 fn the_file_kept_loaded_longest_lets_go_first() {
     let dir = TempDir::new("idle-many");
     let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();

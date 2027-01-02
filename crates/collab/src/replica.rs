@@ -106,10 +106,8 @@ impl Replica {
         Ok((r, left_out, clamped))
     }
 
-    /// Apply `changes` strictly. When they don't apply together — history written under older
-    /// rules, or changes that apply one by one but fail the batch's checks together — apply those
-    /// that do, one by one in order, and leave the rest out of `changes`, as long as `may_leave_out`
-    /// allows it (otherwise that change's error). Returns how many were left out.
+    /// Apply the batch strictly. On failure, retry the batch without refused images that `may_leave_out` permits.
+    /// If that batch fails, try each change in order. Return the number of changes left out.
     pub(crate) fn apply_kept(&mut self, changes: &mut Vec<Change>, may_leave_out: impl Fn(&Change) -> bool) -> Result<usize, Error> {
         let mut all = self.clone();
         if all.apply(changes, Mode::Strict).is_ok() {
@@ -117,6 +115,31 @@ impl Replica {
             return Ok(0);
         }
         let given = changes.len();
+        // Image puts and removals validate before mutating the document. Check each one
+        // at its original position, but validate the document only once the batch has pages.
+        let mut candidate = self.clone();
+        let mut omitted = Vec::new();
+        if candidate
+            .apply_batch(changes, Mode::Strict, |_| {}, |i, c| {
+                if c.is_image() && may_leave_out(c) {
+                    omitted.push(i);
+                    true
+                } else {
+                    false
+                }
+            })
+            .is_ok()
+        {
+            let mut i = 0;
+            let mut skips = omitted.iter().copied().peekable();
+            changes.retain(|_| {
+                let keep = skips.next_if_eq(&i).is_none();
+                i += 1;
+                keep
+            });
+            *self = candidate;
+            return Ok(omitted.len());
+        }
         let mut kept = Vec::with_capacity(given);
         for c in changes.drain(..) {
             let mut t = self.clone();
@@ -222,7 +245,17 @@ impl Replica {
 
     /// Report only the operations that took effect. In a lenient batch a
     /// skipped creation must not supply the identity of an earlier layer.
-    pub(crate) fn apply_observed(&mut self, changes: &[Change], mode: Mode, mut accepted: impl FnMut(usize)) -> Result<Applied, Error> {
+    pub(crate) fn apply_observed(&mut self, changes: &[Change], mode: Mode, accepted: impl FnMut(usize)) -> Result<Applied, Error> {
+        self.apply_batch(changes, mode, accepted, |_, _| false)
+    }
+
+    fn apply_batch(
+        &mut self,
+        changes: &[Change],
+        mode: Mode,
+        mut accepted: impl FnMut(usize),
+        mut omit: impl FnMut(usize, &Change) -> bool,
+    ) -> Result<Applied, Error> {
         self.doc.take_dirty();
         let mut out = Applied::default();
         let mut edges_left = crate::server::MAX_DELETED;
@@ -238,7 +271,7 @@ impl Replica {
                     relist.insert(p);
                 }
                 Ok(Relist::All) => relist_all = true,
-                Err(e) if mode == Mode::Strict => return Err(e),
+                Err(e) if mode == Mode::Strict && !omit(i, c) => return Err(e),
                 Err(_) => {
                     out.skipped += 1;
                     continue;

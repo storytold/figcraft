@@ -396,6 +396,37 @@ fn resume_needs_the_issued_secret() {
 }
 
 #[test]
+fn a_restored_session_keeps_the_secret_each_client_id_resumes_with() {
+    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut host = join(&mut s);
+    let state = s.state().unwrap();
+    assert!(state.resume_digests.contains_key(&host.id()), "a digest is saved for the id");
+    let saved = serde_json::to_string(&state).unwrap();
+    assert!(!saved.contains(&host.resume().secret.to_string()), "the secret itself isn't saved");
+    // After a restart another participant can't take the id over with a secret of their own.
+    let mut restored = Server::restore(state.clone(), "tok", Limits::default()).unwrap();
+    assert_eq!(restored.state().unwrap().resume_digests, state.resume_digests);
+    let forged = message::Resume { secret: host.resume().secret ^ 1, ..host.resume() };
+    let (id, _) = restored.join_as(Hello { resume: Some(forged), ..hello() }, message::Access::View).unwrap();
+    assert_ne!(id, host.id(), "a forged resume joins as new");
+    let other_session = message::Resume { session: host.resume().session ^ 1, ..host.resume() };
+    let (id, _) = restored.join_as(Hello { resume: Some(other_session), ..hello() }, message::Access::View).unwrap();
+    assert_ne!(id, host.id(), "a request for a different session cannot keep this id");
+    assert!(!restored.proves(&host.resume()), "a stored digest alone is not a live proof");
+    // The client that holds the secret comes back as itself.
+    let resend = come_back(&mut restored, &mut host);
+    assert!(resend.is_empty());
+    assert!(restored.proves(&host.resume()));
+    assert!(!restored.proves(&other_session));
+    // A state saved before digests were kept still lets the first to ask take an id back.
+    let legacy = crate::SessionState { resume_digests: Default::default(), ..state };
+    let mut restored = Server::restore(legacy, "tok", Limits::default()).unwrap();
+    let again = message::Resume { secret: 5, ..host.resume() };
+    let (id, _) = restored.join_as(Hello { resume: Some(again), ..hello() }, message::Access::View).unwrap();
+    assert_eq!(id, host.id());
+}
+
+#[test]
 fn a_legacy_client_without_delta_snapshot_catches_up_with_a_legacy_snapshot() {
     let mut s = Server::new(base(), "tok", Limits { max_log_batches: 2, ..Limits::default() });
     let legacy_hello = || Hello { client_version: "0.18.1 signals hosting comments packed design-review branches".into(), ..hello() };
