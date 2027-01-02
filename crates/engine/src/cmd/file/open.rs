@@ -770,15 +770,26 @@ pub(super) fn append_pages(doc: &mut Document, other: &Document) -> Result<Vec<N
     for (k, v) in &other.images {
         doc.images.entry(k.clone()).or_insert_with(|| v.clone());
     }
+    // What the file brings: the styles, collections and variables `doc` doesn't have yet. The
+    // others `doc` had already (the same under the same id, or as a library copy) and keeps as
+    // they are, records included.
+    let mut brought = crate::library::Brought::default();
     for st in &other.styles {
         if !doc.styles.iter().any(|s| s.id == st.id) {
+            brought.styles.insert(st.id.clone());
             doc.styles.push(st.clone());
         }
     }
     let have: std::collections::BTreeSet<String> = doc.variables.collections.iter().map(|c| c.id.clone()).collect();
-    doc.variables.collections.extend(other.variables.collections.iter().filter(|c| !have.contains(&c.id)).cloned());
+    for c in other.variables.collections.iter().filter(|c| !have.contains(&c.id)) {
+        brought.collections.insert(c.id.clone());
+        doc.variables.collections.push(c.clone());
+    }
     let have: std::collections::BTreeSet<String> = doc.variables.variables.iter().map(|v| v.id.clone()).collect();
-    doc.variables.variables.extend(other.variables.variables.iter().filter(|v| !have.contains(&v.id)).cloned());
+    for v in other.variables.variables.iter().filter(|v| !have.contains(&v.id)) {
+        brought.variables.insert(v.id.clone());
+        doc.variables.variables.push(v.clone());
+    }
     let mut map = std::collections::BTreeMap::new();
     for pg in &other.pages {
         for id in other.subtree(*pg).into_iter().skip(1) {
@@ -828,6 +839,6 @@ pub(super) fn append_pages(doc: &mut Document, other: &Document) -> Result<Vec<N
             n.source = Some(src);
         }
     }
-    crate::library::merge_store(doc, other, &map)?;
+    crate::library::merge_store(doc, other, &map, &brought)?;
     Ok(new_pages)
 }

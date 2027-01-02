@@ -3,6 +3,36 @@ use super::{
     components, events, find_command, guard, library, normalize, params, textpreview,
 };
 
+/// A rolled-back import has no success response to carry the repair limit.
+fn with_import_warning(id: &str, output: &Value, mut error: EngineError) -> EngineError {
+    if id == "file.import"
+        && let EngineError::Disabled(_, reason) = &mut error
+        && let Some(note) = output
+            .get("warnings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(Value::as_str)
+            .find(|s| s.starts_with("component loops remain: only the first ") || s.starts_with("component loop check stopped after "))
+    {
+        reason.push_str(". ");
+        reason.push_str(note);
+    }
+    error
+}
+
+#[cfg(test)]
+#[test]
+fn import_failure_includes_the_repair_limit() {
+    let note = "component loops remain: only the first 30 were broken";
+    let out = serde_json::json!({"warnings": ["another repair", note]});
+    for (cmd, expected) in [("file.import", true), ("edit.paste", false)] {
+        let e = with_import_warning(cmd, &out, EngineError::Disabled(cmd.to_string(), "cycle".into()));
+        assert!(matches!(e, EngineError::Disabled(_, reason) if reason.starts_with("cycle") && reason.contains(note) == expected));
+    }
+}
+
 /// Repeat retains the copied design buffer and source identity. Never retain signed image
 /// locations from clipboard metadata, including in a recorded batch of commands.
 fn remove_clipboard_urls(id: &str, saved: &mut Value) {
@@ -348,7 +378,10 @@ impl Session {
                     Ok(v)
                 })
             })
-            .and_then(|v| self.check_instance_structure(id, &before).map(|()| v))
+            .and_then(|v| {
+                self.check_instance_structure(id, &before).map_err(|e| with_import_warning(id, &v, e))?;
+                Ok(v)
+            })
             .and_then(|v| self.check_preview(id, &before).map(|()| v))
             .and_then(|v| self.check_live_access(id, &before).map(|()| v))
             .and_then(|v| self.check_finite_geometry(id, &before).map(|()| v))

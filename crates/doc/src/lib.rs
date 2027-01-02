@@ -742,6 +742,29 @@ impl Document {
         Ok(())
     }
 
+    /// Remove each of `ids` with its subtree, filtering each parent's child list once (removing
+    /// them one by one would search the list once per node, which adds up for many siblings).
+    /// Ids the document doesn't have are skipped. A page goes as in [`Document::remove`].
+    pub fn remove_many(&mut self, ids: &std::collections::BTreeSet<NodeId>) -> DocResult<()> {
+        let pages: Vec<NodeId> = ids.iter().copied().filter(|id| self.node(*id).is_some_and(|n| n.is_page())).collect();
+        for id in pages {
+            self.remove(id)?;
+        }
+        let parents: std::collections::BTreeSet<NodeId> = ids.iter().filter_map(|id| self.node(*id).and_then(|n| n.parent)).collect();
+        for p in parents {
+            if let Some(n) = self.node_mut(p) {
+                n.children.retain(|c| !ids.contains(c));
+            }
+        }
+        for id in ids {
+            for d in self.subtree(*id) {
+                self.nodes.remove(&d);
+                self.dirty.touch(d);
+            }
+        }
+        Ok(())
+    }
+
     /// Remove every child of `id` with its subtree, in one pass over `id`'s child list (removing
     /// them one by one would search that list once per child).
     pub fn remove_children(&mut self, id: NodeId) -> DocResult<()> {
