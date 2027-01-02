@@ -443,7 +443,10 @@ impl CompletedNativeSave {
             ds.note_on_disk();
         }
         let out = with_font_warning(&snapshot.doc, json!({"path": path, "bytes": bytes}));
-        snapshot.saved_as_of(s);
+        let uid = snapshot.uid;
+        if snapshot.saved_as_of(s) {
+            s.plugins.native_saved(uid);
+        }
         remember(s, &path);
         out
     }
