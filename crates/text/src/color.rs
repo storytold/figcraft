@@ -229,6 +229,8 @@ fn decode_png(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     // Expand palettes, `tRNS` and sub-byte samples to 8-bit RGBA.
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    // The profile isn't used (glyphs are read as sRGB), so its compressed data isn't inflated.
+    decoder.set_ignore_iccp_chunk(true);
     let mut reader = decoder.read_info().ok()?;
     // The header's size is checked before anything is allocated for it: a font can claim any size.
     let (w, h) = reader.info().size();

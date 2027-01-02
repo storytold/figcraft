@@ -35,7 +35,84 @@ struct Cached {
     w: Option<u64>,
     h: Option<u64>,
     layout: std::sync::Arc<TextLayout>,
+    /// About what this entry holds (the text, its runs and the layout).
+    bytes: usize,
 }
+
+fn storage<T>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn map_storage<T>(items: &std::collections::BTreeMap<String, T>) -> usize {
+    // Include room for the tree node links and unused slots.
+    items.keys().fold(0usize, |n, key| n.saturating_add(96).saturating_add(key.capacity()))
+}
+
+fn paint_storage(paints: &Vec<figcraft_doc::color::Paint>) -> usize {
+    use figcraft_doc::color::PaintKind;
+    paints.iter().fold(storage(paints), |n, paint| {
+        n.saturating_add(match &paint.kind {
+            PaintKind::Gradient(g) => storage(&g.stops),
+            PaintKind::Image(i) => {
+                let rendition = i.rendition.as_deref().map_or(0, |r| std::mem::size_of_val(r) + r.image.capacity() + r.original.capacity());
+                i.image.capacity() + i.alt.capacity() + rendition
+            }
+            _ => 0,
+        })
+    })
+}
+
+fn style_storage(s: &figcraft_doc::TextStyle) -> usize {
+    let mention = s.mention.as_deref().map_or(0, |m| {
+        std::mem::size_of_val(m)
+            + m.name.capacity()
+            + m.font_style.capacity()
+            + map_storage(&m.variations)
+            + m.fills.as_ref().map_or(0, paint_storage)
+    });
+    mention
+        .saturating_add(s.font_family.capacity())
+        .saturating_add(s.font_style.capacity())
+        .saturating_add(s.link.as_ref().map_or(0, String::capacity))
+        .saturating_add(s.style_id.as_ref().map_or(0, String::capacity))
+        .saturating_add(s.decoration_look.as_deref().map_or(0, std::mem::size_of_val))
+        .saturating_add(map_storage(&s.variations))
+        .saturating_add(s.fills.as_ref().map_or(0, paint_storage))
+}
+
+/// Estimate owned storage on both sides of the cache entry. Font faces are shared.
+fn cost(t: &figcraft_doc::TextData, l: &TextLayout) -> usize {
+    let base = [
+        std::mem::size_of::<Cached>(),
+        std::mem::size_of_val(l),
+        t.characters.capacity(),
+        storage(&t.runs),
+        storage(&t.paragraphs),
+        map_storage(&t.features),
+        t.path.as_deref().map_or(0, |p| std::mem::size_of_val(p) + p.d.capacity()),
+        t.saved_breaks.as_deref().map_or(0, |b| std::mem::size_of_val(b) + storage(&b.starts)),
+        t.saved_size.as_deref().map_or(0, std::mem::size_of_val),
+        storage(&l.glyphs),
+        l.on_path.as_ref().map_or(0, OnPath::heap_bytes),
+        storage(&l.lines),
+        storage(&l.decorations),
+        storage(&l.styles),
+    ];
+    let styles = std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).chain(&l.styles);
+    // Glyphs in one run can share the same coordinate array.
+    let mut seen = std::collections::HashSet::new();
+    let coords = l
+        .glyphs
+        .iter()
+        .filter(|g| seen.insert(g.coords.as_ptr()))
+        .map(|g| std::mem::size_of_val(g.coords.as_ref()).saturating_add(2 * std::mem::size_of::<usize>()));
+    base.into_iter().chain(styles.map(style_storage)).chain(coords).fold(0, usize::saturating_add)
+}
+
+/// Bytes the cached layouts may hold together. A layout that alone takes more isn't kept; any smaller one
+/// is, and starts the cache over when it doesn't fit beside the others: many sizes of a large text,
+/// changed one after another, can't pile up.
+const LAYOUT_CACHE_BYTES: usize = 256 << 20;
 
 impl Cached {
     fn is_for(&self, t: &figcraft_doc::TextData, w: Option<u64>, h: Option<u64>) -> bool {
@@ -48,6 +125,7 @@ impl Cached {
 struct LayoutCache {
     buckets: std::collections::HashMap<u64, Vec<Cached>>,
     len: usize,
+    bytes: usize,
 }
 
 /// Layouts kept before the cache starts over (a page of distinct texts stays cached while it
@@ -113,27 +191,42 @@ fn store_layout(
     l: std::sync::Arc<TextLayout>,
     started: u64,
 ) -> std::sync::Arc<TextLayout> {
+    let bytes = cost(t, &l);
     let mut c = layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if layout_generation() != started {
-        return l;
+    if layout_generation() == started {
+        c.insert(key, t, (wb, hb), &l, bytes);
     }
-    if c.len >= LAYOUT_CACHE_MAX {
-        *c = LayoutCache::default();
-    }
-    let bucket = c.buckets.entry(key).or_default();
-    if bucket.iter().any(|c| c.is_for(t, wb, hb)) {
-        // Another thread laid it out meanwhile.
-        return l;
-    }
-    let dropped = if bucket.len() >= BUCKET_MAX {
-        bucket.remove(0);
-        1
-    } else {
-        0
-    };
-    bucket.push(Cached { text: t.clone(), w: wb, h: hb, layout: l.clone() });
-    c.len = c.len + 1 - dropped;
     l
+}
+
+impl LayoutCache {
+    fn insert(
+        &mut self,
+        key: u64,
+        t: &figcraft_doc::TextData,
+        (w, h): (Option<u64>, Option<u64>),
+        layout: &std::sync::Arc<TextLayout>,
+        bytes: usize,
+    ) {
+        if bytes > LAYOUT_CACHE_BYTES {
+            return;
+        }
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            if bucket.iter().any(|c| c.is_for(t, w, h)) {
+                return;
+            }
+            if bucket.len() >= BUCKET_MAX {
+                self.bytes -= bucket.remove(0).bytes;
+                self.len -= 1;
+            }
+        }
+        if self.len >= LAYOUT_CACHE_MAX || self.bytes + bytes > LAYOUT_CACHE_BYTES {
+            *self = Self::default();
+        }
+        self.buckets.entry(key).or_default().push(Cached { text: t.clone(), w, h, layout: layout.clone(), bytes });
+        self.len += 1;
+        self.bytes += bytes;
+    }
 }
 
 /// Lay out a text node at its current box, returning the (shared, cached) layout and the vertical
@@ -205,3 +298,13 @@ mod tail_tests;
 mod tests;
 #[cfg(test)]
 mod vietnamese_tests;
+
+#[cfg(test)]
+#[test]
+fn cached_style_cost_includes_links_and_variation_names() {
+    let mut style = figcraft_doc::TextStyle::default();
+    let base = style_storage(&style);
+    style.link = Some("a".repeat(4096));
+    style.variations.insert("b".repeat(2048), 1.0);
+    assert!(style_storage(&style) >= base + 6144);
+}

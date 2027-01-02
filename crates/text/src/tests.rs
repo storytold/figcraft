@@ -773,3 +773,23 @@ fn justified_lines_dont_widen_zero_width_spaces() {
         }
     }
 }
+
+/// The feature settings a text passes to the shaper are capped by what fonts can use, not by tag order.
+#[test]
+fn feature_tags_no_font_has_dont_use_up_the_limit() {
+    use crate::layout::layer_features;
+    let mut features: std::collections::BTreeMap<String, bool> = (0..400).map(|i| (format!("a{i:03}"), true)).collect();
+    features.insert("zero".into(), true);
+    features.insert("sups".into(), true);
+    let shaped = layer_features(&features, |t| t == b"zero" || t == b"sups");
+    assert_eq!(shaped.len(), 2, "only the tags a face has are passed");
+}
+
+#[test]
+fn the_feature_limit_leaves_room_for_the_segment_overrides() {
+    use crate::layout::layer_features;
+    let features: std::collections::BTreeMap<String, bool> = (0..400).map(|i| (format!("a{i:03}"), i % 2 == 0)).collect();
+    let shaped = layer_features(&features, |_| true);
+    assert_eq!(shaped.len(), 254);
+    assert!(shaped.len() + 2 <= 256);
+}

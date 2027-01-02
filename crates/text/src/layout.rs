@@ -104,6 +104,27 @@ pub struct Decoration {
     pub thickness: f64,
 }
 
+/// Most OpenType feature settings one segment passes to the shaper (each segment copies the text's
+/// settings: a font has a few hundred feature tags at most).
+const MAX_FEATURES: usize = 256;
+
+/// Settings a segment adds itself (its own `sups` / `subs` and native `smcp`): the text's settings leave
+/// room for them, so a segment never passes more than [`MAX_FEATURES`] and never drops a setting of the text.
+const SEGMENT_FEATURES: usize = 2;
+
+/// The text's feature settings for the shaper: valid tags that `usable` says some face can apply (a tag no
+/// font has changes nothing), at most `MAX_FEATURES - SEGMENT_FEATURES` of them.
+pub(crate) fn layer_features(features: &std::collections::BTreeMap<String, bool>, usable: impl Fn(&[u8; 4]) -> bool) -> Vec<Feature> {
+    features
+        .iter()
+        .filter(|(k, _)| valid_feature_tag(k))
+        .filter_map(|(k, on)| <[u8; 4]>::try_from(k.as_bytes()).ok().map(|t| (t, *on)))
+        .filter(|(t, _)| usable(t))
+        .map(|(t, on)| Feature::new(Tag::new(&t), u32::from(on), ..))
+        .take(MAX_FEATURES - SEGMENT_FEATURES)
+        .collect()
+}
+
 /// Most dots or wave samples drawn for one decoration.
 const MAX_DECO_STEPS: usize = 2_500;
 
@@ -578,12 +599,9 @@ fn shape_text(text: &TextData) -> ShapedText {
     drop(dbw);
 
     // OpenType features the user toggled (global for the node).
-    let features: Vec<Feature> = text
-        .features
-        .iter()
-        .filter(|(k, _)| valid_feature_tag(k))
-        .filter_map(|(k, on)| <[u8; 4]>::try_from(k.as_bytes()).ok().map(|t| Feature::new(Tag::new(&t), u32::from(*on), ..)))
-        .collect();
+    let features = layer_features(&text.features, |tag| {
+        faces.iter().flatten().chain(fallbacks.iter()).chain(style_fallbacks.iter().flatten()).any(|f| f.has_feature(tag))
+    });
 
     // Shape each span, split by paragraph, bidi run and fallback face. A paragraph's direction is
     // its letters' unless forced (Text ▸ Text direction).
@@ -2201,8 +2219,13 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         TextPosition::Superscript => Some(b"sups"),
         TextPosition::Subscript => Some(b"subs"),
     };
-    if let Some(tag) = run_script {
+    if run_script.is_some() {
         feats.retain(|f| f.tag != Tag::new(b"sups") && f.tag != Tag::new(b"subs"));
+    }
+    if native_smcp {
+        feats.retain(|f| f.tag != Tag::new(b"smcp"));
+    }
+    if let Some(tag) = run_script {
         feats.push(Feature::new(Tag::new(tag), 1, ..));
     }
     if native_smcp {
