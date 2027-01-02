@@ -185,8 +185,11 @@ fn a_restart_keeps_the_edits_after_an_image_the_checks_refuse() {
     let (key, bytes) = forged();
     let good = b"an honest image after it".as_slice();
     let accepted = |seq, changes| crate::Journal::Accepted(crate::message::Accepted { seq, author: 1, batch_id: seq, changes });
-    for j in [crate::Journal::Issued { client: 1 }, accepted(1, vec![put(&key, 2, 1, bytes)]), accepted(2, vec![put(&sha256_hex(good), 2, 1, good)])]
-    {
+    for j in [
+        crate::Journal::Issued { client: 1, digest: None },
+        accepted(1, vec![put(&key, 2, 1, bytes)]),
+        accepted(2, vec![put(&sha256_hex(good), 2, 1, good)]),
+    ] {
         r.replay(j).expect("the log replays");
     }
     assert_eq!(r.seq(), 2, "both batches count");
@@ -204,7 +207,7 @@ fn a_restart_replays_past_a_logged_image_replacement() {
     let good = b"an honest image after it".as_slice();
     let accepted = |seq, changes| crate::Journal::Accepted(crate::message::Accepted { seq, author: 1, batch_id: seq, changes });
     let journal = [
-        crate::Journal::Issued { client: 1 },
+        crate::Journal::Issued { client: 1, digest: None },
         accepted(1, vec![put("img1", 2, 1, b"the first bytes")]),
         accepted(2, vec![put("img1", 2, 1, b"other bytes")]),
         accepted(3, vec![put(&sha256_hex(good), 2, 1, good)]),
@@ -316,7 +319,7 @@ fn a_restart_keeps_an_in_order_image_replacement_around_a_refused_image() {
         put(&key, 2, 1, bytes),
     ];
     let accepted = crate::Journal::Accepted(crate::message::Accepted { seq: 1, author: 1, batch_id: 1, changes: batch });
-    for j in [crate::Journal::Issued { client: 1 }, accepted] {
+    for j in [crate::Journal::Issued { client: 1, digest: None }, accepted] {
         r.replay(j).expect("the log replays");
     }
     assert_eq!(r.seq(), 1, "the batch counts");

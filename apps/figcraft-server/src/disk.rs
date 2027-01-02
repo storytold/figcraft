@@ -561,7 +561,7 @@ enum LegacyJournal {
 impl From<LegacyJournal> for Journal {
     fn from(j: LegacyJournal) -> Journal {
         match j {
-            LegacyJournal::Issued { client } => Journal::Issued { client },
+            LegacyJournal::Issued { client } => Journal::Issued { client, digest: None },
             LegacyJournal::Accepted(acc) => Journal::Accepted(acc),
             LegacyJournal::Refused { client, batch_id } => Journal::Refused { client, batch_id },
             LegacyJournal::BranchCreate(branch) => Journal::BranchCreate(branch),
@@ -992,6 +992,21 @@ mod tests {
         *damaged.last_mut().unwrap() ^= 1;
         assert!(check_snapshot(&damaged).is_err());
         assert!(decode_snapshot(&damaged).is_err());
+    }
+
+    /// An `Issued` entry written before it carried the secret's digest decodes with none, and one
+    /// with a digest reads back as written.
+    #[test]
+    fn read_log_reads_issued_entries_with_and_without_a_digest() {
+        let mut bytes = log_header(9);
+        bytes.extend(record(&Journal::Issued { client: 4, digest: Some("ab".repeat(32)) }).unwrap());
+        let old = message::encode(&LegacyJournal::Issued { client: 5 }).unwrap();
+        bytes.extend((old.len() as u32).to_le_bytes());
+        bytes.extend(crc(&old).to_le_bytes());
+        bytes.extend(&old);
+        let read = read_log(&bytes).unwrap();
+        assert!(read.damaged.is_none(), "{:?}", read.damaged);
+        assert_eq!(read.entries, [Journal::Issued { client: 4, digest: Some("ab".repeat(32)) }, Journal::Issued { client: 5, digest: None }]);
     }
 
     /// Journal entries written before tombstone deltas joined the branch variants decode

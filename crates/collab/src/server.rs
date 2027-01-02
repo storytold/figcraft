@@ -47,8 +47,14 @@ pub const NO_SESSION_SPACE: u32 = 1 << 31;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Journal {
-    /// A client id was handed out.
-    Issued { client: u32 },
+    /// A client id was handed out. `digest` is the digest of the secret it resumes with (never
+    /// the secret), so a replay after a restart can check a later resume for it. Absent in
+    /// entries written before digests were journaled: those ids keep the first-comer rule.
+    Issued {
+        client: u32,
+        #[serde(default)]
+        digest: Option<String>,
+    },
     /// A batch was accepted.
     Accepted(Accepted),
     /// A client's batch was refused.
@@ -688,11 +694,16 @@ impl Server {
     /// error (the rest of that log can't be trusted). Replayed entries aren't journaled again.
     pub fn replay(&mut self, j: Journal) -> Result<(), Error> {
         match j {
-            Journal::Issued { client } => {
+            Journal::Issued { client, digest } => {
                 if let std::collections::btree_map::Entry::Vacant(v) = self.issued.entry(client) {
                     v.insert(Processed::default());
                     self.next_client = self.next_client.max(client.saturating_add(1));
                     self.forget_oldest();
+                }
+                // An id the replay keeps is checked against the secret it was issued with, unless
+                // the state already holds a digest or a live secret for it.
+                if let Some(d) = digest.filter(|_| self.issued.contains_key(&client) && !self.secrets.contains_key(&client)) {
+                    self.verifiers.entry(client).or_insert(d);
                 }
                 Ok(())
             }
@@ -927,7 +938,7 @@ impl Server {
                 let secret = new_session_id().max(1);
                 self.secrets.insert(id, secret);
                 self.forget_oldest();
-                self.note(Journal::Issued { client: id });
+                self.note(Journal::Issued { client: id, digest: Some(secret_digest(secret)) });
                 (id, secret)
             }
         };

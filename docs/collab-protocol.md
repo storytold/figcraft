@@ -1274,7 +1274,9 @@ Decisions, as built:
   for that id, the secret must match. A successful resume can replace a stale connection.
   After a restart, a disconnected id with a saved verifier requires the matching secret.
   For a disconnected id without a verifier, the first eligible resume sets its secret.
-  This also applies to ids known only from journal replay. A failed resume does not claim the old id.
+  A journal entry that issued an id carries the digest of its secret, so journal replay restores a
+  verifier for it too; an entry written before that carries none, and its id keeps the first-comer
+  rule. A failed resume does not claim the old id.
   If the join succeeds as a new client, the client starts from the snapshot and is told how many
   unsent changes it could not keep.
 - **Catch-up.** The server keeps a log of accepted batches (`Limits::max_log_batches`, default
