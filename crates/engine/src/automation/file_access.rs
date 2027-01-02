@@ -792,17 +792,31 @@ pub fn save_native_file<Held>(
     extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
     before_replace: impl FnOnce() -> Result<Held>,
 ) -> Result<u64> {
-    let path = path.as_ref();
+    save_native_file_checked(path, doc, thumbnail_png, versions, branches, extra_stores, |_| before_replace().map(|held| (held, ())))
+        .map(|(bytes, ())| bytes)
+}
+
+/// The final check can record the file generation before the destination is visible to other writers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_native_file_checked<Held, Observation>(
+    path: impl AsRef<Path>,
+    doc: &figcraft_doc::Document,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[figcraft_format::Version],
+    branches: &[figcraft_format::Branch],
+    extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
+    before_replace: impl FnOnce(&Path) -> Result<(Held, Observation)>,
+) -> Result<(u64, Observation)> {
     let dest = allow(path, Access::Write)?;
     let mut refused = None;
-    let check = || {
-        before_replace().map_err(|e| {
+    let check = |staging: &Path| {
+        before_replace(staging).map_err(|e| {
             let format_error = figcraft_format::FormatError::Io(e.to_string());
             refused = Some(e);
             format_error
         })
     };
-    let written = figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores, check);
+    let written = figcraft_format::save_file_with_history_checked(doc, &dest, thumbnail_png, versions, branches, extra_stores, check);
     // The refusal keeps its own error, not the format crate's wording of it.
     refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
@@ -830,12 +844,31 @@ fn missing_folder(path: &Path) -> Option<PathBuf> {
 /// of leaving the caller with a raw OS error (#3559); nothing is created for it.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
+    write_atomic(&write_target(path)?, bytes).map_err(io(path))
+}
+
+fn write_target(path: &Path) -> Result<PathBuf> {
     let resolved = allow(path, Access::Write)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(missing) = missing_folder(&resolved) {
         return Err(EngineError::Other(format!("{}: folder does not exist: {} (create it first)", shown(path), shown(&missing))));
     }
-    write_atomic(&resolved, bytes).map_err(io(path))
+    Ok(resolved)
+}
+
+/// Auto-save has already encoded the document. Check again after writing those bytes,
+/// and keep the staging file's stamp even if another writer replaces the file right away.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_snapshot(path: &str, bytes: &[u8], check: impl FnOnce() -> Result<()>) -> Result<Stamp> {
+    let path = Path::new(path);
+    let dest = write_target(path)?;
+    let verify = |staging: &Path| -> Result<Stamp> {
+        let written = stamp(staging)?;
+        check()?;
+        Ok(written)
+    };
+    figcraft_format::write_file_atomic_checked(&dest, bytes, |staging| verify(staging).map_err(|e| std::io::Error::other(e.to_string())))
+        .map_err(io(path))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -187,7 +187,12 @@ collaborators at once, so a batch that failed later could not take them back.
 text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
 selection still present in the replacement, returning `{refreshed: [document uid], errors: [message],
 conflicts: [message]}`; `conflicts` lists the files another process saved while their tab has
-unsaved edits, which were left unloaded.
+unsaved edits, which were left unloaded. The active tab keeps a warning until the conflict clears.
+After a conflict, `file.save {overwrite: true}` accepts the external save that refresh saw.
+If the file changes again before replacement, check the new version with `file.refresh` before deciding.
+A recovery copy without a saved stamp can recreate a missing file. Once the original returns,
+Save and auto-save leave it alone until you choose a version or save the copy under a new name.
+The final metadata check and rename are separate filesystem operations.
 The desktop app uses `automatic: true`: a failed replacement waits 30 seconds before another
 attempt, and its deadline wakes the app even if its stamp stays unchanged. An explicit refresh
 (the default, `automatic: false`) retries immediately. The UI reports each file/replacement

@@ -3,6 +3,7 @@ use super::load::{
     ext, file_stem, import_summary, load_path, load_path_with_budget, load_with, read, rest_images, sibling_variables, variables_param,
 };
 use super::*;
+use crate::doc_state::DiskChange;
 use figcraft_color::{Paint, PaintKind};
 
 /// How many files File ▸ Open recent keeps.
@@ -205,15 +206,34 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     let mut errors = Vec::new();
     let mut replacements = Vec::new();
     let mut failures = Vec::new();
-    let mut conflicts = Vec::new();
+    let mut changes = Vec::new();
     let mut conflict_messages = Vec::new();
     let mut new_conflicts = Vec::new();
     for i in 0..s.docs.len() {
         let Some(ds) = s.docs.get(i) else { continue };
-        let (Some(path), Some(was)) = (&ds.path, &ds.on_disk) else {
+        let Some(path) = &ds.path else {
             failures.push((i, None));
             continue;
         };
+        // A recovery copy without a stamp still owns its missing path. If the original
+        // reappears, keep both versions until the user chooses what to do with them.
+        if ds.on_disk.is_none() {
+            if !crate::branches::needs_copy(s, ds) {
+                failures.push((i, None));
+                continue;
+            }
+            if crate::file_access::is_gone(path) {
+                // An original seen on a previous refresh may have moved. Stop showing the
+                // conflict, but an overwrite still needs that exact file, even if it returns.
+                let change = match &ds.disk_change {
+                    Some(DiskChange::Conflict(stamp) | DiskChange::Deferred(stamp)) => DiskChange::Deferred(stamp.clone()),
+                    _ => DiskChange::Missing,
+                };
+                changes.push((i, Some(change)));
+                failures.push((i, None));
+                continue;
+            }
+        }
         let stamp = match crate::library::stat(path) {
             Ok(stamp) => stamp,
             Err(e) => {
@@ -228,27 +248,37 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        if stamp == *was {
+        if ds.on_disk.as_ref() == Some(&stamp) {
             failures.push((i, None));
-            conflicts.push((i, None));
+            changes.push((i, None));
             continue;
         }
         let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
-        // Undo/normalisation can copy the saved document without changing its contents.
-        let edited = ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc);
-        if edited {
+        // The preview can match the saved file while the document behind it still has edits.
+        // Undo and normalisation can copy the saved document without changing its contents.
+        // Refresh deliberately skips branch synchronisation so it cannot end an edit.
+        let mut branches = crate::branches::tabs(s, ds.uid).peekable();
+        let has_branch_tabs = branches.peek().is_some();
+        let edited = branches.any(DocState::is_dirty)
+            || (ds.is_dirty() && (ds.on_disk.is_none() || ds.versions_changed || ds.document_itself() != &ds.saved_doc));
+        let change = if edited {
             // Both versions stand: say so, rather than letting a later save be the first notice.
             let message = format!(
                 "{} changed on disk (another app or figcraft-cli saved it) while it has unsaved changes here, so it wasn't reloaded. Revert to saved to load that version, or Save as to keep this one as well.",
                 file_stem(path)
             );
             // The app tells the user once per external save, not on every refresh.
-            if ds.disk_conflict.as_ref() != Some(&stamp) {
+            if ds.disk_conflict(s) != Some(&stamp) {
                 new_conflicts.push(message.clone());
             }
             conflict_messages.push(message);
-            conflicts.push((i, Some(stamp.clone())));
-        }
+            DiskChange::Conflict(stamp.clone())
+        } else {
+            // Even a clean tab may keep the old document (open branches, an edit in
+            // progress or a failed read). Only a successful reload replaces this state.
+            DiskChange::Deferred(stamp.clone())
+        };
+        changes.push((i, Some(change)));
         if edited
             || ds.branch_of.is_some()
             || ds.interaction.is_some()
@@ -256,7 +286,7 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             || ds.text_preview.is_some()
             || ds.preview.is_some()
             || s.live_of(ds.uid).doc_uid.is_some()
-            || s.docs.iter().any(|b| b.branch_of.as_ref().is_some_and(|(uid, _)| *uid == ds.uid))
+            || has_branch_tabs
         {
             // Keep the warning's identity while busy, but never leave an expired deadline that
             // would make the desktop spin. Finishing the edit also triggers another check.
@@ -316,9 +346,9 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             slot.refresh_failure = failure;
         }
     }
-    for (i, conflict) in conflicts {
+    for (i, change) in changes {
         if let Some(slot) = s.docs.get_mut(i) {
-            slot.disk_conflict = conflict;
+            slot.disk_change = change;
         }
     }
     if !new_conflicts.is_empty() {

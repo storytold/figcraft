@@ -236,6 +236,15 @@ pub struct Preedit {
     pub cursor: usize,
 }
 
+/// What refresh observed while the tab kept its own document.
+#[derive(Clone, Debug)]
+pub(crate) enum DiskChange {
+    Conflict(library::Stamp),
+    Deferred(library::Stamp),
+    /// A recovery copy whose original was still absent at refresh.
+    Missing,
+}
+
 /// Per-document editing state.
 #[derive(Clone, Debug)]
 pub struct DocState {
@@ -249,6 +258,8 @@ pub struct DocState {
     // A source-specific generation: read-only commands and checkpoints also advance revision,
     // but must not invalidate an immutable captured export.
     source_revision: u64,
+    // Changes to the file's history and branches do not affect a captured export.
+    history_revision: u64,
     layer_selection_revision: u64,
     pub view: ViewState,
     pub interaction: Option<Interaction>,
@@ -300,9 +311,8 @@ pub struct DocState {
     pub(crate) on_disk: Option<library::Stamp>,
     /// A failed external refresh and its next automatic retry (transient, never saved).
     pub refresh_failure: Option<cmd::file::RefreshFailure>,
-    /// Another app's save of the file that this tab's unsaved edits kept from loading, once the
-    /// user was told (transient, never saved).
-    pub(crate) disk_conflict: Option<library::Stamp>,
+    /// The external change awaiting a reload or a save (transient, never saved).
+    pub(crate) disk_change: Option<DiskChange>,
     /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
     pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
     /// The stamp each edited image file had when FigCraft last wrote it (not saved).
@@ -378,6 +388,7 @@ impl DocState {
             path,
             revision: 1,
             source_revision: 0,
+            history_revision: 0,
             layer_selection_revision: 0,
             view: ViewState::default(),
             interaction: None,
@@ -402,7 +413,7 @@ impl DocState {
             images_left_in_file: None,
             on_disk: None,
             refresh_failure: None,
-            disk_conflict: None,
+            disk_change: None,
             image_edits: Vec::new(),
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
@@ -422,9 +433,37 @@ impl DocState {
     /// The tab's file now holds what this tab read or wrote; any failed refresh or conflict with
     /// another app's save is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
-        self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
+        self.note_saved_stamp(self.path.as_deref().and_then(|p| library::stat(p).ok()));
+    }
+
+    pub(crate) fn note_saved_stamp(&mut self, stamp: Option<library::Stamp>) {
+        self.on_disk = stamp;
         self.refresh_failure = None;
-        self.disk_conflict = None;
+        self.disk_change = None;
+    }
+
+    /// A targeted edit can still be in a branch tab when the main tab comes back to the front.
+    pub fn disk_conflict(&self, session: &crate::Session) -> Option<&file_access::Stamp> {
+        match &self.disk_change {
+            Some(DiskChange::Conflict(stamp)) if crate::branches::needs_copy(session, self) => Some(stamp),
+            _ => None,
+        }
+    }
+
+    /// Revert also needs confirmation when the file is unchanged but reloading would close branches.
+    pub fn reload_stamp(&self, session: &crate::Session) -> Option<&file_access::Stamp> {
+        let Some(DiskChange::Deferred(stamp)) = &self.disk_change else { return self.disk_conflict(session) };
+        let open_branch = crate::branches::tabs(session, self.uid).next().is_some();
+        (open_branch && self.is_dirty() && self.refresh_failure.is_none()).then_some(stamp)
+    }
+
+    /// Compare only this tab's file, even while automatic refresh is waiting to retry.
+    /// A recovery copy may have a path without a saved stamp. Neither that nor a failed
+    /// read establishes that it is safe to discard the edits.
+    pub fn file_changed_on_disk(&self) -> Option<bool> {
+        let saved = self.on_disk.as_ref()?;
+        let current = library::stat(self.path.as_deref()?).ok()?;
+        Some(current != *saved)
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {
@@ -522,6 +561,7 @@ impl DocState {
 
     /// The branches, for editing (the file then has unsaved changes).
     pub fn branches_mut(&mut self) -> &mut Vec<figcraft_format::Branch> {
+        self.history_revision = self.history_revision.wrapping_add(1);
         self.versions_changed = true;
         &mut self.branches
     }
@@ -533,6 +573,7 @@ impl DocState {
 
     /// The version history, for editing (the file then has unsaved changes).
     pub fn versions_mut(&mut self) -> &mut Vec<figcraft_format::Version> {
+        self.history_revision = self.history_revision.wrapping_add(1);
         self.versions_changed = true;
         &mut self.versions
     }
@@ -637,6 +678,11 @@ impl DocState {
     /// Unlike revision this generation excludes successful reads and metadata-only checkpoints.
     pub fn source_revision(&self) -> u64 {
         self.source_revision
+    }
+
+    /// Edits to version history or branches, without counting read-only commands.
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
     }
 
     /// For work tied to selected layers, even if the same layers are reselected between polls.

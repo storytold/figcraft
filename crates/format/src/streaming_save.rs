@@ -124,6 +124,22 @@ pub fn save_file_with_history<Held>(
     extra_stores: &[Arc<dyn ImageLoader>],
     before_replace: impl FnOnce() -> Result<Held, FormatError>,
 ) -> Result<u64, FormatError> {
+    save_file_with_history_checked(doc, path, thumbnail_png, versions, branches, extra_stores, |_| before_replace().map(|held| (held, ())))
+        .map(|(bytes, ())| bytes)
+}
+
+/// Like [`save_file_with_history`], but the final check sees the closed staging file.
+/// Keep the guard through the rename and return the check's observation only on success.
+/// Looking up the destination afterwards could observe another writer's replacement.
+pub fn save_file_with_history_checked<Held, Observation>(
+    doc: &Document,
+    path: &Path,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[Version],
+    branches: &[Branch],
+    extra_stores: &[Arc<dyn ImageLoader>],
+    before_replace: impl FnOnce(&Path) -> Result<(Held, Observation), FormatError>,
+) -> Result<(u64, Observation), FormatError> {
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
         let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
@@ -135,9 +151,14 @@ pub fn save_file_with_history<Held>(
         drop(file);
         Ok(len)
     })()
-    .and_then(|len| before_replace().map(|held| (len, held)));
+    .and_then(|len| {
+        // Find every backing store first. The caller may still read its images, so
+        // run the check before taking any store lock or releasing any handle.
+        let stores = matching_backing_stores(path, doc, versions, branches, extra_stores);
+        before_replace(&tmp).map(|(guard, observation)| (len, stores, guard, observation))
+    });
 
-    let (written_bytes, _held) = match write_result {
+    let (written_bytes, stores, guard, observation) = match write_result {
         Ok(written) => written,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -145,33 +166,35 @@ pub fn save_file_with_history<Held>(
         }
     };
 
-    // If saving over a file currently backing one or more ZipImageStores, coordinate the rename
-    // through the backing store so its open read handle is dropped before rename (Windows safety)
-    // and reopened on the new archive afterwards.
-    let stores = matching_backing_stores(path, doc, versions, branches, extra_stores);
-    if let Some((primary, others)) = stores.split_first() {
+    let swapped = if let Some(primary) = stores.first() {
         #[cfg(windows)]
-        for other in others {
-            other.release_backing_handle();
-        }
-        let swapped = primary.replace_backing_file(&tmp, path);
-        #[cfg(windows)]
-        for other in others {
+        let ready = if stores.len() == 1 {
+            Ok(())
+        } else {
+            // Each release can wait for an image read. Check the entire wait,
+            // then the primary store checks its own lock separately.
+            use crate::image_store::ArchiveStamp;
+            let before = ArchiveStamp::read(path);
+            for other in stores.iter().skip(1) {
+                other.release_backing_handle();
+            }
+            before.and_then(|stamp| ArchiveStamp::check(path, stamp))
+        };
+        #[cfg(not(windows))]
+        let ready = Ok(());
+        ready.and_then(|()| primary.replace_backing_file(&tmp, path))
+    } else {
+        std::fs::rename(&tmp, path)
+    };
+    drop(guard);
+    if cfg!(windows) || swapped.is_ok() {
+        for other in stores.iter().skip(1) {
             other.reopen_backing_file(path);
         }
-        #[cfg(not(windows))]
-        if swapped.is_ok() {
-            for other in others {
-                other.reopen_backing_file(path);
-            }
-        }
-        if let Err(e) = swapped {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(FormatError::Io(format!("{}: {e}", path.display())));
-        }
-    } else if let Err(e) = std::fs::rename(&tmp, path) {
+    }
+    if let Err(e) = swapped {
         let _ = std::fs::remove_file(&tmp);
         return Err(FormatError::Io(format!("{}: {e}", path.display())));
     }
-    Ok(written_bytes)
+    Ok((written_bytes, observation))
 }

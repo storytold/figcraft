@@ -223,6 +223,46 @@ impl StoreInner {
     }
 }
 
+/// Check for a replacement while waiting on readers, without running a caller's
+/// callback under the image lock. The engine already checked the full file stamp.
+#[derive(PartialEq, Eq)]
+pub(super) struct ArchiveStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl ArchiveStamp {
+    pub(super) fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        }))
+    }
+
+    pub(super) fn check(path: &Path, before: Option<Self>) -> std::io::Result<()> {
+        if Self::read(path)? != before {
+            return Err(std::io::Error::other("the file changed on disk while waiting for its images. Check the file before saving again."));
+        }
+        Ok(())
+    }
+}
+
 /// Seekable `.figcraft` archive store for on-demand image loading and streaming save pass-through.
 pub struct ZipImageStore {
     id: u64,
@@ -301,7 +341,9 @@ impl ImageLoader for ZipImageStore {
     }
 
     fn replace_backing_file(&self, staging: &Path, dest: &Path) -> std::io::Result<()> {
+        let before = ArchiveStamp::read(dest)?;
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ArchiveStamp::check(dest, before)?;
         inner.verified.clear();
         // On Windows an open read handle blocks replacing `dest`, so release it before rename.
         // On Unix keep the original open inode handle intact until `rename` succeeds so a failed
@@ -338,4 +380,31 @@ impl ImageLoader for ZipImageStore {
         inner.verified.clear();
         inner.archive = StoreInner::open_archive(path).ok();
     }
+}
+
+#[test]
+fn disk_conflict_save_callback_can_read_the_image_being_replaced() {
+    let path = std::env::temp_dir().join(format!("figcraft-save-read-image-{}.figcraft", std::process::id()));
+    let mut doc = figcraft_doc::Document::new("Image");
+    let bytes = Arc::new(vec![1, 2, 3]);
+    let key = crate::image_hash(&bytes);
+    doc.images.insert(key.clone(), ImageData::new(bytes.clone(), 1, 1));
+    crate::save_file(&doc, &path, None).unwrap();
+
+    let store = ZipImageStore::new(path.clone(), StoreInner::open_archive(&path).unwrap(), 0);
+    let image = ImageData::lazy(key.clone(), bytes.len() as u64, 1, 1, store.clone());
+    doc.images.insert(key, image.clone());
+    let mut read = None;
+    let result = crate::save_file_with_history(&doc, &path, None, &[], &[], &[], || {
+        // Fail without waiting if the callback would have to lock its own store twice.
+        if store.inner.try_lock().is_err() {
+            return Err(crate::FormatError::Io("the save callback holds the image store lock".into()));
+        }
+        read = image.bytes();
+        Ok(())
+    });
+    drop((doc, image, store));
+    let _ = std::fs::remove_file(path);
+    result.unwrap();
+    assert_eq!(read, Some(bytes));
 }

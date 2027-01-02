@@ -55,7 +55,7 @@ pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_by
 pub use library::{is_valid_library_id, read_library, read_library_within};
 pub use read_back::reads_in_full;
 #[cfg(not(target_arch = "wasm32"))]
-pub use streaming_save::{collect_live_images, save_file_with_history};
+pub use streaming_save::{collect_live_images, save_file_with_history, save_file_with_history_checked};
 pub use version_store::known_size;
 
 mod compact;
@@ -1038,6 +1038,17 @@ pub fn save_file(doc: &Document, path: &std::path::Path, thumbnail_png: Option<&
 /// (No `sync_all` yet: nothing around here promises durability across a power cut.)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_file_atomic_checked(path, bytes, |_| Ok(()))
+}
+
+/// Like [`write_file_atomic`], but check the destination after writing and closing the staging
+/// file. Return the check's observation only if the rename succeeds.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_file_atomic_checked<T>(
+    path: &std::path::Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce(&std::path::Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     static STAGING: AtomicU64 = AtomicU64::new(0);
@@ -1054,18 +1065,13 @@ pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
                 if let Ok(old) = std::fs::metadata(path) {
                     let _ = file.set_permissions(old.permissions());
                 }
-                if let Err(e) = file.write_all(bytes) {
+                let written = file.write_all(bytes);
+                drop(file);
+                let result = written.and_then(|()| before_replace(&tmp)).and_then(|observed| std::fs::rename(&tmp, path).map(|()| observed));
+                if result.is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(e);
                 }
-                return match std::fs::rename(&tmp, path) {
-                    Ok(()) => Ok(()),
-                    // Leave nothing behind when the file can't take its place.
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&tmp);
-                        Err(e)
-                    }
-                };
+                return result;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
