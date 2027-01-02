@@ -492,9 +492,9 @@ fn paints_a_box(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Ellipse { .. } | NodeKind::Rectangle | NodeKind::Group) || n.kind.is_frame_like()
 }
 
-/// Whether an ellipse's box is square, so a circle fills it.
+/// Whether an ellipse's box is square and stays so in its layout, so a circle fills it.
 fn is_circle(n: &Node) -> bool {
-    (n.width - n.height).abs() < 0.01
+    (n.width - n.height).abs() < 0.01 && n.child_layout.sizing_h != Sizing::Fill && n.child_layout.sizing_v != Sizing::Fill
 }
 
 /// A gradient's sorted stops as (position, colour), the paint's opacity folded into each colour.
@@ -1234,7 +1234,7 @@ mod tests {
         assert!(dart.contains("child: Row(\n"), "{dart}");
         assert!(dart.contains("      Text(\n        \"Say \\\"hi\\\" \\$5\\nnow\",\n"), "escaped: {dart}");
         assert!(dart.contains("fontWeight: FontWeight.w400,"), "{dart}");
-        assert!(dart.contains("shape: BoxShape.circle"), "{dart}");
+        assert!(dart.contains("shape: OvalBorder()"), "{dart}");
         assert!(dart.ends_with(')'), "a bare expression, like the other native targets: {dart}");
         // Through the command: `dart` names the same language, and rem is for the web only.
         let v = s.execute("inspect.code", &json!({"id": f, "language": "flutter"})).unwrap();
@@ -1721,13 +1721,35 @@ mod tests {
         for (lang, round, elliptical) in [
             (CodeLang::Tailwind, "rounded-full", "rounded-[50%]"),
             (CodeLang::Compose, "CircleShape", "addOval("),
-            (CodeLang::Flutter, "BoxShape.circle", "Radius.elliptical(100, 50)"),
+            (CodeLang::Flutter, "BoxShape.circle", "OvalBorder("),
         ] {
             let code = code_for(doc, oval, lang);
             assert!(!code.contains(round) && code.contains(elliptical), "{code}");
         }
         assert!(code_for(doc, circle, CodeLang::Compose).contains("CircleShape"));
-        assert!(code_for(doc, circle, CodeLang::Flutter).contains("BoxShape.circle"));
+    }
+
+    /// The row sets the width of an ellipse that fills it: its shape follows that box, not the
+    /// design's size, and keeps its stroke.
+    #[test]
+    fn an_ellipse_that_fills_a_row_stays_an_ellipse_in_code() {
+        let mut s = Session::new();
+        let row = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 100})).unwrap()["id"]).unwrap();
+        let kids = [(200, 100), (100, 100)].map(|(width, height)| {
+            let at = json!({"x": 0, "y": 0, "width": width, "height": height, "parent": row});
+            id_of(&s.execute("shape.ellipse", &at).unwrap()["id"]).unwrap()
+        });
+        s.execute("node.set", &json!({"id": row, "props": {"layoutMode": "HORIZONTAL"}})).unwrap();
+        for id in kids {
+            let props = json!({"layoutSizingHorizontal": "FILL", "fills": ["#FFFFFF"], "strokes": ["#000000"], "strokeWeight": 3});
+            s.execute("node.set", &json!({"id": id, "props": props})).unwrap();
+        }
+        let code = code_for(s.doc().unwrap(), row, CodeLang::Flutter);
+        assert_eq!(code.matches("Expanded(").count(), 2, "{code}");
+        assert_eq!(code.matches("shape: OvalBorder(side: BorderSide(color: Color(0xFF000000), width: 3))").count(), 2, "{code}");
+        assert!(!code.contains("Radius") && !code.contains("BoxShape") && !code.contains("border: "), "{code}");
+        let compose = code_for(s.doc().unwrap(), row, CodeLang::Compose);
+        assert!(compose.contains("addOval(") && !compose.contains("CircleShape"), "{compose}");
     }
 
     #[test]

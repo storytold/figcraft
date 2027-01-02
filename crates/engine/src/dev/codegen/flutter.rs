@@ -4,8 +4,8 @@ use super::swift::one_line;
 use super::{
     CodeLang, CrossAlign, Ctx, Document, GradientKind, ImagePaint, ImageScaleMode, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId,
     NodeKind, Paint, PaintKind, Param, Sizing, TextAlignH, TextDecoration, crop_frame, drop_shadow, first_fill, gradient_axis, gradient_stops,
-    image_asset, is_circle, kotlin_color, literal, native_gradient_kind, num, num6, paints_a_box, pattern_notes, radius, stroke_color, text_paints,
-    tile_scale, visible_fills,
+    image_asset, kotlin_color, literal, native_gradient_kind, num, num6, paints_a_box, pattern_notes, radius, stroke_color, text_paints, tile_scale,
+    visible_fills,
 };
 
 // ------------------------------------------------------------------ Flutter (Dart)
@@ -168,30 +168,33 @@ fn flutter_fill_parts(doc: &Document, n: &Node) -> Vec<String> {
     visible_fills(n).filter_map(|(_, p)| flutter_paint(doc, n, p)).collect()
 }
 
-/// A layer's fill, shape, corner radius, stroke and shadow as a `BoxDecoration`; `None` when it has
-/// none of them. `pad` is the indentation of the constructor itself; `fill` is the one fill part
-/// this decoration paints, and `stroke` and `shadow` say whether it carries those.
+/// A layer's fill, shape, corner radius, stroke and shadow as a `BoxDecoration`, or for an ellipse
+/// as a `ShapeDecoration`; `None` when it has none of them. `pad` is the indentation of the
+/// constructor itself; `fill` is the one fill part this decoration paints, and `stroke` and
+/// `shadow` say whether it carries those.
 fn box_decoration(n: &Node, pad: &str, fill: Option<&str>, stroke: bool, shadow: bool) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(f) = fill {
         parts.push(f.to_string());
     }
-    if matches!(n.kind, NodeKind::Ellipse { .. }) {
-        // `BoxShape.circle` is as wide as the shorter side.
-        parts.push(if is_circle(n) {
-            "shape: BoxShape.circle".into()
-        } else {
-            format!("borderRadius: BorderRadius.all(Radius.elliptical({}, {}))", num(n.width / 2.0), num(n.height / 2.0))
-        });
-    } else if radius(n) > 0.0 {
-        parts.push(format!("borderRadius: BorderRadius.circular({})", num(radius(n))));
-    }
-    if let Some(c) = stroke_color(n).filter(|_| stroke) {
-        parts.push(format!("border: Border.all(color: {}, width: {})", kotlin_color(c), num(n.stroke.weight)));
+    let ellipse = matches!(n.kind, NodeKind::Ellipse { .. });
+    let line = stroke_color(n).filter(|_| stroke).map(|c| format!("color: {}, width: {}", kotlin_color(c), num(n.stroke.weight)));
+    if ellipse {
+        // `OvalBorder` fills whatever box a layout gives it; `BoxShape.circle` is as wide as the
+        // shorter side, and a radius keeps the size it was designed at.
+        parts.push(format!("shape: OvalBorder({})", line.map(|l| format!("side: BorderSide({l})")).unwrap_or_default()));
+    } else {
+        if radius(n) > 0.0 {
+            parts.push(format!("borderRadius: BorderRadius.circular({})", num(radius(n))));
+        }
+        if let Some(l) = line {
+            parts.push(format!("border: Border.all({l})"));
+        }
     }
     if let Some(s) = drop_shadow(n).filter(|_| shadow) {
         parts.push(format!(
-            "boxShadow: [BoxShadow(color: {}, blurRadius: {}, offset: Offset({}, {}))]",
+            "{}: [BoxShadow(color: {}, blurRadius: {}, offset: Offset({}, {}))]",
+            if ellipse { "shadows" } else { "boxShadow" },
             kotlin_color(s.color),
             num(s.radius / 2.0),
             num(s.offset.0),
@@ -202,7 +205,8 @@ fn box_decoration(n: &Node, pad: &str, fill: Option<&str>, stroke: bool, shadow:
         return None;
     }
     let inner = format!("{pad}  ");
-    Some(format!("BoxDecoration(\n{}{pad})", parts.iter().map(|p| format!("{inner}{p},\n")).collect::<String>()))
+    let name = if ellipse { "ShapeDecoration" } else { "BoxDecoration" };
+    Some(format!("{name}(\n{}{pad})", parts.iter().map(|p| format!("{inner}{p},\n")).collect::<String>()))
 }
 
 /// What a `Container` paints itself: its own fill (the top one), and whether it carries the shadow
