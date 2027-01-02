@@ -147,7 +147,8 @@ those values and `producer_workflow_id` in the same reviewed change that `nightl
   signing secrets. Only the shared callee's sign jobs bind the `release` environment.
 - Shared reusable entrypoints are `nightly-unsigned.yml` and `nightly-release.yml` in
   `storytold/craft-common-actions`. Both callers use `@main` and pass `tooling-revision: main`.
-- `packaging/windows/sign.ps1 -Required` is the app-owned Windows adapter. Invoke it only from the
+- The shared craft-common-actions `actions/setup-windows-signing/sign.ps1 -Required` is the Windows
+  signer; this repository has no signing script of its own. Invoke it only from the
   immutable **release execution SHA** checkout, never the producer's main source or extracted archive.
 
 ## App-side entry points and the nightly profile
@@ -157,7 +158,7 @@ the compilation step:
 
 | Platform | Producer | Signed by |
 |---|---|---|
-| Windows | `pwsh packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly` (through `packaging/windows/nightly.ps1`) | `packaging/windows/sign.ps1 -Required` in the release-ref signer |
+| Windows | `pwsh packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly` (through `packaging/windows/nightly.ps1`) | the shared craft-common-actions `sign.ps1 -Required` in the release-ref signer |
 | Linux | `bash packaging/linux/nightly.sh --arch x86_64` | the shared signer's detached `.asc` (`.github/nightly-linux-signing-key.asc`) |
 | macOS (Apple silicon) | `bash packaging/macos/nightly.sh --arch aarch64` on a native Apple silicon Mac | `packaging/macos/nightly-sign.sh --arch aarch64`, checked by `packaging/macos/nightly-verify.sh` |
 | macOS (Intel) | `bash packaging/macos/nightly.sh --arch x86_64` on a native Intel Mac | `packaging/macos/nightly-sign.sh --arch x86_64`, checked by `packaging/macos/nightly-verify.sh` |
