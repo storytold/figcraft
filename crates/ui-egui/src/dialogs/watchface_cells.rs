@@ -158,11 +158,25 @@ impl WatchfaceSetup {
         Box::new(move || assert!(send.send(result).is_ok()))
     }
 
-    /// Keeps a started request waiting: the returned sender is the only one that can answer it.
+    /// Enter the waiting state without a worker or exact font faces. The test owns the only sender.
     #[cfg(test)]
-    pub(in crate::dialogs) fn hold_suggestion_for_test(&mut self) -> mpsc::Sender<Result<Pending, WatchfaceKitError>> {
-        let (send, receiver) = mpsc::channel();
-        self.suggestion.as_mut().expect("suggestion started").result = receiver;
+    pub(in crate::dialogs) fn wait_for_suggestion_for_test(
+        &mut self,
+        ds: &DocState,
+        scope: SuggestionScope,
+    ) -> mpsc::Sender<Result<Pending, WatchfaceKitError>> {
+        self.cancel_suggestion();
+        self.assignments(ds).expect("valid suggestion input");
+        let (send, result) = mpsc::channel();
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.suggestion = Some(Box::new(Suggestion {
+            scope,
+            input_revision: ds.source_and_selection_revision(),
+            generation: figcraft_text::layout_generation(),
+            requests: Requests::default(),
+            result,
+            draft: None,
+        }));
         send
     }
 

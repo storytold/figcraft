@@ -396,8 +396,11 @@ fn waiting_suggestion_names_its_progress_indicator_and_cancel_retires_it() {
     u.screen.y = 1200.;
     u.ctx.enable_accesskit();
     assert!(begin(&mut u.app));
-    start(&mut u, a);
-    let _waiting = setup(&mut u.app).hold_suggestion_for_test();
+    setup(&mut u.app).assign_active(a).unwrap();
+    let state = u.app.watchface_export.as_mut().unwrap();
+    let scope = state.stamp.scope(&u.app.windows).unwrap();
+    let Phase::Setup(form) = &mut state.phase else { panic!() };
+    let _waiting = form.wait_for_suggestion_for_test(u.app.session.ds().unwrap(), scope);
     let message = tr("Checking all 1,440 minutes in both modes…");
     let _ = labelled(&mut u);
     let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
