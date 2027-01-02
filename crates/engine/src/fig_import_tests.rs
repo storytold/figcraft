@@ -106,13 +106,20 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     let caption = make(&mut s, "shape.rectangle", rect(image, "Caption"));
     let strip = make(&mut s, "frame.create", json!({"x": 0, "y": 40, "width": 600, "height": 20, "parent": card, "name": "Strip"}));
     let bar = make(&mut s, "shape.rectangle", rect(strip, "Bar"));
+    let lane = make(&mut s, "frame.create", json!({"x": 0, "y": 60, "width": 700, "height": 20, "parent": card, "name": "Lane"}));
+    let floor = make(&mut s, "shape.rectangle", rect(lane, "Floor"));
+    let loose = make(&mut s, "shape.rectangle", rect(card, "Loose"));
     let wave = make(&mut s, "vector.create", json!({"path": "M0 0 L600 0 L300 20 Z", "parent": card, "props": {"name": "Wave"}}));
-    for id in [image, strip] {
+    for id in [image, strip, lane] {
         s.execute("layout.add", &json!({"ids": [id]})).unwrap();
         s.execute("node.set", &json!({"id": id, "props": {"layout": "vertical", "sizingH": "fixed"}})).unwrap();
     }
     for id in [caption, bar] {
         s.execute("node.set", &json!({"id": id, "props": {"sizingH": "fill"}})).unwrap();
+    }
+    s.execute("node.set", &json!({"id": lane, "props": {"padding": 0}})).unwrap();
+    for id in [floor, loose] {
+        s.execute("node.set", &json!({"id": id, "props": {"minWidth": 400}})).unwrap();
     }
     let card = make(&mut s, "component.create", json!({"ids": [card]}));
     s.execute("variable.createCollection", &json!({"name": "Screen", "modes": ["Desktop", "Mobile"]})).unwrap();
@@ -122,7 +129,7 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
         let values = json!({"Desktop": desktop, "Mobile": mobile});
         s.execute("variable.create", &json!({"collection": "Screen", "name": name, "type": kind, "values": values})).unwrap();
     }
-    s.execute("variable.bind", &json!({"ids": [image, strip, wave], "field": "width", "variable": "width"})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [image, strip, wave, floor, loose], "field": "width", "variable": "width"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [caption], "field": "height", "variable": "width"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [bar], "field": "height", "variable": "same"})).unwrap();
     s.execute("variable.bind", &json!({"ids": [badge], "field": "visible", "variable": "badge"})).unwrap();
@@ -153,6 +160,9 @@ fn opened_fig_settles_bound_instance_layers_in_the_mode_of_the_frame_around() {
     assert!(caption.height < find(&doc, "Desktop", "Caption").height);
     assert_eq!(caption.width, narrow.width);
     assert_eq!(find(&doc, "Phone", "Bar").width, narrow.width, "also when its height is the same in both modes");
+    let (floor, loose) = (find(&doc, "Phone", "Floor"), find(&doc, "Phone", "Loose"));
+    assert_eq!((floor.width, floor.child_layout.min_w), (400.0, Some(400.0)), "no narrower than its minimum");
+    assert_eq!((loose.width, loose.child_layout.min_w), (300.0, Some(400.0)), "a minimum only counts in auto layout");
     let wave = find(&doc, "Phone", "Wave");
     let NodeKind::Vector { network } = &wave.kind else { panic!("{:?}", wave.kind) };
     let right = network.vertices.iter().map(|v| v.x).fold(0.0, f64::max);

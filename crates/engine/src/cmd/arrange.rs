@@ -192,7 +192,7 @@ pub fn align_blocked_by_auto_layout(doc: &Document, ids: &[NodeId]) -> bool {
 }
 
 /// Whether the layer sits in an auto layout frame and takes part in its flow (not absolutely positioned).
-fn in_auto_layout_flow(doc: &Document, id: NodeId) -> bool {
+pub(super) fn in_auto_layout_flow(doc: &Document, id: NodeId) -> bool {
     let Some(n) = doc.node(id) else { return false };
     !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some())
 }

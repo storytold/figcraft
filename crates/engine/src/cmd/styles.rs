@@ -1650,7 +1650,12 @@ pub(crate) fn settle_instance_bindings_on_load(doc: &mut Document) {
             Some(VariableValue::Number(x)) if x.is_finite() => (x * scale_of(doc, id)).max(0.0),
             _ => saved,
         };
-        let (w, h) = (size("width", n.width), size("height", n.height));
+        let (mut w, mut h) = (size("width", n.width), size("height", n.height));
+        // Like the layout, which limits no other layer.
+        if n.layout.is_some() || super::arrange::in_auto_layout_flow(doc, id) {
+            let cl = &n.child_layout;
+            (w, h) = (figcraft_layout::clamp_size(w, cl.min_w, cl.max_w), figcraft_layout::clamp_size(h, cl.min_h, cl.max_h));
+        }
         // The file has neither side for this mode, also when the bound one is the main's.
         if n.bound.keys().any(|f| is_size(f)) && [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill) {
             filled.extend(n.parent);
