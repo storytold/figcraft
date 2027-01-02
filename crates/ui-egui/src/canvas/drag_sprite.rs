@@ -297,6 +297,11 @@ fn plain_in(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>, 
     let mut at = n.parent;
     let mut child = id;
     while let Some(a) = at.and_then(|a| doc.node(a)) {
+        // A move inside a main also changes its instances. The sprite would leave them
+        // frozen in the document the drag started from (#3353).
+        if matches!(a.kind, NodeKind::Component { .. }) {
+            return false;
+        }
         // At every level, the page included: inside a boolean result, or above a mask (a mask
         // masks the layers above it in its container), the layer doesn't draw on its own.
         if matches!(a.kind, NodeKind::BooleanOp { .. }) || masked.above_a_mask(doc, a, child) {
@@ -520,6 +525,30 @@ mod plain_tests {
         s.execute("node.set", &json!({"id": f, "props": props})).unwrap();
         let c = id(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40, "parent": f})).unwrap());
         (f, c)
+    }
+
+    #[test]
+    fn dragging_a_component_child_shows_the_live_instance_before_release() {
+        use figcraft_engine::tools::{PointerEvent, PointerKind};
+        let mut s = Session::new();
+        let (frame, child) = frame_with_child(&mut s, json!({"clip": false}));
+        let main = id(&s.execute("component.create", &json!({"ids": [frame]})).unwrap());
+        let copy = id(&s.execute("instance.place", &json!({"component": main, "x": 450, "y": 100})).unwrap());
+        s.execute("select.set", &json!({"ids": [child]})).unwrap();
+        s.ds_mut().unwrap().view.snap_objects = false;
+        let base = s.ds().unwrap().doc.clone();
+        let mirror = base.node(copy).unwrap().children[0];
+        let before = base.world_bounds(mirror).unwrap();
+        let at = base.world_bounds(child).unwrap().center();
+        s.pointer(&PointerEvent::at(PointerKind::Down, at.x, at.y, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Move, at.x + 30.0, at.y + 20.0, 1.0)).unwrap();
+        let ds = s.ds().unwrap();
+        let (start, _) = crate::selection_cache::moved(ds).expect("a plain translation");
+        assert_ne!(ds.doc.world_bounds(mirror).unwrap(), before, "the preview moved the instance child");
+        let ctx = egui::Context::default();
+        let sprite = |layer| super::plan(&ctx, &start, &[layer], (ds.uid, ds.page), 1.0, 1.0, 4096, 1e9);
+        assert!(sprite(main).is_some(), "moving the whole main does not move its copies");
+        assert!(sprite(child).is_none(), "using the start document would freeze the instance");
     }
 
     #[test]
