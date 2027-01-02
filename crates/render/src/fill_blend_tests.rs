@@ -106,6 +106,18 @@ fn a_pass_through_frames_fills_blend_with_the_backdrop_under_its_shadows() {
     }
 }
 
+/// A faint drop shadow doesn't change how a pass-through glass frame's fills look: they blend with
+/// the backdrop seen through the glass, as without the shadow.
+#[test]
+fn a_glass_frames_fills_blend_with_its_backdrop_under_a_shadow_too() {
+    let glass = || Effect { kind: EffectKind::Glass(figcraft_doc::Glass { light_intensity: 0.0, ..Default::default() }), visible: true };
+    let at = |effects| px(&scene(NodeKind::Frame, BlendMode::PassThrough, stack(), effects), 100, 100);
+    let (plain, shadowed) = (at(vec![glass()]), at(vec![glass(), faint()]));
+    assert!(near(shadowed, [plain[0], plain[1], plain[2]], 3), "{shadowed:?} with a faint shadow, {plain:?} without");
+    let grouped = px(&scene(NodeKind::Frame, BlendMode::Normal, stack(), vec![glass(), faint()]), 100, 100);
+    assert!(grouped[0] + 30 < shadowed[0], "a layer in a mode of its own still blends its fills among themselves: {grouped:?}, {shadowed:?}");
+}
+
 #[test]
 fn drop_shadows_blend_among_themselves_not_with_the_backdrop() {
     let burn = |c, x: f64, spread| shadow(EffectKind::DropShadow, c, 1.0, (x, 0.0), 0.0, spread, BlendMode::PlusDarker);
