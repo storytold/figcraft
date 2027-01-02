@@ -29,6 +29,8 @@ pub(crate) struct Walker<'a> {
     /// Path elements written so far, over every layer and paint: each paint writes its own copy of
     /// the layer's geometry, so a few complex layers with many paints add up.
     elements: usize,
+    /// Most path elements the export may write ([`MAX_ELEMENTS`]; a field so tests can lower it).
+    limit: usize,
 }
 
 /// Most path elements one export writes in all.
@@ -62,7 +64,7 @@ fn normal(b: BlendMode) -> bool {
 
 impl<'a> Walker<'a> {
     pub fn new(doc: &'a Document, opts: &'a VdOptions) -> Self {
-        Self { doc, opts, warn: Warnings::default(), names: Default::default(), next_suffix: Default::default(), elements: 0 }
+        Self { doc, opts, warn: Warnings::default(), names: Default::default(), next_suffix: Default::default(), elements: 0, limit: MAX_ELEMENTS }
     }
 
     /// Reports that the export drew nothing at all (named after `layer`).
@@ -85,7 +87,7 @@ impl<'a> Walker<'a> {
     /// Charge the final geometry only. A path that does not fit leaves room for later layers.
     fn reserve_path(&mut self, path: &BezPath, n: &Node) -> bool {
         let count = path.elements().len();
-        if count > MAX_ELEMENTS - self.elements {
+        if count > self.limit.saturating_sub(self.elements) {
             self.note(Warn::ElementLimit, n);
             return false;
         }
@@ -539,6 +541,95 @@ mod tests {
         let commands = els.iter().filter_map(|el| el.get("pathData")).map(|d| BezPath::from_svg(d).unwrap().elements().len()).sum::<usize>();
         assert_eq!(commands, allowance);
         assert!(w.finish().iter().any(|s| s.contains("path elements")));
+    }
+
+    fn limit_warned(w: Walker) -> bool {
+        w.finish().iter().any(|s| s.contains("path elements"))
+    }
+
+    fn stroked_tile() -> (Document, NodeId) {
+        let (mut doc, page) = crate::tests::doc();
+        let id = crate::tests::rect(&mut doc, page, "Tile", 0.0, 0.0, 12.0, 12.0, "336699");
+        let n = doc.get_mut(id).unwrap();
+        n.strokes = vec![Paint::solid(crate::tests::hex("112233"))];
+        n.stroke.weight = 2.0;
+        n.stroke.align = figcraft_doc::StrokeAlign::Center;
+        (doc, id)
+    }
+
+    #[test]
+    fn a_fill_past_the_limit_is_left_out_and_a_smaller_one_still_fits() {
+        let (doc, id) = stroked_tile();
+        let n = doc.get(id).unwrap();
+        let opts = VdOptions::default();
+        let mut w = Walker::new(&doc, &opts);
+        let big = Rect::new(0.0, 0.0, 12.0, 12.0).to_path(0.1);
+        let small = BezPath::from_svg("M0 0L5 0L0 5Z").unwrap();
+        assert!(small.elements().len() < big.elements().len());
+        w.limit = small.elements().len();
+        let mut items = Vec::new();
+        w.fill(n, &n.fills[0], &big, false, Affine::IDENTITY, &mut items);
+        assert!(items.is_empty());
+        assert_eq!(w.elements, 0);
+        // Exactly at the limit is kept.
+        w.fill(n, &n.fills[0], &small, false, Affine::IDENTITY, &mut items);
+        assert_eq!(items.len(), 1);
+        assert_eq!(w.elements, w.limit);
+        w.fill(n, &n.fills[0], &small, false, Affine::IDENTITY, &mut items);
+        assert_eq!(items.len(), 1);
+        assert!(limit_warned(w));
+    }
+
+    #[test]
+    fn a_native_stroke_past_the_limit_is_left_out_and_a_smaller_fill_still_fits() {
+        let (doc, id) = stroked_tile();
+        let n = doc.get(id).unwrap();
+        let opts = VdOptions::default();
+        let xf = Affine::IDENTITY;
+        let stroke = stroke::native(n, xf).unwrap().path.elements().len();
+        let small = BezPath::from_svg("M0 0L5 0L0 5Z").unwrap();
+        assert!(small.elements().len() < stroke);
+        let outline = Rect::new(0.0, 0.0, 12.0, 12.0).to_path(0.1);
+        let mut w = Walker::new(&doc, &opts);
+        w.limit = stroke - 1;
+        let mut items = Vec::new();
+        w.strokes(n, Some(&outline), true, xf, &mut items);
+        assert!(items.is_empty());
+        assert_eq!(w.elements, 0);
+        w.fill(n, &n.fills[0], &small, false, xf, &mut items);
+        assert_eq!(items.len(), 1);
+        assert!(limit_warned(w));
+        // Exactly at the limit is kept, and nothing is warned about.
+        let mut w = Walker::new(&doc, &opts);
+        w.limit = stroke;
+        let mut items = Vec::new();
+        w.strokes(n, Some(&outline), true, xf, &mut items);
+        assert_eq!(items.len(), 1);
+        assert_eq!(w.elements, stroke);
+        assert!(!limit_warned(w));
+    }
+
+    #[test]
+    fn a_clip_past_the_limit_drops_its_group_and_a_smaller_fill_still_fits() {
+        let (doc, id) = stroked_tile();
+        let n = doc.get(id).unwrap();
+        let opts = VdOptions::default();
+        let xf = Affine::IDENTITY;
+        let clip = Rect::new(0.0, 0.0, 12.0, 12.0).to_path(0.1);
+        let small = BezPath::from_svg("M0 0L5 0L0 5Z").unwrap();
+        let mut w = Walker::new(&doc, &opts);
+        w.limit = small.elements().len();
+        let mut kids = Vec::new();
+        w.fill(n, &n.fills[0], &small, false, xf, &mut kids);
+        assert_eq!(w.elements, w.limit);
+        w.limit = w.elements + clip.elements().len() - 1;
+        assert!(w.clipped(n, &clip, false, kids.clone()).is_none());
+        assert_eq!(w.elements, small.elements().len());
+        // Exactly at the limit is kept.
+        w.limit += 1;
+        assert!(w.clipped(n, &clip, false, kids).is_some());
+        assert_eq!(w.elements, w.limit);
+        assert!(limit_warned(w));
     }
 
     #[test]
