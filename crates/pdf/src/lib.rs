@@ -119,8 +119,15 @@ pub fn export_nodes_pdf(doc: &Document, ids: &[NodeId]) -> Result<Vec<u8>, PdfEr
 }
 
 /// One page per group of ids. For print, a page of one frame is trimmed to the frame's box (its
-/// shadows and outside strokes go into the bleed).
+/// shadows and outside strokes go into the bleed). Past a work limit of the export the file is
+/// still written with a cruder drawing; [`export_groups_noted`] says so.
 pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_groups_noted(doc, groups, opts).map(|(bytes, _)| bytes)
+}
+
+/// [`export_groups`] and a note for each kind of content the export left out or drew more simply
+/// because it spent a work limit (empty when it drew everything as the canvas does).
+pub fn export_groups_noted(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) -> Result<(Vec<u8>, Vec<String>), PdfError> {
     // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
     let applied = doc.with_repeats_applied(&groups.concat()).map_err(|e| PdfError::Repeats(e.to_string()))?;
     let doc = &*applied;
@@ -157,13 +164,24 @@ pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) 
     if pages.is_empty() {
         return Err(PdfError::Empty);
     }
-    match write(doc, &pages, opts) {
-        Err(e) if !opts.outline_text => {
-            log::warn!("PDF export with embedded fonts failed ({e}); retrying with outlined text");
-            write(doc, &pages, &PdfOptions { outline_text: true, ..opts.clone() })
+    // Both writer attempts spend the same allowances, even if a backend failure interrupts the
+    // first one. Past an allowance the export goes on with a cruder drawing, never fails for it.
+    let work = ExportWork::default();
+    let (out, tiles_left_out) = figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || {
+        let write = |options: &PdfOptions| craft_pdf::write::guard(|| write_inner(doc, &pages, options, &work));
+        match write(opts) {
+            Err(e) if !opts.outline_text => {
+                log::warn!("PDF export with embedded fonts failed ({e}); retrying with outlined text");
+                write(&PdfOptions { outline_text: true, ..opts.clone() })
+            }
+            r => r,
         }
-        r => r,
+    });
+    let notes = work.notes(tiles_left_out);
+    for note in &notes {
+        log::warn!("PDF export: {note}");
     }
+    out.map(|bytes| (bytes, notes))
 }
 
 /// Longest hyperlink kept (bytes).
@@ -190,11 +208,34 @@ fn rect_finite(r: Rect) -> bool {
     r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()
 }
 
-fn write(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
-    craft_pdf::write::guard(|| write_inner(doc, pages, opts))
+#[derive(Default)]
+struct ExportWork {
+    backdrop: std::rc::Rc<std::cell::Cell<u64>>,
+    backdrop_layers: std::rc::Rc<std::cell::Cell<u64>>,
+    patterns: std::rc::Rc<std::cell::Cell<u64>>,
+    backdrop_left_out: std::rc::Rc<std::cell::Cell<bool>>,
+    patterns_left_out: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
-fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+impl ExportWork {
+    /// A note for each kind of content an allowance that ran out left out or drew more simply;
+    /// `tiles_left_out`: the renderer's pattern tiles did.
+    fn notes(&self, tiles_left_out: bool) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.backdrop_left_out.get() {
+            notes.push(
+                "Background blur, glass or Plus darker on some layers went past the export's render limit: the blur or glass was left out, and Plus darker drawn as a plain layer"
+                    .to_string(),
+            );
+        }
+        if self.patterns_left_out.get() || tiles_left_out {
+            notes.push("Some pattern fills went past the export's pattern limit and were left out or drawn coarser".to_string());
+        }
+        notes
+    }
+}
+
+fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions, work: &ExportWork) -> Result<Vec<u8>, PdfError> {
     let print = &opts.print;
     let mut pdf = if print.writes_output_intent() {
         let output_intent = Some(print::output_intent().ok_or_else(|| PdfError::Write("the CMYK output intent profile".into()))?);
@@ -208,6 +249,11 @@ fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions)
     }
     pdf.set_metadata(meta);
     let mut ex = draw::Exporter::new(doc, opts);
+    ex.backdrop_px = work.backdrop.clone();
+    ex.backdrop_layers = work.backdrop_layers.clone();
+    ex.pattern_layers = work.patterns.clone();
+    ex.backdrop_left_out = work.backdrop_left_out.clone();
+    ex.patterns_left_out = work.patterns_left_out.clone();
     for (ids, b) in pages {
         // Zero-area nodes (a line, an empty group) still get a (tiny) page.
         let (w, h) = (b.width().max(1.0), b.height().max(1.0));

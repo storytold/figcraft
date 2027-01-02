@@ -138,8 +138,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => json!({"format": format.ext(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
     };
-    // Android Vector Drawables say what they changed or left out (an empty list when nothing).
-    if format == ExportFormat::VectorDrawable {
+    // Android Vector Drawables say what they changed or left out, and PDFs what went past a work
+    // limit (an empty list when nothing).
+    if matches!(format, ExportFormat::VectorDrawable | ExportFormat::Pdf) {
         out["warnings"] = json!(warnings);
     }
     Ok(out)
@@ -497,7 +498,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         let scale = export_scale(doc, &[job.id], &setting);
         let (bytes, warnings) = export_file(doc, &[job.id], &setting, scale)?;
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});
-        if setting.format == ExportFormat::VectorDrawable {
+        if matches!(setting.format, ExportFormat::VectorDrawable | ExportFormat::Pdf) {
             f["warnings"] = json!(warnings);
         }
         deliver(dir.as_deref(), zip, &mut members, &job.file, bytes, &mut f)?;
@@ -518,29 +519,31 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// A PDF with one page per group of layers (an sRGB document), titled after the file; `area`
-/// sizes a single page to that page area instead of the layers' bounds.
+/// A PDF with one page per group of layers (an sRGB document), titled after the file, and what it
+/// left out or drew more simply past the export's work limits; `area` sizes a single page to that
+/// page area instead of the layers' bounds.
 pub(super) fn pdf_bytes(
     doc: &Document,
     groups: &[Vec<NodeId>],
     print: &PrintSettings,
     image_quality: PdfImageQuality,
     area: Option<figcraft_geom::Rect>,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<String>)> {
     let opts = figcraft_pdf::PdfOptions { title: Some(doc.name.clone()), print: *print, area, image_quality, ..Default::default() };
-    figcraft_pdf::export_groups(doc, groups, &opts).map_err(|e| EngineError::Other(e.to_string()))
+    figcraft_pdf::export_groups_noted(doc, groups, &opts).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Every top-level frame of `page` (reading order) as one PDF page each, its images at high
-/// quality, and the page count.
-pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result<(Vec<u8>, usize)> {
+/// quality, the page count, and what the PDF left out or drew more simply.
+pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result<(Vec<u8>, usize, Vec<String>)> {
     let mut frames = doc.top_frames(page);
     frames.retain(|f| doc.node(*f).is_some_and(|n| n.visible));
     if frames.is_empty() {
         return Err(EngineError::Disabled("file.exportFramesPdf".into(), "the page has no visible frames".into()));
     }
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
-    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, PdfImageQuality::High, None)?, frames.len()))
+    let (bytes, warnings) = pdf_bytes(&doc.for_export().in_srgb(), &groups, print, PdfImageQuality::High, None)?;
+    Ok((bytes, frames.len(), warnings))
 }
 
 /// Every top-level frame of a page (reading order), one PDF page each.
@@ -552,13 +555,13 @@ pub(super) fn export_frames_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.page()?,
     };
     let print = print_param("file.exportFramesPdf", p, PrintSettings::default())?;
-    let (bytes, pages) = frames_pdf(doc, page, &print)?;
+    let (bytes, pages, warnings) = frames_pdf(doc, page, &print)?;
     match string(p, "path") {
         Some(path) => {
             write(&path, &bytes)?;
-            Ok(json!({"path": path, "bytes": bytes.len(), "pages": pages}))
+            Ok(json!({"path": path, "bytes": bytes.len(), "pages": pages, "warnings": warnings}))
         }
-        None => Ok(json!({"format": "pdf", "pages": pages, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+        None => Ok(json!({"format": "pdf", "pages": pages, "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings})),
     }
 }
 

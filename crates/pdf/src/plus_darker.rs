@@ -150,6 +150,16 @@ impl Exporter<'_> {
         let bled = self.bleed_root.and_then(|(r, b)| with_bleed(self.doc, r, b));
         let doc = bled.as_ref().unwrap_or(self.doc);
         let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
+        // The least this render charges (its own area, twice): when even that no longer fits, skip
+        // the scope scans below, so layers past the allowance stop walking the scene.
+        let least = u64::from(view.width).saturating_mul(u64::from(view.height)).saturating_mul(2);
+        if !self.backdrop_fits(least, 2) {
+            self.backdrop_left_out.set(true);
+            return None;
+        }
+        // The scans below walk the page's layers even when the charge further down refuses the
+        // render: count that walk, so refused layers cannot repeat it without end.
+        self.backdrop_layers.set(self.backdrop_layers.get().saturating_add(self.page_layer_count()));
         let roots = self.scopes.last().map_or_else(|| self.page_ids.clone(), Scope::layers);
         // In a scope, a background blur or glass reads what lies under the scope through every
         // scope it is in, as on the canvas (not in soft masks or pattern tiles, which the PDF draws
@@ -179,8 +189,19 @@ impl Exporter<'_> {
             width: view.width.saturating_add(left + room(pr.x1 - vr.x1)),
             height: view.height.saturating_add(top + room(pr.y1 - vr.y1)),
         };
-        let area = tiny_skia::IntRect::from_xywh(i32::try_from(left).ok()?, i32::try_from(top).ok()?, view.width, view.height)?;
         reads_outside = reads_outside && chain_fits(&self.scopes, &around);
+        // In addition to the final pair, levels_under renders the page and one
+        // surface per further scope. Each masked run renders its own coverage.
+        let passes = if reads_outside {
+            self.scopes.iter().fold(2u64, |n, scope| n.saturating_add(if matches!(scope, Scope::Run { mask: Some(_), .. }) { 2 } else { 1 }))
+        } else {
+            2
+        };
+        let pixels = u64::from(around.width).saturating_mul(u64::from(around.height)).saturating_mul(passes);
+        if !self.charge_backdrop_work(pixels, passes) {
+            return None;
+        }
+        let area = tiny_skia::IntRect::from_xywh(i32::try_from(left).ok()?, i32::try_from(top).ok()?, view.width, view.height)?;
         let mut scene = doc.clone();
         if let Some(scope) = self.scopes.last() {
             scope.as_content(&mut scene, reads_outside);
@@ -196,7 +217,10 @@ impl Exporter<'_> {
             let render = |scene: &Document| {
                 let mut pix = Pixmap::new(around.width.clamp(1, 16_384), around.height.clamp(1, 16_384))?;
                 // The scope's layers count their depth from the page, as the export's own walk does.
-                figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(scene, &roots, &around, &mut pix));
+                // Each render is of a scene in its own state: no pattern tile carries over.
+                figcraft_render::pattern::with_fresh_samples(|| {
+                    figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(scene, &roots, &around, &mut pix))
+                });
                 pix.clone_rect(area)
             };
             let under = render(&scene)?;
@@ -205,7 +229,9 @@ impl Exporter<'_> {
             return Some((under, with, view));
         }
         let levels = self.levels_under(doc, &around)?;
-        let render = |scene: &Document| within(&levels, None, &|u| draw_roots(scene, &roots, &around, u))?.clone_rect(area);
+        let render = |scene: &Document| {
+            figcraft_render::pattern::with_fresh_samples(|| within(&levels, None, &|u| draw_roots(scene, &roots, &around, u)))?.clone_rect(area)
+        };
         let under = render(&scene)?;
         scene.node_mut(id)?.opacity = opacity;
         let with = render(&scene)?;
@@ -221,7 +247,9 @@ impl Exporter<'_> {
         backdrop::hide_above(&mut page, first, &self.page_ids);
         keep_under(doc, &mut page, first, &self.page_ids);
         let mut below = Pixmap::new(around.width.clamp(1, 16_384), around.height.clamp(1, 16_384))?;
-        figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(&page, &self.page_ids, around, &mut below));
+        figcraft_render::pattern::with_fresh_samples(|| {
+            figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(&page, &self.page_ids, around, &mut below))
+        });
         let mut out: Vec<Level> = Vec::new();
         for (j, scope) in self.scopes.iter().enumerate() {
             let (opacity, blend, clip) = scope.onto(doc, around)?;
@@ -233,7 +261,7 @@ impl Exporter<'_> {
             scope.as_content(&mut scene, true);
             backdrop::hide_above(&mut scene, start, &layers);
             keep_under(doc, &mut scene, start, &layers);
-            below = within(&out, None, &|u| draw_roots(&scene, &layers, around, u))?;
+            below = figcraft_render::pattern::with_fresh_samples(|| within(&out, None, &|u| draw_roots(&scene, &layers, around, u)))?;
         }
         Some(out)
     }

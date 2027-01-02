@@ -419,8 +419,8 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable only;
-/// empty for the other formats). Fills hidden from exports are left out.
+/// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable, and
+/// PDF past its work limits; empty for the other formats). Fills hidden from exports are left out.
 pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
     encode_file(&doc.for_export(), ids, setting, scale)
 }
@@ -477,7 +477,7 @@ fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f
             // Frames export one page each; anything else shares one page.
             let all_frames = own_area && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.kind.is_frame_like()));
             let groups: Vec<Vec<NodeId>> = if all_frames { ids.iter().map(|i| vec![*i]).collect() } else { vec![drawn] };
-            Ok((pdf_bytes(doc, &groups, &setting.print, setting.pdf_quality, (!own_area).then_some(area))?, Vec::new()))
+            pdf_bytes(doc, &groups, &setting.print, setting.pdf_quality, (!own_area).then_some(area))
         }
         _ => {
             // Layers exported on their own still read the page beneath them for a background blur

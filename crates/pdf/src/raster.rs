@@ -121,7 +121,7 @@ impl Exporter<'_> {
         let Some(view) = figcraft_render::raster_bounds(doc, id).and_then(|b| self.raster_view(b)) else { return };
         let in_mask = self.masking > self.mask_scope;
         // Otherwise its backdrop effects are placed separately (see `backdrop`).
-        let pix = if with_backdrop {
+        let pix = if with_backdrop && self.charge_backdrop(id, &view) {
             // Nothing is exported past the page's edge (the renderer's export ends there too).
             backdrop::render_with_backdrop(doc, &self.page_ids, id, &view, Some(self.page_rect), in_mask)
         } else {
@@ -147,9 +147,57 @@ impl Exporter<'_> {
         Some(Raster::new(&pix, Self::view_rect(&view), self.ink()))
     }
 
+    /// The layers on the current page (counted once per page): what a backdrop render walks,
+    /// whatever the size of the layer it is for.
+    pub(crate) fn page_layer_count(&self) -> u64 {
+        let mut cache = self.page_layers.borrow_mut();
+        if let Some((ids, n)) = cache.as_ref()
+            && *ids == self.page_ids
+        {
+            return *n;
+        }
+        let n = self.page_ids.iter().fold(0u64, |n, r| n.saturating_add(self.doc.subtree(*r).len() as u64));
+        *cache = Some((self.page_ids.clone(), n));
+        n
+    }
+
+    /// Whether backdrop renders of `pixels` in all, walking the page's layers `passes` times, fit in
+    /// what is left of the export's budgets of pixels and of layers walked. Nothing is counted.
+    pub(crate) fn backdrop_fits(&self, pixels: u64, passes: u64) -> bool {
+        let layers = self.page_layer_count().saturating_mul(passes);
+        self.backdrop_px.get().saturating_add(pixels) <= crate::draw::MAX_BACKDROP_PIXELS
+            && self.backdrop_layers.get().saturating_add(layers) <= self.backdrop_layer_limit
+    }
+
+    /// Count backdrop renders of `pixels` in all that walk the page's layers `passes` times against
+    /// the export's budgets; false (nothing counted, and a note that an effect is left out) when
+    /// either would be spent.
+    pub(crate) fn charge_backdrop_work(&self, pixels: u64, passes: u64) -> bool {
+        if !self.backdrop_fits(pixels, passes) {
+            self.backdrop_left_out.set(true);
+            return false;
+        }
+        self.backdrop_px.set(self.backdrop_px.get().saturating_add(pixels));
+        self.backdrop_layers.set(self.backdrop_layers.get().saturating_add(self.page_layer_count().saturating_mul(passes)));
+        true
+    }
+
+    /// Charge the backdrop render of layer `id` into `view`: the renderer draws what lies beneath
+    /// it over `view` grown by the padding its blurs and glass read, and walks the page's layers to
+    /// do it. False when the budget is spent.
+    pub(crate) fn charge_backdrop(&self, id: NodeId, view: &View) -> bool {
+        let Some(node) = self.doc.node(id) else { return false };
+        let padding = u64::from(backdrop::pad(node, view.scale)) * 2;
+        let pixels = (u64::from(view.width).saturating_add(padding)).saturating_mul(u64::from(view.height).saturating_add(padding));
+        self.charge_backdrop_work(pixels, 1)
+    }
+
     /// [`Exporter::backdrop`]'s pixels and the page area they cover.
     pub(crate) fn backdrop_pixels(&self, id: NodeId) -> Option<(Pixmap, View)> {
         let view = self.raster_view(backdrop::shape_bounds(self.doc, id)?)?;
+        if !self.charge_backdrop(id, &view) {
+            return None;
+        }
         // Nothing is exported past the page's edge (the renderer's export ends there too).
         let fx = backdrop::effects_beneath(self.doc, &self.page_ids, id, &view, Some(self.page_rect))?;
         Some((fx, view))

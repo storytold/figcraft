@@ -222,7 +222,8 @@ pub fn render_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View)
     hide_above(&mut beneath, id, roots);
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
     // The page's own layers, not the exported layer's: they count their depth from the roots.
-    crate::draw::at_layer_depth(0, || crate::render_nodes_into(&beneath, roots, view, &mut pix));
+    // A copy with layers hidden: its pattern tiles are not the document's.
+    crate::pattern::with_fresh_samples(|| crate::draw::at_layer_depth(0, || crate::render_nodes_into(&beneath, roots, view, &mut pix)));
     Some(pix)
 }
 
@@ -303,7 +304,7 @@ pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: 
     // The layer's top-left pixel is `pad` pixels into what lies beneath.
     let at = i32::try_from(pad).ok()?;
     let under = Under::new(&back, (at, at), None);
-    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), in_mask);
+    crate::pattern::with_fresh_samples(|| crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), in_mask));
     Some(pix)
 }
 

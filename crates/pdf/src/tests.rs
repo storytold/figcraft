@@ -448,3 +448,24 @@ fn a_dynamic_stroke_is_written_point_for_point_as_the_canvas_draws_it() {
         assert!((w[0] - c[0] - dx).abs() < 1e-3 && (w[1] - c[1] - dy).abs() < 1e-3, "{w:?} against {c:?}");
     }
 }
+
+#[test]
+fn an_export_that_spent_an_allowance_says_what_it_left_out() {
+    let work = crate::ExportWork::default();
+    assert!(work.notes(false).is_empty(), "a full drawing has nothing to say");
+    work.backdrop_left_out.set(true);
+    assert_eq!(work.notes(false).len(), 1);
+    work.patterns_left_out.set(true);
+    assert_eq!(work.notes(false).len(), 2);
+    // The renderer's tiles alone, or the exporter's fills alone, give the pattern note.
+    let work = crate::ExportWork::default();
+    assert_eq!(work.notes(true).len(), 1);
+    work.patterns_left_out.set(true);
+    assert_eq!(work.notes(false), work.notes(true));
+    // An ordinary export comes with no notes.
+    let mut d = Document::new("notes");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 50.0, 50.0).unwrap();
+    let (bytes, notes) = crate::export_groups_noted(&d, &[vec![f]], &PdfOptions::default()).unwrap();
+    assert!(bytes.starts_with(b"%PDF") && notes.is_empty());
+}

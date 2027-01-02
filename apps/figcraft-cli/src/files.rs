@@ -165,7 +165,11 @@ pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut
             .map_err(|e| CliError::Failed(e.to_string()))?
             .into_bytes(),
         "png" | "jpg" | "jpeg" | "webp" => encode(doc, &render_page(&doc.for_export(), page, 1.0)?, &e)?,
-        "pdf" => page_pdf(doc, page, &PrintSettings::default())?,
+        "pdf" => {
+            let (bytes, warnings) = page_pdf(doc, page, &PrintSettings::default())?;
+            notes(out, warnings, strict, io)?;
+            bytes
+        }
         "fig" => fig_bytes(doc, out, strict, io)?,
         "jam" => jam_bytes(doc, out, strict, io)?,
         "penpot" => penpot_bytes(doc, out, strict, io)?,
@@ -202,12 +206,12 @@ fn penpot_bytes(doc: &Document, out: &str, strict: bool, io: &mut Io) -> CliResu
 }
 
 /// A page as PDF: its top-level frames one page each, or (without frames) everything on one page;
-/// images at high quality.
-fn page_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> CliResult<Vec<u8>> {
+/// images at high quality; with what the PDF left out or drew more simply.
+fn page_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> CliResult<(Vec<u8>, Vec<String>)> {
     let r = if doc.top_frames(page).iter().any(|f| doc.node(*f).is_some_and(|n| n.visible)) {
-        figcraft_engine::cmd::file::frames_pdf(doc, page, print).map(|(bytes, _)| bytes)
+        figcraft_engine::cmd::file::frames_pdf(doc, page, print).map(|(bytes, _, warnings)| (bytes, warnings))
     } else {
-        figcraft_engine::cmd::file::export_bytes_with(
+        figcraft_engine::cmd::file::export_file(
             doc,
             &children(doc, page),
             &ExportSetting { format: ExportFormat::Pdf, print: *print, pdf_quality: PdfImageQuality::High, ..Default::default() },
@@ -423,7 +427,7 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     if single {
         let (bytes, warnings) = match target {
             Some(t) => bytes_of(&[t])?,
-            None if fmt == ExportFormat::Pdf => (page_pdf(&doc, page, print)?, Vec::new()),
+            None if fmt == ExportFormat::Pdf => page_pdf(&doc, page, print)?,
             None => bytes_of(&children(&doc, page))?,
         };
         notes(out, warnings, t.strict, io)?;
