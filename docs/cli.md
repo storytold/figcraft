@@ -341,7 +341,7 @@ figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --librar
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
+### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict] [--summary]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
 
@@ -368,11 +368,46 @@ created ([Step references](mcp.md#step-references) has the rules):
 ```
 
 The result lines are printed once the script is through, so none of them reports work a later step
-took back. Then each character the document's text draws in another font than its installed family
-and style is a `warning:` line on stderr, as `info` describes it (none when the script closed the
-last document). `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
+took back. Each character the document's text draws in another font than its installed family
+and style is a `warning:` line at the end of stderr, after the steps' warnings, as `info` describes
+it (none when the script closed the last document). `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
 result that would leave out or change content, as for `export`: the result lines are printed, the
 file is not written, and the command exits 1.
+
+`--summary` prints one line at the end instead of a line per step: the steps run, the layers on each
+page, the ids of the steps named with `as` (`named`; a `command.batch` step's named children are in
+`namedInBatches` under the batch's path: `"3"` for the batch at step 3, `"3/0"` for the batch that is
+its child 0), the fonts the open documents (and the ones the script closed or saved in a batch that
+failed) use that aren't installed
+(with how many layers use each and what they draw in meanwhile), and each warning once with how many
+times it came and the first step that gave it, then a warning for each missing font text layers use
+that no step warned about (`firstStep` null), then each character warning above (`firstStep` null).
+Steps whose result is more than an id and warnings
+(such as `node.find` or `design.audit`; the layers `node.create` made under one count only as ids),
+and steps that only read and return an id (`node.get` with `fields: []`),
+still print their line before it; a `command.batch` step's
+line keeps only such children and the ones that failed, each with its `step` (a batch inside it the
+same way):
+
+```text
+{"summary":{"missingFonts":[{"family":"Brand Sans","layers":40,"shownIn":["Inter"]}],"named":{"card":2},"namedInBatches":{"5":{"title":904}},"pages":[{"layers":900,"name":"Page 1"}],"steps":900,"warnings":[{"count":40,"firstStep":3,"warning":"Brand Sans isn't installed: …"}]}}
+```
+
+In either form, the steps' warnings (those inside a step's result too, such as the children a
+`node.create` step made, and those of the steps inside a `command.batch` step, counted on that step)
+are also written to stderr once the script is through, each once, even when saving
+`--out` then fails (after its `error:` line) or a later step (or a later step inside a batch) fails
+and rolls the script back: `warning: <text> (3 times, first in step 3)`. Warnings group by their
+exact text, except a missing font's: those are one per family, in any capitalization and whatever
+style the layers asked for (the first one's text is shown). A missing font's warning adds how
+many layers use the font and what they draw in: `warning: Brand Sans isn't installed: … (step 3; 40
+layers draw in Inter)`. A Penpot file's import warning, which lists the families it lacks, adds the
+same for each of them (`; Brand Sans: 40 layers draw in Inter` when it lists more than one), and a
+later step's warning about one of those families counts as that warning again (`2 times, first in
+step 0`). A
+missing font that text layers use but no step warned about (`text.style`
+sets one without a warning) follows them: `warning: Brand Sans isn't installed: … (40 layers draw in
+Inter)`.
 
 To keep going past a failed command, make a step a `command.batch` with `"onError": "continue"`
 ([MCP server](mcp.md) has the rules). If a later top-level step fails, FigCraft rolls back that
