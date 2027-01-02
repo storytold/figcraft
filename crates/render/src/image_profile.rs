@@ -95,7 +95,7 @@ fn working(p: ColorProfile) -> moxcms::ColorProfile {
 
 /// An ICC profile's colour space; RGB and grey display/input profiles only.
 fn from_icc(icc: &[u8]) -> Source {
-    if icc.len() > MAX_ICC_BYTES {
+    if icc.len() > MAX_ICC_BYTES || !tag_table_is_sane(icc) {
         return Source::default();
     }
     let options = ParsingOptions { max_profile_size: MAX_ICC_BYTES + 1, ..Default::default() };
@@ -103,6 +103,36 @@ fn from_icc(icc: &[u8]) -> Source {
         Ok(p) => managed(name(&p), p),
         Err(_) => Source::default(),
     }
+}
+
+/// Most tags an ICC profile's tag table may list (real profiles hold a few dozen).
+const MAX_ICC_TAGS: usize = 1024;
+
+/// Check the declared tag ranges and the total number of bytes before parsing the profile.
+/// Three color channels can share one curve.
+pub(crate) fn tag_table_is_sane(icc: &[u8]) -> bool {
+    let Some(count) = icc.get(128..132).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) else { return false };
+    let Ok(count) = usize::try_from(count) else { return false };
+    if count > MAX_ICC_TAGS {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    for i in 0..count {
+        let at = 132 + i * 12;
+        let Some(entry) = icc.get(at..at + 12) else { return false };
+        let size = u64::from(u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]));
+        let offset = u64::from(u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]));
+        // Each tag needs a type signature and four reserved bytes.
+        if size < 8 || offset + size > icc.len() as u64 {
+            return false;
+        }
+        total = total.saturating_add(size);
+        if !seen.insert([entry[0], entry[1], entry[2], entry[3]]) {
+            return false;
+        }
+    }
+    total <= 4 * icc.len() as u64
 }
 
 /// `p` as a source when it converts into the working spaces (finite colorants, a supported colour
@@ -137,7 +167,10 @@ const SRGB_CHRM: [(f32, f32); 4] = [(0.3127, 0.3290), (0.64, 0.33), (0.30, 0.60)
 
 /// A PNG's `sRGB` chunk, or its `gAMA` chunk with `cHRM` primaries (sRGB's when missing or invalid).
 fn png_chunks(bytes: &[u8]) -> Source {
-    let Ok(reader) = png::Decoder::new(Cursor::new(bytes)).read_info() else { return Source::default() };
+    // Only the colour-space chunks matter here: a profile's compressed data isn't inflated.
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_ignore_iccp_chunk(true);
+    let Ok(reader) = decoder.read_info() else { return Source::default() };
     let info = reader.info();
     if info.srgb.is_some() {
         return Source::srgb();
@@ -164,4 +197,15 @@ fn png_chunks(bytes: &[u8]) -> Source {
     let curve = ToneReprCurve::Parametric(vec![1.0 / gamma]);
     (p.red_trc, p.green_trc, p.blue_trc) = (Some(curve.clone()), Some(curve.clone()), Some(curve));
     managed(format!("Gamma {:.2}", 1.0 / gamma), p)
+}
+
+#[test]
+fn an_empty_icc_entry_uses_the_srgb_fallback() {
+    let mut icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    assert!(from_icc(&icc).profile.is_some());
+    icc[140..144].fill(0);
+    assert!(!tag_table_is_sane(&icc));
+    let source = from_icc(&icc);
+    assert!(source.name.is_none());
+    assert!(source.convert_u8(1, 1, false, &[20, 30, 40, 255], ColorProfile::Srgb).is_none());
 }

@@ -6,7 +6,7 @@ use figcraft_color::{ColorProfile, ImageFilters};
 use figcraft_doc::ImageData;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 
-use crate::image_profile::{MAX_ICC_BYTES, Source};
+use crate::image_profile::{MAX_ICC_BYTES, Source, tag_table_is_sane};
 use crate::images;
 
 /// Adobe RGB (1998) colorants adapted to D50 (rXYZ, gXYZ, bXYZ) and its gamma, 563/256.
@@ -458,4 +458,24 @@ fn non_finite_f32_and_f16_thumbnails_clamp_like_full_size_decode() {
         craft_image_codecs::encode(&alpha_img, craft_image_codecs::Format::OpenExr, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let (alpha_thumb, _) = images::decode_within(&alpha_exr, ColorProfile::Srgb, 1, u64::MAX).unwrap();
     assert_eq!(alpha_thumb.data(), &[191, 191, 191, 191]);
+}
+
+/// A profile with `tags` as (signature, size) entries: a header, the count and the table.
+fn with_tags(tags: &[([u8; 4], u32)], len: usize) -> Vec<u8> {
+    let mut icc = vec![0u8; len.max(132 + tags.len() * 12)];
+    icc[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (i, (sig, size)) in tags.iter().enumerate() {
+        icc[132 + i * 12..][..4].copy_from_slice(sig);
+        icc[132 + i * 12 + 8..][..4].copy_from_slice(&size.to_be_bytes());
+    }
+    icc
+}
+
+#[test]
+fn a_tag_table_that_repeats_a_tag_or_multiplies_its_data_is_not_parsed() {
+    assert!(tag_table_is_sane(&with_tags(&[(*b"rTRC", 1000), (*b"gTRC", 1000), (*b"bTRC", 1000)], 2000)), "three curves may share one");
+    assert!(!tag_table_is_sane(&with_tags(&[(*b"rTRC", 10), (*b"rTRC", 10)], 4000)), "a signature twice");
+    let many: Vec<([u8; 4], u32)> = (0..500u32).map(|i| (i.to_be_bytes(), 3000)).collect();
+    assert!(!tag_table_is_sane(&with_tags(&many, 6200)), "500 tags over one 3 kB curve");
+    assert!(!tag_table_is_sane(&with_tags(&vec![(*b"abcd", 1); 2000], 0)), "more tags than any profile has");
 }
