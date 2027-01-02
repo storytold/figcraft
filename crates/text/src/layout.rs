@@ -2496,12 +2496,7 @@ impl TextLayout {
                     }
                 }
             }
-            // Positions past the last glyph use that same line's trailing edge (found once).
-            let mut edge = None;
-            while let Some(i) = pending.range(owner.char_start..).next().copied().filter(|i| *i < owner.char_end) {
-                pending.remove(&i);
-                at[i - from] = Some(*edge.get_or_insert_with(|| self.line_end_x(owner)));
-            }
+            self.fill_caret_gaps(owner, glyphs, &mut pending, &mut at, from);
         }
         let line_end = self.line_end_x(line);
         let next = (from..=end.max(from))
@@ -2515,6 +2510,28 @@ impl TextLayout {
             .map(|(i, _)| i);
         // At the edge: on to the next line in reading order.
         Some(next.unwrap_or(if right != line.rtl { index + 1 } else { index.saturating_sub(1) }))
+    }
+
+    /// A gap such as a hidden soft hyphen uses the next logical glyph's leading edge, or the
+    /// line's trailing edge when there is none. Visit gaps and glyph starts in order, keeping
+    /// the first glyph at each start as `caret` does, rather than scanning all glyphs per gap.
+    fn fill_caret_gaps(&self, owner: &Line, glyphs: &[Glyph], pending: &mut std::collections::BTreeSet<usize>, at: &mut [Option<f64>], from: usize) {
+        if owner.char_start >= owner.char_end || pending.range(owner.char_start..owner.char_end).next().is_none() {
+            return;
+        }
+        let mut logical: Vec<_> = glyphs.iter().filter(|g| g.char_end > g.char_start).collect();
+        logical.sort_by_key(|g| g.char_start);
+        let mut starts = logical.into_iter().peekable();
+        let mut edge = None;
+        while let Some(i) = pending.range(owner.char_start..owner.char_end).next().copied() {
+            pending.remove(&i);
+            while starts.peek().is_some_and(|g| g.char_start <= i) {
+                starts.next();
+            }
+            at[i - from] = Some(
+                starts.peek().map_or_else(|| *edge.get_or_insert_with(|| self.line_end_x(owner)), |g| if g.rtl { g.x + g.advance } else { g.x }),
+            );
+        }
     }
 
     /// Left edge of a left-to-right line's first char (its end when it has none).
