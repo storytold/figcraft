@@ -29,6 +29,8 @@ mod agents;
 #[cfg(target_os = "macos")]
 mod apple_events;
 mod args;
+#[cfg(target_os = "macos")]
+mod macos_vibrancy;
 // The build script includes the same file for the icon and version it embeds.
 #[cfg(test)]
 mod build_channel;
@@ -104,6 +106,9 @@ struct App {
     /// Native macOS menu bar (app menu with guarded Quit + Window menu for macOS tiling).
     #[cfg(target_os = "macos")]
     native_menu: Option<craft_menu::NativeMenu>,
+    /// Native tab bar vibrancy and its last applied appearance.
+    #[cfg(target_os = "macos")]
+    vibrancy: Option<macos_vibrancy::Vibrancy>,
     /// The Nightly session record this window owns: finished on the controlled exit, where macOS
     /// ends the process and `run_native` never returns.
     nightly: crate::nightly_session::Shared,
@@ -142,6 +147,11 @@ fn monitors(frame: &eframe::Frame, pixels_per_point: f32) -> (Vec<[f32; 4]>, Vec
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "macos")]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     /// Native eframe logic callback: store the first context, drain control requests, run
     /// guarded background work, poll macOS open events, handle close requests and title
     /// changes, and schedule recovery repaints on the app clock.
@@ -222,6 +232,10 @@ impl eframe::App for App {
         // about to draw.
         if let Some(events) = with_app(|fig| {
             fig.before_input_with_system_theme(ctx, raw_input.system_theme);
+            #[cfg(target_os = "macos")]
+            if let Some(vibrancy) = self.vibrancy.as_mut() {
+                vibrancy.update_appearance(fig.is_dark());
+            }
             figcraft_ui_egui::windows::take_input(fig, raw_input.viewport_id)
         }) {
             raw_input.events.extend(events);
@@ -610,7 +624,8 @@ fn main() -> eframe::Result {
         .with_app_id(window_app_id())
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([800.0, 500.0])
-        .with_drag_and_drop(true);
+        .with_drag_and_drop(true)
+        .with_transparent(cfg!(target_os = "macos"));
     // The main window opens where it was (the first frame moves it onto a screen if none shows it).
     // One kept with its screen's scale opens neither maximized nor full screen: the restore moves
     // it onto that screen first (the system may open it at another screen's scale), then it takes
@@ -716,6 +731,13 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             let native_menu = install_macos_menu(&cc.egui_ctx);
             let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("figcraft"));
+            // Enable native macOS tab bar vibrancy.
+            #[cfg(target_os = "macos")]
+            let vibrancy = macos_vibrancy::install(cc);
+            #[cfg(target_os = "macos")]
+            cc.egui_ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::unique(figcraft_ui_egui::MACOS_VIBRANCY_ID), vibrancy.is_some());
+            });
             Ok(Box::new(App {
                 queue,
                 control,
@@ -735,6 +757,8 @@ fn main() -> eframe::Result {
                 apple_events: apple_events.connect(&cc.egui_ctx),
                 #[cfg(target_os = "macos")]
                 native_menu,
+                #[cfg(target_os = "macos")]
+                vibrancy,
             }))
         }),
     );

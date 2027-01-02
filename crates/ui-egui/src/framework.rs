@@ -161,6 +161,11 @@ impl FigApp {
         embed::before_input(ctx, |output| self.frame_input(ctx, system_theme, output));
     }
 
+    /// Returns whether the resolved interface appearance is dark.
+    pub fn is_dark(&self) -> bool {
+        self.ui.dark
+    }
+
     /// The root values of this frame. FigCraft registers no commands with the runtime and lets it toggle no chrome, so
     /// the output carries nothing it acts on. The interface scale is the main window's plan
     /// ([`crate::ui_scale::plan`], recorded by its last pass): the runtime is the one writer of egui's zoom factor. A
