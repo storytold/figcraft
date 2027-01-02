@@ -195,7 +195,12 @@ fn tools() -> Vec<Value> {
             "Run several commands in order as ONE undo step (engine `command.batch`). By default (onError: \"abort\"), if any command fails, everything is rolled back and the error names the failing step; success returns an array of the results in order. With onError: \"continue\", a failed step is rolled back on its own, the later steps still run, the call is not an error, and the array instead holds one {step, command, ok, result} or {step, command, ok, error} object per step; a reference to a failed step fails that step too. A later step can use what an earlier step returned: name a step with \"as\": \"card\", then anywhere in a later step's params {\"$ref\": \"card\"} stands for the `id` in its result ({\"$step\": n} does the same by zero-based position). Add \"field\" for another part of the result: a key or a slash path, e.g. {\"$ref\": \"copy\", \"field\": \"ids/0\"} for the first id edit.duplicate returned (with \"map\": true it also returns `map`, each original id → its copy, so \"field\": \"map/3\" is the copy of layer 3). Any object with a `$ref` or `$step` key is a reference. Example: [{\"command\":\"node.create\",\"as\":\"card\",\"params\":{\"type\":\"frame\"}}, {\"command\":\"node.create\",\"params\":{\"type\":\"text\",\"text\":\"Hi\",\"parent\":{\"$ref\":\"card\"}}}] builds a frame and a text inside it in one call.",
             obj(
                 json!({
-                    "commands": {"type": "array", "minItems": 1, "description": "Steps to run", "items": obj(json!({"command": string("Command id"), "params": {"type": "object"}, "as": string("Name for this step, unique in the batch; later steps use its result with {\"$ref\": name}")}), &["command"])},
+                    "commands": {"type": "array", "minItems": 1, "description": "Steps to run", "items": obj(json!({
+                        "command": string("Command id"),
+                        "params": {"type": "object"},
+                        "each": {"type": "array", "minItems": 1, "items": {"type":"object"}, "description": "Repeat this command once per row. Row keys replace top-level params. Each row has its own result and zero-based step number in the expanded batch. Cannot use as on a repeated command."},
+                        "as": string("Name for this step, unique in the batch; later steps use its result with {\"$ref\": name}")
+                    }), &["command"])},
                     "label": string("Undo history label (default \"Batch\")"),
                     "onError": {"type": "string", "enum": ["abort", "continue"], "description": "abort (default) rolls back the whole batch on the first failure; continue rolls back only the failed step, runs the rest and returns one {step, command, ok, result|error} object per step"},
                 }),
@@ -927,21 +932,46 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Stri
     if cmds.is_empty() {
         return Err("`commands` is empty".into());
     }
+    // Limit both the number of repeated steps and the shared data copied into them.
+    // Charge all groups against one budget before cloning their defaults per row.
+    let mut rows_left = 4096usize;
+    let mut bytes_left = 1usize << 20;
     let mut steps = Vec::with_capacity(cmds.len());
     for (i, c) in cmds.iter().enumerate() {
         let Some(cmd) = c.get("command").and_then(Value::as_str) else { return Err(format!("step {i}: `command` must be a string")) };
         let params = match c.get("params") {
-            None | Some(Value::Null) => json!({}),
-            Some(v @ Value::Object(_)) => v.clone(),
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(v)) => v.clone(),
             Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
         };
-        let mut params = params;
-        friendly_params(&mut params);
-        let mut step = json!({"command": cmd, "params": params});
-        if let (Some(name), Some(o)) = (c.get("as"), step.as_object_mut()) {
-            o.insert("as".into(), name.clone());
+        let mut push = |fields| {
+            let mut params = Value::Object(fields);
+            friendly_params(&mut params);
+            let mut step = json!({"command": cmd, "params": params});
+            if let Some(name) = c.get("as") {
+                step["as"] = name.clone();
+            }
+            steps.push(step);
+        };
+        let Some(each) = c.get("each") else {
+            push(params);
+            continue;
+        };
+        if c.get("as").is_some() {
+            return Err(format!("step {i}: use `$step` to reference individual rows of `each` instead of naming the group with `as`"));
         }
-        steps.push(step);
+        let rows = each.as_array().filter(|rows| !rows.is_empty()).ok_or_else(|| format!("step {i}: `each` must be a non-empty array of objects"))?;
+        rows_left = rows_left.checked_sub(rows.len()).ok_or_else(|| format!("step {i}: more than 4096 rows across `each` groups"))?;
+        let shared = serde_json::to_vec(&(cmd, &params)).map_err(|e| e.to_string())?.len();
+        bytes_left = bytes_left
+            .checked_sub(shared.saturating_mul(rows.len()))
+            .ok_or_else(|| format!("step {i}: repeated commands and shared params exceed 1 MiB"))?;
+        for (row, item) in rows.iter().enumerate() {
+            let item = item.as_object().ok_or_else(|| format!("step {i}: each[{row}] must be an object"))?;
+            let mut merged = params.clone();
+            merged.extend(item.clone());
+            push(merged);
+        }
     }
     let label = s_arg(a, "label")?.unwrap_or("Batch");
     let mut params = json!({"label": label, "commands": steps});
