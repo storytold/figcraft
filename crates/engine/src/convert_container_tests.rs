@@ -30,6 +30,37 @@ fn kind(s: &Session, n: NodeId) -> NodeKind {
 }
 
 #[test]
+fn adding_auto_layout_wraps_instances_without_changing_their_contents() {
+    let mut s = Session::new();
+    let f = id(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 90, "height": 20})));
+    // A different paint and spatial order would make in-place layout reorder these children.
+    rect(&mut s, f, 50.0, 0.0);
+    rect(&mut s, f, 0.0, 0.0);
+    let main = id(ex(&mut s, "component.create", json!({"ids": [f]})));
+    let parent = id(ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 200, "height": 100})));
+    let [a, b] = [0, 110].map(|x| id(ex(&mut s, "instance.create", json!({"component": main, "parent": parent, "x": x, "y": 10}))));
+    let contents = |s: &Session| [a, b].map(|i| s.doc().unwrap().node(i).unwrap().children.clone());
+    let before = contents(&s);
+    for ids in [vec![a, b], vec![a]] {
+        ex(&mut s, "select.set", json!({"ids": ids}));
+        ex(&mut s, "layout.add", json!({}));
+        let [wrapper] = s.selection()[..] else { panic!("expected one selected frame") };
+        let doc = s.doc().unwrap();
+        let frame = doc.node(wrapper).unwrap();
+        assert_eq!(frame.parent, Some(parent));
+        assert!(matches!(frame.kind, NodeKind::Frame) && frame.layout.is_some());
+        assert_eq!(frame.children, ids);
+        for &i in &ids {
+            assert!(matches!(kind(&s, i), NodeKind::Instance { component, .. } if component == main));
+            assert!(doc.node(i).unwrap().layout.is_none());
+        }
+        assert_eq!(contents(&s), before);
+        s.undo().unwrap();
+        assert_eq!(s.doc().unwrap().node(parent).unwrap().children, [a, b]);
+    }
+}
+
+#[test]
 fn adding_auto_layout_converts_a_single_group_and_arranges_its_children_directly() {
     let mut s = Session::new();
     let page = s.page().unwrap();
