@@ -50,7 +50,7 @@ pub fn design_documents(b: &mut (impl Backend + ?Sized)) -> Result<Vec<DesignDoc
         let page_name = page.get("name").and_then(Value::as_str).unwrap_or_default();
         let mut stack: Vec<Value> = children(page).collect();
         while let Some(n) = stack.pop() {
-            let id = n.get("id").and_then(figcraft_engine::params::id_of);
+            let id = n.get("id").and_then(figcraft_params::id_of);
             match (id, n.get("markdown").and_then(Value::as_str)) {
                 // A document holds only the layers made from its source: nothing further down.
                 (Some(id), Some(md)) => out.push(DesignDocument {
@@ -98,7 +98,7 @@ pub fn templates() -> Value {
 
 /// One layer by the id at the end of `uri`, through `node.get` with `extra` parameters.
 fn layer(b: &mut dyn Backend, uri: &str, id: &str, extra: Value) -> Result<Value, ReadError> {
-    let Some(id) = figcraft_engine::params::id_of(&Value::String(id.to_string())) else { return Err(ReadError::NotFound(uri.into())) };
+    let Some(id) = figcraft_params::id_of(&Value::String(id.to_string())) else { return Err(ReadError::NotFound(uri.into())) };
     let mut params = extra;
     params["id"] = json!(id.0);
     match b.call("node.get", params) {
