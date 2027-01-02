@@ -115,7 +115,7 @@ fn bands_and_one_piece_draw_the_same_wide_shadow() {
         let whole = render_view_single(&c.doc, c.page, &v, &white()).unwrap();
         let mut bands = Pixmap::new(v.width, v.height).unwrap();
         for y0 in (0..v.height).step_by(75) {
-            let part = render_band(&c.doc, c.page, &v, &white(), y0, 75, 0).unwrap();
+            let part = render_band(&c.doc, c.page, &v, &white(), (y0, 75), 0, None).unwrap();
             crate::put_band(&mut bands, y0, &part);
         }
         assert_eq!(furthest(&v, &bands, &whole), 0, "at {scale}");

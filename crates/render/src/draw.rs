@@ -63,14 +63,43 @@ pub struct Ctx<'a, 'd> {
 /// same layers, and in a large document a lookup is a good part of a layer's cost.
 #[derive(Default)]
 pub struct Bounds<'a> {
-    paint: std::cell::RefCell<IdMap<BoundsKey, (Rect, usize)>>,
+    paint: std::cell::RefCell<IdMap<BoundsKey, (Rect, crate::kept::Holds)>>,
     pub(crate) splat: std::cell::RefCell<IdMap<NodeId, (bool, usize)>>,
     nodes: std::cell::RefCell<IdMap<NodeId, Option<&'a Node>>>,
     /// Each parent's children's box sides ([`snapped_box`]).
     edges: std::cell::RefCell<IdMap<NodeId, Edges>>,
+    /// What earlier renders of the page found, and what this one adds to it.
+    kept: Option<&'a crate::kept::Kept>,
+    learned: std::cell::RefCell<crate::kept::Learned>,
 }
 
 impl<'a> Bounds<'a> {
+    /// Bounds for one band of a render that goes on from `kept`.
+    pub(crate) fn going_on(kept: Option<&'a crate::kept::Kept>) -> Self {
+        Self { kept, ..Self::default() }
+    }
+
+    /// Leave what this band worked out to the renders after it.
+    pub(crate) fn finish(self) {
+        if let Some(k) = self.kept {
+            k.learn(self.learned.into_inner());
+        }
+    }
+
+    /// Where the glyphs of text `id` lie, when it was laid out for its bounds before.
+    fn known_ink(&self, id: NodeId) -> Option<Option<Rect>> {
+        self.kept.and_then(|k| k.ink(id)).or_else(|| self.learned.borrow().ink.get(&id).copied())
+    }
+
+    /// [`text_ink`] of `n`, laid out for it once.
+    fn ink(&self, n: &Node) -> Option<Rect> {
+        self.known_ink(n.id).unwrap_or_else(|| {
+            let ink = text_ink(n);
+            self.learned.borrow_mut().ink.insert(n.id, ink);
+            ink
+        })
+    }
+
     /// Node `id` of `doc`, looked up once for the render.
     pub(crate) fn node(&self, doc: &'a Document, id: NodeId) -> Option<&'a Node> {
         if let Some(n) = self.nodes.borrow().get(&id) {
@@ -86,7 +115,7 @@ impl<'a> Bounds<'a> {
 /// them), and SipHash took a good part of a render. A file can choose its ids, so each map is
 /// seeded at random and the hash mixes its high bits down (ids differing only up high would
 /// otherwise share a bucket).
-type IdMap<K, V> = HashMap<K, V, IdState>;
+pub(crate) type IdMap<K, V> = HashMap<K, V, IdState>;
 
 /// Builds [`IdHash`]es from a per-map random seed.
 #[derive(Clone)]
@@ -759,6 +788,12 @@ fn text_box_bounds(n: &Node) -> Rect {
     n.local_rect().inflate(n.height.max(10.0), n.height.max(10.0) * 0.5)
 }
 
+/// Where the glyphs of text `n` lie in its own space.
+pub(crate) fn text_ink(n: &Node) -> Option<Rect> {
+    let (l, dy) = figcraft_text::layout_node(n)?;
+    Some(l.ink_bounds()? + figcraft_geom::kurbo::Vec2::new(0.0, dy))
+}
+
 /// Local bounds a node paints into (its box grown by stroke/effect reach, plus unclipped children).
 /// Text that overflows its box counts where its glyphs are, so it isn't culled while visible;
 /// text greeked at `greek_scale` (see [`lod::greeked`]) paints only inside [`text_box_bounds`].
@@ -798,10 +833,10 @@ fn local_reach(to_page: Affine, reach: f64) -> (f64, f64) {
 /// and grown by it they stay finite.
 const MAX_LOCAL_REACH: f64 = 1e150;
 
-/// [`local_paint_bounds`], kept in and read from `memo` when there is one. Also returns how many
-/// levels the walk went down, or `None` when the nesting cap cut it short: such bounds depend on
-/// the depth they were asked at and aren't kept, and kept bounds are read only where their levels
-/// still fit under the cap. They are kept by node, and by the linear part of `to_page` where that
+/// [`local_paint_bounds`], kept in and read from `memo` when there is one. Also returns where they
+/// hold (how many levels the walk went down among it), or `None` when the nesting cap cut it short:
+/// such bounds depend on the depth they were asked at and aren't kept, and kept bounds are read only
+/// where their levels still fit under the cap. They are kept by node, and by the linear part of `to_page` where that
 /// stretches unevenly: a repeat can draw a node turned under several such maps (an even one
 /// reaches as far in the layer whichever way it turns).
 pub(crate) fn bounds_within<'a>(
@@ -811,7 +846,8 @@ pub(crate) fn bounds_within<'a>(
     depth: usize,
     greek_scale: Option<f64>,
     memo: Option<&Bounds<'a>>,
-) -> (Rect, Option<usize>) {
+) -> (Rect, Option<crate::kept::Holds>) {
+    let texts = memo;
     // A layer without children is quicker to work out again than to look up.
     let memo = memo.filter(|_| !n.children.is_empty());
     let linear = (!keeps_shape(to_page)).then(|| {
@@ -819,10 +855,22 @@ pub(crate) fn bounds_within<'a>(
         [a, b, c, d].map(f64::to_bits)
     });
     let key = (n.id, greek_scale.map(f64::to_bits), linear);
-    if let Some((r, levels)) = memo.and_then(|m| m.paint.borrow().get(&key).copied())
-        && depth + levels <= MAX_BOUNDS_DEPTH
+    let fits = |holds: &crate::kept::Holds| depth + usize::from(holds.levels) <= MAX_BOUNDS_DEPTH;
+    if let Some((r, holds)) = memo.and_then(|m| m.paint.borrow().get(&key).copied())
+        && fits(&holds)
     {
-        return (r, Some(levels));
+        return (r, Some(holds));
+    }
+    if let Some(m) = memo
+        && let Some((r, holds)) = m.kept.and_then(|k| k.paint(n.id, to_page, greek_scale))
+        && fits(&holds)
+    {
+        // Asked for again, its map can come out a hair off (a walk and a draw multiply it up
+        // differently), and this render goes by the first.
+        if holds.effects {
+            m.paint.borrow_mut().insert(key, (r, holds));
+        }
+        return (r, Some(holds));
     }
     // Effects in page units, but a filled outline's spread in local units: as far as either goes.
     let (fx, fy) = n.outline_spreads().fold(local_reach(to_page, n.effect_paint_reach()), |(x, y), (spread, page)| {
@@ -832,11 +880,11 @@ pub(crate) fn bounds_within<'a>(
     let outline = n.outline_reach();
     let grow = |r: Rect| r.inflate(outline + fx, outline + fy);
     let mut r = grow(n.local_rect());
-    let mut levels = Some(0);
+    let mut holds = Some(crate::kept::Holds { effects: !n.effects.is_empty(), ..crate::kept::Holds::ALWAYS });
     let clips = n.clip && n.kind.is_frame_like();
     if (!clips || n.kind.bounds_follow_children()) && !n.hides_contents() {
         if depth < MAX_BOUNDS_DEPTH {
-            let mut below = Some(0);
+            let mut below = holds;
             let mut kids: Option<Rect> = None;
             // Effects reach as far on the page whichever way a copy turns, unless the page map
             // stretches unevenly: then each turned copy is measured where it is drawn (and not
@@ -848,15 +896,15 @@ pub(crate) fn bounds_within<'a>(
                 }
                 if turned {
                     figcraft_doc::each_repeat(doc, n, |t| {
-                        let (cb, c_levels) = bounds_within(doc, c, to_page * t * c.transform, depth + 1, greek_scale, None);
-                        below = below.zip(c_levels).map(|(b, l)| b.max(l));
+                        let (cb, c_holds) = bounds_within(doc, c, to_page * t * c.transform, depth + 1, greek_scale, None);
+                        below = below.zip(c_holds).map(|(b, c)| b.and(c));
                         let cb = figcraft_geom::transform_rect_bbox(t * c.transform, cb);
                         kids = Some(kids.map_or(cb, |k| k.union(cb)));
                     });
                     continue;
                 }
-                let (cb, c_levels) = bounds_within(doc, c, to_page * c.transform, depth + 1, greek_scale, memo);
-                below = below.zip(c_levels).map(|(b, l)| b.max(l));
+                let (cb, c_holds) = bounds_within(doc, c, to_page * c.transform, depth + 1, greek_scale, memo);
+                below = below.zip(c_holds).map(|(b, c)| b.and(c));
                 // Where each copy of a repeated group draws the child.
                 figcraft_doc::each_repeat(doc, n, |t| {
                     let cb = figcraft_geom::transform_rect_bbox(t * c.transform, cb);
@@ -868,25 +916,90 @@ pub(crate) fn bounds_within<'a>(
                 let (ex, ey) = local_reach(to_page, n.effects_reach());
                 r = r.union(if ex > 0.0 || ey > 0.0 { k.inflate(ex, ey) } else { k });
             }
-            levels = below.map(|b| b + 1);
+            holds = below.map(|b| crate::kept::Holds { levels: b.levels.saturating_add(1), ..b });
         } else if !n.children.is_empty() {
-            levels = None;
+            holds = None;
         }
     }
     // Text can overflow its box.
-    if let NodeKind::Text(_) = n.kind {
+    if let NodeKind::Text(t) = &n.kind {
         r = r.union(grow(text_box_bounds(n)));
-        if !greek_scale.is_some_and(|s| lod::greeked(n, s))
-            && let Some((l, dy)) = figcraft_text::layout_node(n)
-            && let Some(ink) = l.ink_bounds()
-        {
-            r = r.union(ink + figcraft_geom::kurbo::Vec2::new(0.0, dy));
+        let past_box = |ink: Option<Rect>| ink.map(|i| r.union(i)).filter(|all| *all != r);
+        // Asked for by itself, its bounds aren't kept: where they hold is of no use.
+        let within = depth > 0 || memo.is_some();
+        let mut here = crate::kept::Holds::ALWAYS;
+        let size = greek_scale.map(|s| (lod::max_font_size(t), s));
+        // As `lod::greeked` tells.
+        if let Some((size, _)) = size.filter(|(size, s)| size * s < lod::GREEK_PX) {
+            // Laid out, it would count the same if its glyphs are known to stay in.
+            if within && texts.and_then(|m| m.known_ink(n.id)).is_none_or(|ink| past_box(ink).is_some()) {
+                here.greeked = size;
+            }
+        } else if let Some(all) = past_box(texts.map_or_else(|| text_ink(n), |m| m.ink(n))) {
+            if within {
+                here.laid_out = size.map_or_else(|| lod::max_font_size(t), |(size, _)| size);
+            }
+            r = all;
+        }
+        holds = holds.map(|h| h.and(here));
+    }
+    if let (Some(m), Some(h)) = (memo, holds) {
+        m.paint.borrow_mut().insert(key, (r, h));
+        if m.kept.is_some() && !(h.effects && in_a_ring(doc, n, m)) {
+            m.learned.borrow_mut().paint(n.id, to_page, r, h);
         }
     }
-    if let (Some(m), Some(l)) = (memo, levels) {
-        m.paint.borrow_mut().insert(key, (r, l));
+    (r, holds)
+}
+
+/// Whether `n` is a group repeated around a circle.
+pub(crate) fn is_ring(n: &Node) -> bool {
+    n.repeat_shown().is_some_and(|r| r.kind == figcraft_doc::RepeatKind::Radial)
+}
+
+/// Whether `n` is a ring ([`is_ring`]) or in one. An effect reaches otherwise in each
+/// copy, and all of them go by the bounds the walk down from the ring finds first: read from an
+/// earlier render, those of a layer around others would leave these to the first copy drawn.
+fn in_a_ring<'a>(doc: &'a Document, n: &Node, bounds: &Bounds<'a>) -> bool {
+    let mut at = Some(n);
+    // As deep as layers are drawn, and their bounds walked down from there.
+    for _ in 0..=crate::MAX_EXPORT_DEPTH + MAX_BOUNDS_DEPTH {
+        let Some(n) = at else { return false };
+        if is_ring(n) {
+            return true;
+        }
+        at = n.parent.and_then(|p| bounds.node(doc, p));
     }
-    (r, levels)
+    true
+}
+
+/// Work out the paint bounds of `layers` of a page (see `Sensitive::measured`) that `kept` doesn't
+/// have for a render of `view`: every band asks for all of them first, and would each walk down
+/// the same layers. Those of a childless layer take less than finding it, and aren't kept.
+pub(crate) fn keep_page_bounds(
+    doc: &Document,
+    layers: &[(NodeId, Option<OnceLock<f64>>)],
+    view: &crate::View,
+    opts: &crate::Options,
+    kept: &crate::kept::Kept,
+) {
+    let bounds = Bounds::going_on(Some(kept));
+    // As `render_one` decides it.
+    let greek = (opts.lod && !opts.outline_mode && view.scale <= lod::MAX_SCALE).then_some(view.scale);
+    let size_of = |id| if let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind) { lod::max_font_size(t) } else { 0.0 };
+    for (id, size) in layers {
+        // A text greeked here isn't laid out, and one laid out before needn't be again.
+        if let Some(size) = size
+            && (greek.is_some_and(|s| *size.get_or_init(|| size_of(*id)) * s < lod::GREEK_PX) || kept.ink(*id).is_some())
+        {
+            continue;
+        }
+        if let Some(n) = doc.node(*id) {
+            let to_page = Affine::scale(1.0 / view.scale) * (view.transform() * n.transform);
+            bounds_within(doc, n, to_page, 0, greek, Some(&bounds));
+        }
+    }
+    bounds.finish();
 }
 
 /// The most one effect counts for in [`effect_margin`] (document units): far past any view, and
@@ -1801,9 +1914,9 @@ fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf:
     }
     let reach = |id: &NodeId| {
         let n = ctx.bounds.node(ctx.doc, *id)?;
-        let (local, levels) = bounds_within(ctx.doc, n, to_page(ctx, xf * n.transform), 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds));
+        let (local, holds) = bounds_within(ctx.doc, n, to_page(ctx, xf * n.transform), 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds));
         // Bounds the nesting cap cut short could miss a layer: anywhere then.
-        if levels.is_none() {
+        if holds.is_none() {
             return Some(whole);
         }
         // A pixel more for antialiasing.

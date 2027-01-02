@@ -6,12 +6,13 @@
 //! for (another zoom, page or set of options, new fonts, a page-level edit, a large change) is a
 //! full render, the same as [`render_view`](crate::render_view).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind};
 use figcraft_geom::Rect;
 use tiny_skia::Pixmap;
 
+use crate::kept::{Changed, Kept};
 use crate::{Options, View, draw};
 
 /// What a render had to do.
@@ -32,8 +33,6 @@ pub enum Work {
 const MAX_RECTS: usize = 8;
 /// A change covering more than this share of the view renders it whole.
 const MAX_PARTIAL_SHARE: f64 = 0.6;
-/// More changed layers than this render the view whole.
-const MAX_CHANGED: usize = 4096;
 /// Effect margins beyond this many device pixels render the view whole.
 const MAX_MARGIN_PX: f64 = 1024.0;
 
@@ -68,6 +67,10 @@ struct Sensitive {
     backdrop_blur: f64,
     /// Pattern fill sources: an edit inside one shows wherever the pattern does.
     pattern_sources: Vec<NodeId>,
+    /// The page's visible layers whose bounds take a walk or a layout, which a full render works
+    /// out before its bands: those with children, and texts, whose largest font size is read once
+    /// it is needed (most edits redraw a part of the view, which doesn't need it).
+    measured: Vec<(NodeId, Option<OnceLock<f64>>)>,
 }
 
 /// The pattern source `p` draws, when it is a pattern.
@@ -114,6 +117,7 @@ fn page_walk(doc: &Document, page: NodeId) -> Option<Sensitive> {
     let mut noisy: Vec<(NodeId, Rect)> = Vec::new();
     let mut backdrop_blur = 0.0f64;
     let mut pattern_sources = Vec::new();
+    let mut measured = Vec::new();
     let mut sources = std::collections::BTreeSet::new();
     // Layers walked as part of a source: sources inside sources are walked once.
     let mut in_sources = std::collections::BTreeSet::new();
@@ -130,6 +134,15 @@ fn page_walk(doc: &Document, page: NodeId) -> Option<Sensitive> {
             continue;
         }
         let Some(n) = doc.node(id) else { continue };
+        if on_page && n.visible && n.parent == Some(page) {
+            match &n.kind {
+                // A ring's aren't always kept: the bands would walk down it again.
+                _ if draw::is_ring(n) => {}
+                _ if !n.children.is_empty() => measured.push((id, None)),
+                NodeKind::Text(_) => measured.push((id, Some(OnceLock::new()))),
+                _ => {}
+            }
+        }
         if on_page
             && grainy(n)
             && let Some(r) = draw::paint_bounds(doc, id)
@@ -150,7 +163,7 @@ fn page_walk(doc: &Document, page: NodeId) -> Option<Sensitive> {
     }
     // In id order, as a pass over the file finds them.
     noisy.sort_by_key(|(id, _)| *id);
-    Some(Sensitive { areas: noisy.into_iter().map(|(_, r)| r).collect(), backdrop_blur, pattern_sources })
+    Some(Sensitive { areas: noisy.into_iter().map(|(_, r)| r).collect(), backdrop_blur, pattern_sources, measured })
 }
 
 /// [`sensitive`] for every layer of the file, whatever page it is on.
@@ -159,6 +172,7 @@ fn whole_file(doc: &Document) -> Sensitive {
         areas: doc.nodes().filter(|n| grainy(n)).filter_map(|n| draw::paint_bounds(doc, n.id)).collect(),
         backdrop_blur: crate::max_backdrop_blur(doc),
         pattern_sources: doc.nodes().flat_map(pattern_sources_of).collect(),
+        measured: Vec::new(),
     }
 }
 
@@ -244,6 +258,7 @@ pub struct Steps {
     next: u32,
     band_h: u32,
     overlap: u32,
+    kept: Arc<Kept>,
 }
 
 impl Steps {
@@ -253,7 +268,7 @@ impl Steps {
             return true;
         }
         let y0 = self.next;
-        if let Some(part) = crate::render_band(&self.doc, self.page, &self.view, &self.opts, y0, self.band_h, self.overlap) {
+        if let Some(part) = crate::render_band(&self.doc, self.page, &self.view, &self.opts, (y0, self.band_h), self.overlap, Some(&self.kept)) {
             crate::put_band(&mut self.pix, y0, &part);
         }
         self.next = y0.saturating_add(self.band_h);
@@ -282,6 +297,9 @@ pub struct Retained {
     last: Option<Frame>,
     /// See [`Self::patched`].
     patched: Option<Vec<[u32; 4]>>,
+    /// The paint bounds found so far, for the renders to come: a zoom works them out no more than a
+    /// pan does. The bands of a [`Steps`] share it.
+    kept: Arc<Kept>,
 }
 
 impl Retained {
@@ -289,6 +307,18 @@ impl Retained {
     pub fn clear(&mut self) {
         self.last = None;
         self.patched = None;
+        self.kept = Arc::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
+    /// How many texts' font sizes were read to tell whether the bands lay them out.
+    #[cfg(test)]
+    pub(crate) fn text_sizes_read(&self) -> usize {
+        self.last.iter().flat_map(|l| &l.sensitive.measured).filter(|(_, size)| size.as_ref().is_some_and(|s| s.get().is_some())).count()
     }
 
     /// The image kept from the last render.
@@ -310,7 +340,7 @@ impl Retained {
         match self.prepare(doc, page, view, opts)? {
             Prepared::Patched(snapped, work) => Some((snapped, &self.last.as_ref()?.pix, work)),
             Prepared::Full { snapped, px, fonts, sensitive } => {
-                let pix = crate::render_view_with(doc, page, &snapped, opts, sensitive.backdrop_blur)?;
+                let pix = crate::render_view_with(doc, page, &snapped, opts, sensitive.backdrop_blur, Some(&self.kept))?;
                 let frame = self.keep(doc, page, (&snapped, px, fonts), opts, pix, sensitive);
                 Some((snapped, &frame.pix, Work::Full))
             }
@@ -330,7 +360,7 @@ impl Retained {
                 let band_h = band_h.max(1).max(overlap.unwrap_or(0).saturating_mul(2));
                 // A blur that can't be measured: one piece.
                 let Some(overlap) = overlap else {
-                    let pix = crate::render_view_with(doc, page, &snapped, opts, sensitive.backdrop_blur)?;
+                    let pix = crate::render_view_with(doc, page, &snapped, opts, sensitive.backdrop_blur, Some(&self.kept))?;
                     let frame = self.keep(doc, page, (&snapped, px, fonts), opts, pix, sensitive);
                     return Some(Begun::Done(snapped, &frame.pix, Work::Full));
                 };
@@ -350,6 +380,7 @@ impl Retained {
                     next: 0,
                     band_h,
                     overlap,
+                    kept: self.kept.clone(),
                 })))
             }
         }
@@ -373,6 +404,7 @@ impl Retained {
         };
         let fonts = figcraft_text::layout_generation();
         let last = self.last.take();
+        let changed = Kept::follow(&mut self.kept, doc, page, fonts);
         // What the previous render found on the page holds while the document, the page and the
         // fonts (text's ink bounds) stay the same: a zoom works none of it out again.
         let kept = last.as_ref().filter(|l| Arc::ptr_eq(&l.doc, doc) && l.page == page && l.fonts == fonts).map(|l| l.sensitive.clone());
@@ -399,12 +431,18 @@ impl Retained {
             && last.fonts == fonts
             // Images are decoded into the file's colour space: a new profile redraws everything.
             && last.doc.color_profile == doc.color_profile
-            && let Some((pix, pixels, areas)) = patch(last, doc, page, &snapped, px, opts, &s)
+            && let Some((pix, pixels, areas)) = patch(last, doc, page, &snapped, px, opts, (&s, &self.kept, changed))
         {
             let work = if pixels == 0 { Work::Reused } else { Work::Partial { pixels } };
             self.keep(doc, page, (&snapped, px, fonts), opts, pix, s);
             self.patched = areas;
             return Some(Prepared::Patched(snapped, work));
+        }
+        // A patch finds the bounds of the render before kept, and a layer drawn alone needs only its
+        // own.
+        if crate::in_bands(&snapped) && opts.solo.is_none() {
+            draw::keep_page_bounds(doc, &s.measured, &snapped, opts, &self.kept);
+            Kept::absorb(&mut self.kept);
         }
         Some(Prepared::Full { snapped, px, fonts, sensitive: s })
     }
@@ -421,6 +459,7 @@ impl Retained {
         sensitive: Arc<Sensitive>,
     ) -> &Frame {
         let (view, px, fonts) = at;
+        Kept::absorb(&mut self.kept);
         self.last.insert(Frame {
             doc: doc.clone(),
             page,
@@ -644,7 +683,7 @@ fn patch(
     view: &View,
     px: (i64, i64),
     opts: &Options,
-    s: &Sensitive,
+    (s, kept, changed): (&Sensitive, &Kept, Option<Changed>),
 ) -> Option<(Pixmap, u64, Option<Vec<[u32; 4]>>)> {
     let (w, h) = (i64::from(view.width), i64::from(view.height));
     let (dx, dy) = (px.0.checked_sub(last.px.0)?, px.1.checked_sub(last.px.1)?);
@@ -688,7 +727,8 @@ fn patch(
         let mut areas = Vec::new();
         // As `render_one` decides it: small layers drawn as stand-ins, shadows from pixels.
         let lod = opts.lod && !opts.outline_mode && view.scale <= crate::lod::MAX_SCALE;
-        for id in doc.changed_ids(&last.doc, MAX_CHANGED)? {
+        let changed = changed.filter(|c| Arc::ptr_eq(&c.before, &last.doc)).unwrap_or_else(|| Changed::since(&last.doc, doc));
+        for id in changed.ids? {
             // shortcut: an edited pattern source redraws the whole view; patch the patterned layers' areas when that shows up in profiles.
             if in_pattern_source(doc, s, id) || in_pattern_source(&last.doc, &last.sensitive, id) {
                 return None;
@@ -736,7 +776,7 @@ fn patch(
     let mut pix = last.pix;
     shift(&mut pix, dx, dy)?;
     for d in &damage {
-        render_into(FrameRender { doc, page, view, px, opts, backdrop: s.backdrop_blur }, d, margin, &mut pix)?;
+        render_into(FrameRender { doc, page, view, px, opts, backdrop: s.backdrop_blur, kept }, d, margin, &mut pix)?;
     }
     let area =
         |d: &Px| Some([u32::try_from(d.x0).ok()?, u32::try_from(d.y0).ok()?, u32::try_from(d.x1 - d.x0).ok()?, u32::try_from(d.y1 - d.y0).ok()?]);
@@ -802,13 +842,14 @@ struct FrameRender<'a> {
     opts: &'a Options,
     /// The largest backdrop radius on the page.
     backdrop: f64,
+    kept: &'a Kept,
 }
 
 /// Render the frame pixels `d` (with `margin` more around, discarded) into `pix`. The margin stops
 /// at the frame's edge: background blurs and glass read what is drawn under them, and a full
 /// render's backdrops end where the frame does.
 fn render_into(frame: FrameRender<'_>, d: &Px, margin: i64, pix: &mut Pixmap) -> Option<()> {
-    let FrameRender { doc, page, view, px, opts, backdrop } = frame;
+    let FrameRender { doc, page, view, px, opts, backdrop, kept } = frame;
     let s = view.scale;
     let (w, h) = (i64::from(pix.width()), i64::from(pix.height()));
     let (ox, oy) = ((d.x0 - margin).max(0), (d.y0 - margin).max(0));
@@ -816,7 +857,7 @@ fn render_into(frame: FrameRender<'_>, d: &Px, margin: i64, pix: &mut Pixmap) ->
     let (rw, rh) = (u32::try_from(ex - ox).ok()?, u32::try_from(ey - oy).ok()?);
     // The same pixel grid as the frame: origin (px + offset) / scale.
     let sub = View { origin: ((px.0 + ox) as f64 / s, (px.1 + oy) as f64 / s), scale: s, width: rw, height: rh };
-    let part = crate::render_part_with(doc, page, &sub, opts, backdrop)?;
+    let part = crate::render_part_with(doc, page, &sub, opts, backdrop, Some(kept))?;
     // The rows of `d` in `part`, straight into their place (a copy of the part and a draw of the
     // copy took longer than rendering a simple part).
     let (skip_x, skip_y) = (usize::try_from(d.x0 - ox).ok()?, usize::try_from(d.y0 - oy).ok()?);

@@ -351,6 +351,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   sixteenth of the pixels first, then refined. With no measure to go by (the first render, another
   page, a zoom after quick renders), a watchdog thread previews any such render still running
   after 12 ms (desktop only; the browser renders inline).
+- **Landed (2027-01-01):** what each layer paints into is kept from one canvas render to the next.
+  It was worked out again in every render and in each of its bands, looking up a good part of the
+  page's layers and laying out their texts, though a pan or a zoom changes none of it but which texts
+  are too small to read. An edit forgets the layers it changed and those around them. On a page of 199,134
+  layers in a 2400 × 1500 view, a zoom back to a scale seen before looks up 3,900 layers instead of
+  90,200, and a 60 px pan 1,600 instead of 86,800.
 - **Landed (2026-11-29):** an edit inside a layer whose shadows are cast from its outline redraws
   the edited layer only, and such a layer needs no layer of its own (#2734). An ancestor with a
   visible effect added its whole painted area to what an edit redraws; close up that is the view,
