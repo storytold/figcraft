@@ -341,13 +341,59 @@ fn temporary_directories_are_removed() {
 #[test]
 fn snapshot_encoding_keeps_the_existing_framing_and_checksum() {
     let state = Server::new(doc("Snapshot framing"), "", figcraft_collab::Limits::default()).state().unwrap();
-    let body = figcraft_collab::message::encode(&state).unwrap();
+    // Freeze the actual previous layout. Serializing the evolving SessionState
+    // for both sides of this comparison missed two fields appended to its tail.
+    let body = figcraft_collab::message::encode(&(
+        state.session,
+        &state.snapshot,
+        state.seq,
+        state.next_client,
+        &state.issued,
+        &state.deleted,
+        &state.removed,
+        &state.log,
+        &state.branches,
+        &state.branch_versions,
+        &state.deleted_guids,
+        &state.branch_deleted_guids,
+        &state.branch_base_deleted_guids,
+        &state.deleted_repeats,
+        &state.branch_deleted_repeats,
+    ))
+    .unwrap();
     let mut legacy = b"FCSN\x01".to_vec();
     legacy.extend_from_slice(&37u64.to_le_bytes());
     legacy.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
     legacy.extend_from_slice(&body);
     let encoded = disk::encode_snapshot(37, &state).unwrap();
     assert_eq!(encoded, legacy);
+    assert_eq!(disk::decode_snapshot(&encoded).unwrap(), (37, state));
+}
+
+#[test]
+fn snapshots_with_edge_recovery_data_identify_the_new_body_before_opening() {
+    use figcraft_collab::{Change, Limits};
+    use figcraft_doc::{Segment, SegmentStroke, VectorNetwork, Vertex};
+    let mut d = doc("Stroke recovery");
+    let mut edge = Segment::line(0, 1);
+    edge.stroke = Some(SegmentStroke { color: None, weight: Some(5.0) });
+    let net = VectorNetwork { vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(8.0, 0.0)], segments: vec![edge], regions: vec![] };
+    let page = d.first_page().unwrap();
+    let id = d.create(page, NodeKind::Vector { network: net.into() }, "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let ClientMsg::Hello(hello) = Client::hello("f", "tok", "Ada", "#FF8800") else { panic!("expected hello") };
+    let (client, _) = server.join(hello).unwrap();
+    server.receive(client, ClientMsg::Changes { base_seq: 0, batch_id: 1, changes: vec![Change::Delete { id }] });
+    let state = server.state().unwrap();
+    assert!(!state.deleted_strokes.is_empty());
+    let body = figcraft_collab::message::encode(&state).unwrap();
+    let mut expected = b"FCSN\x02".to_vec();
+    expected.extend_from_slice(&37u64.to_le_bytes());
+    expected.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+    expected.extend_from_slice(&body);
+    let encoded = disk::encode_snapshot(37, &state).unwrap();
+    assert_eq!(encoded, expected);
+    assert_eq!(disk::check_snapshot(&encoded).unwrap(), 37);
     assert_eq!(disk::decode_snapshot(&encoded).unwrap(), (37, state));
 }
 

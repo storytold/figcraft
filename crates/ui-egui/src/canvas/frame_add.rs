@@ -1,5 +1,5 @@
-//! The "+" beside a hovered frame on the page: a click adds a copy of it to its right and pushes
-//! its neighbours on that side aside; with Alt held, an empty frame of its size instead
+//! The "+" beside a hovered frame on the page: a click adds a copy of it to its right and makes
+//! room for it on that side; with Alt held, an empty frame of its size instead
 //! (`frame.addBeside`). It stays while the pointer moves from the frame over to it.
 
 use egui::{Area, Id, Order, Pos2, Rect, Sense, pos2, vec2};

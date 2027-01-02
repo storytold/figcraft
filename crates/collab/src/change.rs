@@ -375,12 +375,14 @@ pub(crate) struct Reads {
     pub node_guid: bool,
     /// [`Prop::Repeat`] ([`crate::message::REPEAT`]).
     pub repeat: bool,
+    /// Older peers can read vector JSON but drop unknown keys on the next geometry edit.
+    pub segment_strokes: bool,
 }
 
 impl Reads {
-    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, node_guid: true, repeat: true };
+    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, node_guid: true, repeat: true, segment_strokes: true };
     /// A peer that reads none of them.
-    pub(crate) const NONE: Reads = Reads { design_review: false, plugin_data: false, node_guid: false, repeat: false };
+    pub(crate) const NONE: Reads = Reads { design_review: false, plugin_data: false, node_guid: false, repeat: false, segment_strokes: false };
 
     pub(crate) fn of(client_version: &str) -> Self {
         use crate::message::{reads_design_review, reads_node_guid, reads_plugin_data, reads_repeat};
@@ -389,6 +391,7 @@ impl Reads {
             plugin_data: reads_plugin_data(client_version),
             node_guid: reads_node_guid(client_version),
             repeat: reads_repeat(client_version),
+            segment_strokes: crate::message::reads_segment_strokes(client_version),
         }
     }
 

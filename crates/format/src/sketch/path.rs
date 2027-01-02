@@ -92,7 +92,7 @@ pub(crate) fn network(cx: &mut Cx, l: &Value, w: f64, h: f64, fill_open: bool) -
             let closing = open && j == 0;
             let ta = if closing { (0.0, 0.0) } else { handles.get(i).map_or((0.0, 0.0), |h| h.0) };
             let tb = if closing { (0.0, 0.0) } else { handles.get(j).map_or((0.0, 0.0), |h| h.1) };
-            Segment { a: i, b: j, ta, tb }
+            Segment { a: i, b: j, ta, tb, stroke: None }
         })
         .collect();
     let winding = winding(l);
@@ -307,7 +307,7 @@ fn compound(cx: &mut Cx, run: &[&Value], winding: WindingRule) -> Option<VectorN
             out.vertices.push(Vertex { x: p.x, y: p.y, ..v });
         }
         for sg in net.segments {
-            out.segments.push(Segment { a: sg.a + v0, b: sg.b + v0, ta: lin(sg.ta), tb: lin(sg.tb) });
+            out.segments.push(Segment { a: sg.a + v0, b: sg.b + v0, ta: lin(sg.ta), tb: lin(sg.tb), stroke: sg.stroke });
         }
         for r in net.regions {
             loops.extend(r.loops.into_iter().map(|lp| lp.into_iter().map(|i| i + s0).collect::<Vec<_>>()));

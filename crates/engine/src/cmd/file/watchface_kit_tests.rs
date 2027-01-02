@@ -85,6 +85,20 @@ fn preflight_rejects_unknown_target_stale_source_wrong_mode_and_reused_identity_
 }
 
 #[test]
+fn preflight_rejects_duplicate_persistent_guids_with_matching_keys() {
+    let (mut source, page, active, mut aod) = fixture("FigCraft Kit Missing Font 829");
+    // Different node IDs, but the supplied keys exactly match a malformed shared GUID.
+    assert_ne!(active.text.id, aod.text.id);
+    aod.text.guid = active.text.guid;
+    Arc::make_mut(&mut source).node_mut(aod.text.id).unwrap().guid = aod.text.guid;
+    assert_eq!(source.node(aod.text.id).unwrap().guid, aod.text.guid);
+    assert!(source.validate().is_empty());
+    let before = serde_json::to_vec(source.as_ref()).unwrap();
+    assert!(matches!(build_watchface_kit_bytes(&source, &source, page, "HWHD09", &active, &aod), Err(WatchfaceKitError::Identity)));
+    assert_eq!(serde_json::to_vec(source.as_ref()).unwrap(), before);
+}
+
+#[test]
 fn preflight_rejects_bad_slots_and_missing_font_before_any_package() {
     let (source, page, mut active, aod) = fixture("FigCraft Kit Missing Font 829");
     let before = serde_json::to_vec(source.as_ref()).unwrap();

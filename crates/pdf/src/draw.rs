@@ -453,6 +453,14 @@ impl<'a> Exporter<'a> {
                     if !n.has_visible_stroke() {
                         return;
                     }
+                    if let Some(parts) = figcraft_render::draw::segment_strokes(n) {
+                        for (area, paints) in parts {
+                            for p in paints.iter() {
+                                this.fill(s, &area, FillRule::NonZero, p, PaintFrame { size: PaintSize { width: w, height: h }, transform: xf });
+                            }
+                        }
+                        return;
+                    }
                     let geom = if is_bool { outline.as_ref().map(|(p, _)| p.clone()) } else { figcraft_doc::geometry::stroke_geometry(n) };
                     if let Some(g) = geom {
                         let area = figcraft_render::draw::stroke_area(n, &g, closed);

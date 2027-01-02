@@ -1,4 +1,4 @@
-use super::watchface_setup::{PreparedWatchface, SuggestionScope, WatchfaceSetup};
+use super::watchface_setup::{PreparedWatchface, SuggestionScope, WatchfaceSetup, hint, note};
 use crate::{FigApp, i18n::tr};
 use figcraft_engine::cmd::file::watchface_kit::{WatchfaceKitArchive, build_watchface_kit_bytes};
 use figcraft_engine::file_access::{self, Roots};
@@ -255,7 +255,7 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
     let mut save = false;
     super::window(tr("Watchface resource ZIP"), ctx).open(&mut open).show(ctx, |ui| {
         super::scrolling_body(ui, |ui| {
-            ui.set_width(440.);
+            ui.set_width(super::body_width(ctx, 440.0));
             match &mut state.phase {
                 Phase::Setup(setup) => {
                     if let Ok(ds) = app.session.ds() {
@@ -264,7 +264,7 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
                             Ok(Some(prepared)) => Some(prepared),
                             Ok(None) => return,
                             Err(e) => {
-                                ui.label(e.message());
+                                note(ui, e.message());
                                 None
                             }
                         };
@@ -274,25 +274,26 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
                     }
                 }
                 Phase::Running { .. } => {
-                    ui.label(tr("Rendering both modes for all 1440 clock minutes. This may take several minutes."));
-                    ui.spinner();
-                    ui.label(tr("Closing this dialog abandons the result; rendering may continue until it completes."));
+                    let message = tr("Rendering both modes for all 1440 clock minutes. This may take several minutes.");
+                    note(ui, message);
+                    crate::a11y::progress(&ui.spinner(), message);
+                    note(ui, tr("Closing this dialog abandons the result; rendering may continue until it completes."));
                 }
                 Phase::Ready { archive, .. } => {
-                    ui.label(tr("Both modes rendered. The verified reference resources are ready to save as a ZIP, not an HWT."));
-                    ui.label(format!("{} bytes", archive.bytes.len()));
+                    note(ui, tr("Both modes rendered. The verified reference resources are ready to save as a ZIP, not an HWT."));
+                    note(ui, format!("{} bytes", archive.bytes.len()));
                     if app.pending_dialog.is_some() {
-                        ui.weak(tr("Finish the other native dialog before saving."));
+                        hint(ui, tr("Finish the other native dialog before saving."));
                     }
                     save = ui
                         .add_enabled(!file_access::automated() && app.pending_dialog.is_none(), egui::Button::new(tr("Save resource ZIP")))
                         .clicked();
                 }
                 Phase::Picking { .. } => {
-                    ui.label(tr("Choose a new ZIP filename in the native save dialog."));
+                    note(ui, tr("Choose a new ZIP filename in the native save dialog."));
                 }
                 Phase::Failed(e) => {
-                    ui.label(format!("{}: {e}", tr("Watchface export could not complete")));
+                    crate::controls::error_notice(ui, &format!("{}: {e}", tr("Watchface export could not complete")));
                 }
                 Phase::Abandoned { .. } => {}
             }

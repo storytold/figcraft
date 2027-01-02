@@ -221,10 +221,10 @@ fn click_button(u: &mut Ui, at: Pos2, button: egui::PointerButton) {
     }
 }
 
-/// Click the picker's Image tab: the sixth of its 30 wide cells, under the title.
+/// Click the picker's Image tab.
 fn click_image_tab(u: &mut Ui) {
-    let picker = u.ctx.memory(|m| m.area_rect(window_id())).unwrap();
-    press(u, picker.min + egui::vec2(177.0, 52.0));
+    let at = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Image").expect("the Image tab");
+    press(u, at);
 }
 
 fn click_upload(u: &mut Ui) {
@@ -681,4 +681,127 @@ fn a_selection_colors_rows_image_tab_fills_its_placeholder_and_replaces_the_imag
     }
     u.app.session.execute("selection.setPaint", &json!({"targets": targets, "paint": fills[0]})).unwrap();
     image_well_replaces("selection-colors", &mut u, target, read);
+}
+
+#[test]
+fn image_adjustment_numeric_field_maps_minus_10_to_plus_10_and_clamps() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let field_id = egui::Id::unique(("cp_img_num", "Exposure")).with("field");
+    let field_center = u.ctx.read_response(field_id).expect("Exposure numeric field").rect.center();
+    let type_and_enter = |u: &mut Ui, s: &str| {
+        press(u, field_center);
+        u.frame(vec![Event::Text(s.to_string())]);
+        u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+    };
+    type_and_enter(&mut u, "-4.5");
+    assert!((top_image(&u, id, 1).filters.exposure - (-0.45)).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "-4.5"));
+    type_and_enter(&mut u, "4.56");
+    assert!((top_image(&u, id, 1).filters.exposure - 0.46).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "4.6"));
+    type_and_enter(&mut u, "15");
+    assert!((top_image(&u, id, 1).filters.exposure - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn image_adjustment_keyboard_slider_and_fixed_decimal_draft() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    open_picker(&mut u, id, 1);
+
+    let key = |u: &mut Ui, k: egui::Key| {
+        u.frame(vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        u.frame(vec![Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        u.frame(vec![]);
+    };
+
+    let slider_id = egui::Id::unique(("cp_img_slider", "Exposure"));
+    let field_id = egui::Id::unique(("cp_img_num", "Exposure"));
+    let field_te_id = field_id.with("te");
+    let field_center = u.ctx.read_response(field_id.with("field")).expect("Exposure numeric field").rect.center();
+
+    // Move focus onto the Exposure slider via Shift+Tab from its adjacent numeric field and send
+    // ArrowRight on the immediate next frame (zero idle frames) before any focus-lock frame elapses.
+    let transform_before = u.app.session.doc().unwrap().node(id).unwrap().transform;
+    u.ctx.memory_mut(|m| m.request_focus(field_id.with("field")));
+    u.frame(vec![]);
+    u.frame(vec![Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT }]);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(slider_id), "Shift+Tab from the Exposure field should focus the Exposure slider");
+    u.frame(vec![
+        Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::SHIFT },
+        Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    u.frame(vec![Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(slider_id), "immediate ArrowRight after Shift+Tab must keep focus on the slider");
+    assert!((top_image(&u, id, 1).filters.exposure - 0.01).abs() < 1e-4);
+    assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().transform, transform_before, "immediate ArrowRight must not nudge canvas selection");
+
+    // Repeated arrow keys adjust the slider, keep focus on it, and never nudge the canvas selection.
+    key(&mut u, egui::Key::ArrowRight);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(slider_id), "repeated ArrowRight must stay on the slider");
+    assert!((top_image(&u, id, 1).filters.exposure - 0.02).abs() < 1e-4);
+
+    key(&mut u, egui::Key::ArrowDown);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(slider_id), "ArrowDown must not move focus to the next adjustment");
+    assert!((top_image(&u, id, 1).filters.exposure - 0.01).abs() < 1e-4);
+
+    assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().transform, transform_before, "slider arrow keys must not nudge canvas selection");
+
+    // Fixed-decimal adoption: arrow-stepping an active draft keeps focus and preserves one-decimal
+    // formatting across non-zero tenths, `.0`, zero (`0.0`), and both endpoints (`-10.0` / `10.0`).
+    let step_draft = |u: &mut Ui, draft: &str, k: egui::Key, expected_val: f32, expected_text: &str| {
+        press(u, field_center);
+        u.frame(vec![Event::Text(draft.to_string())]);
+        key(u, k);
+        u.frame(vec![]);
+        assert_eq!(u.ctx.memory(|m| m.focused()), Some(field_te_id), "active numeric edit should stay focused for {draft} -> {expected_text}");
+        assert!(
+            (top_image(u, id, 1).filters.exposure - expected_val).abs() < 1e-4,
+            "expected exposure {expected_val} for {draft}, got {}",
+            top_image(u, id, 1).filters.exposure
+        );
+        assert!(has_text(&flat(&u.frame_output(vec![]).shapes), expected_text), "adopted active draft should display {expected_text} for {draft}");
+    };
+
+    step_draft(&mut u, "0.95", egui::Key::ArrowUp, 0.11, "1.1");
+    key(&mut u, egui::Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(field_te_id), "active numeric edit should remain focused when stepping to 1.0");
+    assert!((top_image(&u, id, 1).filters.exposure - 0.1).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "1.0"), "adopted active draft should keep trailing .0");
+
+    step_draft(&mut u, "0.1", egui::Key::ArrowDown, 0.0, "0.0");
+    step_draft(&mut u, "9.9", egui::Key::ArrowUp, 1.0, "10.0");
+    key(&mut u, egui::Key::ArrowUp);
+    u.frame(vec![]);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(field_te_id), "clamping at +10.0 must keep focus");
+    assert!((top_image(&u, id, 1).filters.exposure - 1.0).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "10.0"), "clamped upper endpoint should display 10.0");
+
+    step_draft(&mut u, "-9.9", egui::Key::ArrowDown, -1.0, "-10.0");
+    key(&mut u, egui::Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(field_te_id), "clamping at -10.0 must keep focus");
+    assert!((top_image(&u, id, 1).filters.exposure - (-1.0)).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "-10.0"), "clamped lower endpoint should display -10.0");
+
+    // Decimal-comma locale ("de"): fixed-decimal draft adoption formats and parses with `,`.
+    let _de = crate::i18n::scoped_test_language("de");
+    for _ in 0..2 {
+        u.frame(vec![]);
+    }
+    step_draft(&mut u, "0,95", egui::Key::ArrowUp, 0.11, "1,1");
+    key(&mut u, egui::Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(field_te_id), "de locale should keep focus when stepping to 1,0");
+    assert!((top_image(&u, id, 1).filters.exposure - 0.1).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "1,0"), "de locale should keep trailing ,0");
+    step_draft(&mut u, "0,1", egui::Key::ArrowDown, 0.0, "0,0");
+    step_draft(&mut u, "9,9", egui::Key::ArrowUp, 1.0, "10,0");
+    step_draft(&mut u, "-9,9", egui::Key::ArrowDown, -1.0, "-10,0");
 }

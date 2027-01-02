@@ -16,6 +16,7 @@
 //! when their tile first shows (a few per frame), are cached, and re-render only when their
 //! component's layers change (compared by the document's shared layer snapshots).
 
+use crate::controls::EditorUi as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -341,22 +342,199 @@ pub(crate) fn thumbnail_pixmap_for_setting(
     Some(pix)
 }
 
+/// Cached component thumbnail for the Actions palette (local or from an enabled library), using
+/// the same cache and invalidation rules as the Assets panel while capping work to `budget` new
+/// renders per frame.
+pub(crate) fn palette_component_thumb(
+    ctx: &egui::Context,
+    app: &FigApp,
+    library_id: Option<&str>,
+    id: NodeId,
+    budget: &mut usize,
+) -> Option<egui::TextureHandle> {
+    let now = ctx.input(|i| i.time);
+    let ppp = ctx.pixels_per_point();
+    let ds = app.session.ds().ok()?;
+    let uid = ds.uid;
+    let (src, doc) = match library_id {
+        None => (Source::Local, ds.doc.clone()),
+        Some(lid) => {
+            let link = ds.doc.libraries.enabled.iter().find(|l| l.id == lid)?;
+            let Some(Ok(lib)) = app.session.libraries.cached(&link.path) else { return None };
+            if lib.manifest.id != lid {
+                return None;
+            }
+            (Source::Library(lid.to_string()), lib.doc.clone())
+        }
+    };
+    let mut repaint_later = false;
+    let cached = ctx.data_mut(|d| {
+        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("palette_asset_thumbs"));
+        if thumbs.local_uid != uid {
+            thumbs.local_uid = uid;
+            thumbs.map.retain(|(s, _), _| *s != Source::Local);
+            thumbs.docs.remove(&Source::Local);
+        }
+        match thumbs.docs.get(&src).cloned() {
+            None => {
+                thumbs.docs.insert(src.clone(), doc.clone());
+            }
+            Some(old) if Arc::ptr_eq(&old, &doc) => {}
+            Some(old) => match &src {
+                Source::Local if now - thumbs.checked_at < THUMB_REFRESH => {
+                    repaint_later = true;
+                }
+                Source::Local => {
+                    thumbs.checked_at = now;
+                    thumbs.map.retain(|(s, cid), _| *s != Source::Local || same_layers(&old, &doc, *cid));
+                    thumbs.docs.insert(src.clone(), doc.clone());
+                }
+                Source::Library(_) => {
+                    thumbs.map.retain(|(s, _), _| s != &src);
+                    thumbs.docs.insert(src.clone(), doc.clone());
+                }
+            },
+        }
+        thumbs.map.get(&(src.clone(), id)).cloned()
+    });
+    if repaint_later {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(THUMB_REFRESH));
+    }
+    if let Some(hit) = cached {
+        return hit;
+    }
+    // Never cache a thumbnail rendered from a newer document while `thumbs.docs` still holds the
+    // throttled snapshot: an undo back to that snapshot would otherwise leave the newer thumbnail
+    // in place indefinitely.
+    if repaint_later {
+        return None;
+    }
+    if *budget == 0 {
+        ctx.request_repaint();
+        return None;
+    }
+    *budget -= 1;
+    let shown = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::ComponentSet { .. }) => figcraft_engine::components::default_variant(&doc, id).unwrap_or(id),
+        _ => id,
+    };
+    let tex = thumbnail(ctx, &doc, shown, 72.0 * ppp);
+    ctx.data_mut(|d| {
+        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("palette_asset_thumbs"));
+        thumbs.map.insert((src.clone(), id), tex.clone());
+        if thumbs.map.len() > MAX_THUMBS {
+            let keep = (src, id);
+            let drop_keys: Vec<(Source, NodeId)> = thumbs.map.keys().filter(|k| **k != keep).take(thumbs.map.len() - MAX_THUMBS).cloned().collect();
+            for k in drop_keys {
+                thumbs.map.remove(&k);
+            }
+        }
+    });
+    tex
+}
+
 fn matches(name: &str, q: &str) -> bool {
     q.is_empty() || name.to_lowercase().contains(q)
 }
 
-/// A fingerprint of what the session read for the listed libraries.
-fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
+/// A fingerprint of what the session read for the listed libraries, together with the `Arc`s whose
+/// addresses were hashed so callers caching the fingerprint can keep those addresses from being
+/// reused while the cache entry lives.
+pub(crate) fn libraries_snapshot(app: &FigApp, doc: &Document) -> (u64, Vec<Arc<figcraft_doc::PublishedLibrary>>) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut libs = Vec::new();
     for l in library::listed_links(doc) {
         l.id.hash(&mut h);
         match app.session.libraries.cached(&l.path) {
-            Some(Ok(lib)) => (Arc::as_ptr(lib) as usize).hash(&mut h),
+            Some(Ok(lib)) => {
+                (Arc::as_ptr(lib) as usize).hash(&mut h);
+                libs.push(Arc::clone(lib));
+            }
             Some(Err(e)) => e.hash(&mut h),
             None => 0u8.hash(&mut h),
         }
     }
-    h.finish()
+    (h.finish(), libs)
+}
+
+/// A fingerprint of what the session read for the listed libraries.
+fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
+    libraries_snapshot(app, doc).0
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Alt2Events {
+    pressed: bool,
+    text_before: bool,
+    text_after: bool,
+}
+
+fn is_alt_2_press(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. }
+            if modifiers.alt
+                && !modifiers.command
+                && !modifiers.ctrl
+                && !modifiers.shift
+                && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
+    )
+}
+
+/// Consume `Alt+2` (`Option+2` on macOS) and only the `™`/`2` text generated immediately after it,
+/// preserving all unrelated `Event::Text` events (including any preceding `™`) and returning the
+/// index in the retained event stream where `Alt+2` occurred.
+fn consume_alt_2_pos(i: &mut egui::InputState) -> Option<usize> {
+    let mut alt_pos: Option<usize> = None;
+    let mut expect_text = false;
+    let mut kept = Vec::with_capacity(i.events.len());
+    for e in i.events.drain(..) {
+        if is_alt_2_press(&e) {
+            alt_pos = Some(kept.len());
+            expect_text = true;
+            continue;
+        }
+        if expect_text
+            && let egui::Event::Text(s) = &e
+            && (s == "™" || s == "2")
+        {
+            expect_text = false;
+            continue;
+        }
+        if !matches!(e, egui::Event::Key { pressed: false, .. }) {
+            expect_text = false;
+        }
+        kept.push(e);
+    }
+    i.events = kept;
+    alt_pos
+}
+
+/// Assets-search variant of [`consume_alt_2`]: also reports whether unrelated text preceded or
+/// followed `Alt+2` so the search field preserves event order when `Alt+2` selects all.
+fn consume_alt_2_for_search(i: &mut egui::InputState) -> Alt2Events {
+    let Some(pos) = consume_alt_2_pos(i) else {
+        return Alt2Events::default();
+    };
+    let text_before = i.events[..pos].iter().any(|e| matches!(e, egui::Event::Text(_)));
+    let text_after = i.events[pos..].iter().any(|e| matches!(e, egui::Event::Text(_)));
+    if text_before && text_after {
+        // Alt+2 selects all text typed before it, so trailing text replaces the entire field.
+        let mut idx = 0;
+        i.events.retain(|e| {
+            let keep = idx >= pos || !matches!(e, egui::Event::Text(_));
+            idx += 1;
+            keep
+        });
+        return Alt2Events { pressed: true, text_before: false, text_after: true };
+    }
+    Alt2Events { pressed: true, text_before, text_after }
+}
+
+/// Consume `Alt+2` (`Option+2` on macOS) and its own generated text (`™` or a trailing `2`) while
+/// preserving all unrelated `Event::Text` events in the same frame.
+pub(crate) fn consume_alt_2(i: &mut egui::InputState) -> bool {
+    consume_alt_2_pos(i).is_some()
 }
 
 /// What the panel lists for search `q`, from every source or, with `only`, from that one alone
@@ -499,9 +677,34 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     // Mirrored, the field starts at the row's right end and the Libraries button ends it on the left.
     let rtl = rtl(ui);
     let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 72.0, fr.max.y - 4.0)));
-    let r = crate::widgets::search_box(ui, field, Id::unique("asset_filter_field"), &mut filter, tr("Search assets"));
+    let field_id = Id::unique("asset_filter_field");
+    let mut select_after = false;
+    if ui.memory(|m| m.has_focus(field_id)) {
+        let alt_2 = ui.ctx().input_mut(consume_alt_2_for_search);
+        if alt_2.pressed {
+            if alt_2.text_before && !alt_2.text_after {
+                select_after = true;
+            } else if !filter.is_empty() {
+                crate::widgets::select_all_next(ui, field_id, &filter);
+            }
+        }
+    }
+    if std::mem::take(&mut app.ui.assets_search_focus) {
+        if !filter.is_empty() {
+            crate::widgets::select_all_next(ui, field_id, &filter);
+        }
+        ui.memory_mut(|m| m.request_focus(field_id));
+    }
+    let r = crate::widgets::search_box(ui, field, field_id, &mut filter, tr("Search assets"));
+    if r.has_focus() {
+        crate::framework::host_alt_2_field(ui.ctx(), field_id, false);
+    }
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
+        select_after = false;
+    }
+    if select_after && !filter.is_empty() {
+        crate::widgets::select_all_next(ui, field_id, &filter);
     }
     ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
     let br = Rect::from_center_size(pos2(flip_x(rtl, fr, fr.max.x - 26.0), field.center().y), vec2(24.0, 24.0));
@@ -632,9 +835,9 @@ fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id, relea
                 .map(|l| shown_path(&l.path))
                 .collect();
             let name = library_label(&m.name, path, &twins);
-            ui.strong(trf("{name} v{version}", &[("name", &name), ("version", &m.version)]));
+            ui.caption(egui::RichText::new(trf("{name} v{version}", &[("name", &name), ("version", &m.version)])).strong());
             if !m.description.is_empty() {
-                ui.add(egui::Label::new(m.description.as_str()).wrap());
+                ui.add(crate::controls::Caption::new(m.description.as_str()).wrap());
             }
         });
     }
@@ -1035,13 +1238,13 @@ fn preview(
     let response = egui::Modal::new(id).show(ui.ctx(), |ui| {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 32.0).clamp(0.0, 320.0));
-        ui.add(egui::Label::new(egui::RichText::new(&set.name).strong()).truncate()).on_hover_text(&set.name);
+        ui.add(crate::controls::Caption::new(egui::RichText::new(&set.name).strong()).truncate());
         let (rect, image) = ui.allocate_exact_size(vec2(ui.available_width(), (screen.height() * 0.3).min(200.0)), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(6), Tokens::get(ui.ctx()).field);
         let previous = p.variant;
         egui::ScrollArea::vertical().max_height((screen.height() * 0.3).min(180.0)).show(ui, |ui| {
             for node in set.children.iter().filter_map(|id| doc.node(*id)).filter(|n| matches!(n.kind, NodeKind::Component { .. })) {
-                let choice = ui.selectable_value(&mut p.variant, node.id, &node.name);
+                let choice = ui.choose(&mut p.variant, node.id, &node.name);
                 if opening && node.id == previous {
                     choice.request_focus();
                     choice.scroll_to_me(None);
@@ -1144,7 +1347,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 egui::ScrollArea::vertical().id_salt(review_id.with(releases)).show(ui, |ui| update_review(app, ui, &listing, review_id, releases));
             }
             Err(e) => {
-                ui.label(e);
+                ui.caption(e);
             }
         }
         return;

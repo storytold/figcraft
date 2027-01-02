@@ -803,30 +803,296 @@ fn a_document_dropped_on_canvas_without_a_file_on_disk_opens_as_a_new_file() {
     assert_eq!(u.app.session.docs[1].path, None, "with no save path made up for it");
 }
 
-#[test]
-fn dropping_several_files_on_canvas_places_them_side_by_side() {
-    let dir = Temp::new();
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#f00"/></svg>"##;
-    let paths: Vec<_> = ["a.svg", "b.svg", "c.svg"].iter().map(|n| dir.path(n)).collect();
-    for path in &paths {
-        std::fs::write(path, svg).unwrap();
-    }
-    let mut u = Ui::new(Session::new());
-    u.app.ui.home = false;
-    u.frame(vec![]);
-    let pos = u.app.canvas.rect.center();
-    let files: Vec<egui::DroppedFileHandle> = paths.iter().map(|p| std::sync::Arc::new(Dropped(p.clone())) as egui::DroppedFileHandle).collect();
-    u.frame_raw(egui::RawInput { events: vec![Event::PointerMoved(pos)], dropped_files: files, ..Default::default() });
+/// Lets go of `files` at `at`, from the canvas's corner: they wait to open. The point on the page.
+fn let_go(u: &mut Ui, files: &[std::path::PathBuf], at: egui::Vec2) -> figcraft_geom::Point {
+    let pos = u.app.canvas.rect.min + at;
+    let dropped_files = files.iter().map(|p| std::sync::Arc::new(Dropped(p.clone())) as egui::DroppedFileHandle).collect();
+    u.frame_raw(egui::RawInput { events: vec![Event::PointerMoved(pos)], dropped_files, ..Default::default() });
+    u.app.to_page(pos)
+}
+
+/// The boxes of the layers on the page shown, once the files waiting are open.
+fn boxes_once_open(u: &mut Ui) -> Vec<figcraft_geom::Rect> {
     for _ in 0..4 {
         u.frame(vec![]);
     }
     assert!(u.app.ui.pending_opens.is_empty());
     let doc = u.app.session.doc().unwrap();
-    let page = u.app.session.page().unwrap();
-    let rects: Vec<_> = doc.node(page).unwrap().children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect();
-    assert_eq!(rects.len(), 3);
-    for pair in rects.windows(2) {
-        assert!(pair[1].x0 > pair[0].x1, "left to right with a gap: {rects:?}");
+    doc.node(u.app.session.page().unwrap()).unwrap().children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect()
+}
+
+fn square_svg(dir: &Temp, name: &str, side: u32) -> std::path::PathBuf {
+    let path = dir.path(name);
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}"><rect width="{side}" height="{side}"/></svg>"#);
+    std::fs::write(&path, svg).unwrap();
+    path
+}
+
+/// Drops `files` together at `at`, from the canvas's corner. The point on the page, and the boxes of the
+/// layers they add.
+fn dropped_together(
+    session: Session,
+    zoom: f64,
+    files: &[std::path::PathBuf],
+    at: egui::Vec2,
+) -> (Ui, figcraft_geom::Point, Vec<figcraft_geom::Rect>) {
+    let mut u = Ui::new(session);
+    u.app.ui.home = false;
+    u.frame(vec![]);
+    u.app.session.ds_mut().unwrap().view.zoom = zoom;
+    let at = let_go(&mut u, files, at);
+    let boxes = boxes_once_open(&mut u);
+    (u, at, boxes)
+}
+
+#[test]
+fn files_of_a_second_drop_before_the_first_open_have_their_own_place() {
+    let dir = Temp::new();
+    let [a, b, c] = ["a.svg", "b.svg", "c.svg"].map(|n| square_svg(&dir, n, 40));
+    // The second drop may be at the point of the first.
+    for next in [egui::vec2(400.0, 300.0), egui::vec2(200.0, 150.0)] {
+        let mut u = Ui::new(Session::new());
+        u.app.ui.home = false;
+        u.frame(vec![]);
+        let first = let_go(&mut u, std::slice::from_ref(&a), egui::vec2(200.0, 150.0));
+        let second = let_go(&mut u, &[b.clone(), c.clone()], next);
+        let boxes = boxes_once_open(&mut u);
+        assert!(boxes[0].center().distance(first) < 1.0 && boxes[1].center().distance(second) < 1.0, "{boxes:?}");
+        assert!(boxes[2].x0 > boxes[1].x1, "beside the one dropped with it: {boxes:?}");
+    }
+}
+
+#[test]
+fn a_drop_right_after_another_at_the_same_point_starts_there_too() {
+    let dir = Temp::new();
+    let [a, b] = ["a.svg", "b.svg"].map(|n| square_svg(&dir, n, 40));
+    let mut u = Ui::new(Session::new());
+    u.app.ui.home = false;
+    u.frame(vec![]);
+    let_go(&mut u, &[a], egui::vec2(300.0, 200.0));
+    while !u.app.ui.pending_opens.is_empty() {
+        u.frame(vec![]);
+    }
+    let at = let_go(&mut u, &[b], egui::vec2(300.0, 200.0));
+    let boxes = boxes_once_open(&mut u);
+    assert!(boxes.len() == 2 && boxes.iter().all(|b| b.center().distance(at) < 1.0), "{boxes:?}");
+}
+
+#[test]
+fn files_waiting_for_an_answer_stay_beside_those_already_open() {
+    let dir = Temp::new();
+    let bad = dir.path("bad.png");
+    std::fs::write(&bad, "not an image").unwrap();
+    let files = [square_svg(&dir, "a.svg", 40), bad, square_svg(&dir, "b.svg", 40)];
+    let mut u = Ui::new(Session::new());
+    u.app.ui.home = false;
+    u.frame(vec![]);
+    let_go(&mut u, &files, egui::vec2(300.0, 200.0));
+    // A file that opens in between asks whether to try again with higher limits.
+    u.app.ui.pending_opens.insert(
+        1,
+        crate::pending_open::PendingOpen {
+            label: "big.fig".into(),
+            params: json!({"path": dir.path("big.fig").to_string_lossy()}),
+            command: "file.open",
+            target: None,
+            read: None,
+            opened: Some(Box::new(|app, _| {
+                let dropped = json!({"path": "big.fig", "x": 0, "y": 0});
+                assert!(crate::import_report::offer_retry(app, "file.import", dropped, false));
+            })),
+        },
+    );
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    assert_eq!(u.app.ui.pending_opens.len(), 2, "the rest waits");
+    // The answer is yes.
+    let retry = u.app.ui.fig_import_retries.pop_front().unwrap();
+    u.app.ui.pending_opens.insert(0, retry.pending);
+    let boxes = boxes_once_open(&mut u);
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes[1].x0 > boxes[0].x1, "{boxes:?}");
+}
+
+/// What the user can do between the drop and the import, in a board with two pages and another tab.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Zoom(f64),
+    Pan,
+    Resize,
+    HideToolbar,
+    OtherPage(f64),
+    OtherTab,
+}
+
+#[test]
+fn files_come_in_by_the_view_they_were_dropped_in() {
+    use Meanwhile::{HideToolbar, OtherPage, OtherTab, Pan, Resize, Zoom};
+    let dir = Temp::new();
+    let svg = |name: &str, (w, h): (u32, u32)| {
+        let path = dir.path(name);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}"/></svg>"#);
+        std::fs::write(&path, svg).unwrap();
+        path
+    };
+    let (wide, large, small) = (svg("wide.svg", (2400, 600)), svg("large.svg", (6000, 4000)), svg("small.svg", (90, 50)));
+    let table = dir.path("table.csv");
+    std::fs::write(&table, "a,b\n1,2").unwrap();
+    // In the middle of the canvas, near its left edge and above the bottom toolbar.
+    let (middle, left, bottom) = (egui::vec2(0.5, 0.5), egui::vec2(0.06, 0.4), egui::vec2(0.5, 0.85));
+    let drops = [
+        (vec![wide.clone()], middle),
+        (vec![large.clone()], bottom),
+        (vec![small.clone()], left),
+        (vec![large.clone(), wide, small], left),
+        (vec![large, table], bottom),
+    ];
+
+    // The boxes on the page of the drop.
+    let imported = |files: &[std::path::PathBuf], scaled: bool, at: egui::Vec2, meanwhile: &[Meanwhile]| {
+        let mut session = Session::new();
+        session.execute("file.newBoard", &json!({})).unwrap();
+        session.execute("pref.importAssetsAtZoom", &json!({"on": scaled})).unwrap();
+        let (board, first) = (session.active, session.page().unwrap());
+        let second = session.execute("page.add", &json!({"name": "Second"})).unwrap()["id"].clone();
+        session.execute("page.select", &json!({"id": first})).unwrap();
+        let mut u = Ui::new(session);
+        u.app.ui.home = false;
+        u.frame(vec![]);
+        let at = at * u.app.canvas.rect.size();
+        let_go(&mut u, files, at);
+        for change in meanwhile {
+            let s = &mut u.app.session;
+            match change {
+                Zoom(zoom) => s.ds_mut().unwrap().view.zoom = *zoom,
+                Pan => {
+                    let view = &mut s.ds_mut().unwrap().view;
+                    (view.cx, view.cy) = (view.cx + 300.0, view.cy - 200.0);
+                }
+                Resize => u.screen = egui::vec2(900.0, 600.0),
+                HideToolbar => s.ds_mut().unwrap().view.ui_hidden = true,
+                OtherPage(zoom) => {
+                    s.execute("page.select", &json!({"id": second})).unwrap();
+                    s.ds_mut().unwrap().view.zoom = *zoom;
+                }
+                OtherTab => {
+                    s.execute("file.new", &json!({})).unwrap();
+                }
+            }
+        }
+        u.frame(vec![]);
+        assert!(!u.app.ui.pending_opens.is_empty(), "the change comes before the import");
+        let shown = |u: &Ui| {
+            let view = &u.app.session.docs[board].view;
+            (u.app.session.active, u.app.session.docs[board].page, view.cx, view.cy, view.zoom)
+        };
+        let before = shown(&u);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        assert!(u.app.ui.pending_opens.is_empty());
+        assert_eq!(shown(&u), before, "{meanwhile:?}: the user's view stays");
+        let doc = &u.app.session.docs[board].doc;
+        doc.node(first).unwrap().children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect::<Vec<_>>()
+    };
+    let changes: [&[Meanwhile]; 9] = [
+        &[Zoom(0.5)],
+        &[Zoom(3.0)],
+        &[Pan],
+        &[Resize],
+        &[HideToolbar],
+        &[OtherPage(0.5)],
+        &[OtherPage(3.0), Pan],
+        &[OtherTab],
+        &[Resize, OtherPage(0.25), Pan, HideToolbar, OtherTab],
+    ];
+    for (files, at) in &drops {
+        for scaled in [true, false] {
+            let still = imported(files, scaled, *at, &[]);
+            assert_eq!(still.len(), files.len());
+            for change in changes {
+                assert_eq!(imported(files, scaled, *at, change), still, "{files:?}, scaled: {scaled}, at {at:?}, {change:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_dropped_with_images_starts_at_the_pointer() {
+    let dir = Temp::new();
+    let path = |name: &str| dir.path(name);
+    for name in ["a.svg", "b.svg"] {
+        std::fs::write(path(name), r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"><rect width="80" height="60"/></svg>"#).unwrap();
+    }
+    std::fs::write(path("one.csv"), "a,b\n1,2").unwrap();
+    std::fs::write(path("two.CSV"), "c,d\n3,4").unwrap();
+    for order in [["a.svg", "one.csv", "b.svg", "two.CSV"], ["one.csv", "two.CSV", "a.svg", "b.svg"]] {
+        let mut session = Session::new();
+        session.execute("file.newBoard", &json!({})).unwrap();
+        let (_u, at, boxes) = dropped_together(session, 1.0, &order.map(path), egui::vec2(300.0, 200.0));
+        assert_eq!(boxes.len(), 4, "{order:?}");
+        let of = |name: &str| boxes[order.iter().position(|n| *n == name).unwrap()];
+        assert_eq!(of("one.csv").origin(), at, "{order:?}: the table starts at the pointer");
+        assert!(of("a.svg").center().distance(at) < 1.0, "{order:?}: the first image is centred there");
+        for (first, next) in [("a.svg", "b.svg"), ("one.csv", "two.CSV")] {
+            assert!(of(next).x0 > of(first).x1 && of(next).y0 == of(first).y0, "{order:?}: {next} beside {first}: {boxes:?}");
+        }
+    }
+}
+
+#[test]
+fn large_images_dropped_together_near_the_edge_get_the_same_size() {
+    let dir = Temp::new();
+    let files = ["a.svg", "b.svg"].map(|n| dir.path(n));
+    for file in &files {
+        std::fs::write(file, r#"<svg xmlns="http://www.w3.org/2000/svg" width="4800" height="3200"><rect width="4800" height="3200"/></svg>"#)
+            .unwrap();
+    }
+    let drop_at = |at| {
+        let mut session = Session::new();
+        session.execute("pref.importAssetsAtZoom", &json!({"on": true})).unwrap();
+        let (u, _, boxes) = dropped_together(session, 0.5, &files, at);
+        assert!((boxes[1].width() - boxes[0].width()).abs() < 1e-6, "at {at:?}: {boxes:?}");
+        (u, boxes)
+    };
+    let (u, boxes) = drop_at(egui::vec2(90.0, 200.0));
+    let left = u.app.to_page(u.app.canvas.rect.min).x;
+    assert!(boxes[0].x0 > left - 2.0, "the first shows whole: {boxes:?}, the canvas starts at {left}");
+    // Let go over the left panel, out of the view.
+    drop_at(egui::vec2(-90.0, 700.0));
+}
+
+#[test]
+fn dropping_several_files_on_canvas_places_them_side_by_side() {
+    let dir = Temp::new();
+    let paths: Vec<_> = ["a.svg", "b.svg", "c.svg"].iter().map(|n| dir.path(n)).collect();
+    // The artwork starts at another place in each file.
+    for (path, (w, h)) in paths.iter().zip([(200, 100), (300, 40), (60, 260)]) {
+        let (x, y) = (w / 4, h / 5);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect x="{x}" y="{y}" width="{x}" height="{y}" fill="#f00"/></svg>"##
+        );
+        std::fs::write(path, svg).unwrap();
+    }
+    for (scaled, as_group) in [(false, false), (false, true), (true, false), (true, true)] {
+        for zoom in [0.25, 1.0, 64.0] {
+            let case = format!("at {zoom}, scaled: {scaled}, as groups: {as_group}");
+            let mut session = Session::new();
+            session.execute("pref.importAssetsAtZoom", &json!({"on": scaled})).unwrap();
+            session.execute("pref.importAssetsAsGroups", &json!({"on": as_group})).unwrap();
+            let (u, at, rects) = dropped_together(session, zoom, &paths, egui::vec2(300.0, 200.0));
+            assert!(u.app.ui.pending_opens.is_empty(), "{case}");
+            assert_eq!(rects.len(), 3, "{case}");
+            for pair in rects.windows(2) {
+                let gap = pair[1].x0 - pair[0].x1;
+                assert!(gap > 0.0, "{case}: left to right with a gap: {rects:?}");
+                assert!(!scaled || gap * zoom < 100.0, "{case}: next to each other on the screen: {rects:?}");
+                assert!((pair[1].y0 - pair[0].y0).abs() < 1e-6, "{case}: from the same top: {rects:?}");
+            }
+            assert_eq!(u.app.session.ds().unwrap().view.zoom, zoom, "{case}");
+            assert!(rects[0].center().distance(at) * zoom < 1.0, "{case}: the first under the pointer, {at:?}: {rects:?}");
+        }
     }
 }
 
@@ -869,8 +1135,8 @@ fn canvas_import_uses_queued_page_and_restores_the_page_selected_while_waiting()
     let doc = &u.app.session.docs[target_index].doc;
     assert_eq!(doc.page_of(imported), Some(first_page));
     let bounds = doc.world_bounds(imported).unwrap();
-    assert!((bounds.x0 - queued_params["x"].as_f64().unwrap()).abs() < 1.0);
-    assert!((bounds.y0 - queued_params["y"].as_f64().unwrap()).abs() < 1.0);
+    assert!((bounds.center().x - queued_params["x"].as_f64().unwrap()).abs() < 1.0);
+    assert!((bounds.center().y - queued_params["y"].as_f64().unwrap()).abs() < 1.0);
     assert_eq!(doc.node(second_page).unwrap().children, [second_page_shape]);
     assert_eq!(u.app.session.ds().unwrap().uid, other_uid);
     assert_eq!(u.app.session.docs[target_index].page, second_page, "the page selected during the wait is restored");

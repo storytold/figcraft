@@ -558,6 +558,10 @@ impl Session {
                 let doc = self.doc()?.clone();
                 if handle == crate::shape_handles::ShapeHandle::FontSize {
                     self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
+                } else if matches!(handle, crate::shape_handles::ShapeHandle::Radius { .. }) && within_slop(ev, start) {
+                    // A zero-radius handle is inset from the corner. A click there is not an
+                    // edit; returning to the press also restores the gesture's starting document.
+                    self.preview(|_, _| Ok(()))?;
                 } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
                     self.preview_props(id, &props)?;
                 }
@@ -904,17 +908,20 @@ impl Session {
         // A factor an instance can't follow (its scale factor would leave 0.001 to 1000) is not
         // applied: the drag keeps the last frame that fit.
         let mut refused = false;
-        let shown = self.preview(|doc, _| {
+        let with_variants = self.ds()?.view.variant_multi_edit;
+        let shown = self.preview_scaled(|doc, _| {
             if !nodes.iter().all(|(id, ..)| crate::cmd::arrange::scale_fits(doc, *id, k.abs())) {
                 refused = true;
                 return Err(crate::error::bad("transform.scale", "past the scale range"));
             }
-            for (id, world, _, _) in &nodes {
+            let ids: Vec<NodeId> = nodes.iter().map(|(id, ..)| *id).collect();
+            let worlds: std::collections::BTreeMap<NodeId, Affine> = nodes.iter().map(|(id, world, ..)| (*id, *world)).collect();
+            crate::cmd::arrange::scale_layers(doc, &ids, k.abs(), with_variants, |doc, id| {
+                let Some(world) = worlds.get(&id) else { return Ok(()) };
                 let c = (inv * *world).as_coeffs();
-                doc.set_world_transform(*id, about * Affine::new([sign * c[0], sign * c[1], sign * c[2], sign * c[3], k * c[4], k * c[5]]))?;
-                crate::cmd::arrange::scale_node(doc, *id, k.abs())?;
-            }
-            Ok(())
+                doc.set_world_transform(id, about * Affine::new([sign * c[0], sign * c[1], sign * c[2], sign * c[3], k * c[4], k * c[5]]))?;
+                Ok(())
+            })
         });
         if refused {
             return Ok(());

@@ -63,7 +63,7 @@ pub(crate) fn sample_vector_icon(seed: usize, vertex_count: usize) -> VectorNetw
     for i in 0..vertex_count {
         let a = (i as f64) * std::f64::consts::TAU / (vertex_count as f64) + (seed as f64) * 0.1;
         vertices.push(Vertex::new(16.0 + 12.0 * a.cos(), 16.0 + 12.0 * a.sin()));
-        segments.push(Segment { a: i, b: (i + 1) % vertex_count, ta: (1.5, -0.5), tb: (-1.5, 0.5) });
+        segments.push(Segment { a: i, b: (i + 1) % vertex_count, ta: (1.5, -0.5), tb: (-1.5, 0.5), stroke: None });
     }
     VectorNetwork { vertices, segments, regions: Vec::new() }
 }
@@ -149,6 +149,27 @@ pub(crate) fn design_system_doc(num_instances: usize) -> (Document, NodeId, Vec<
 
     doc.take_dirty();
     (doc, comp, main_children)
+}
+
+#[test]
+fn segment_stroke_survives_delta_catch_up_on_a_mirror() {
+    let mut doc = Document::new("Mirrored edge");
+    let page = doc.first_page().unwrap();
+    let mut net = sample_vector_icon(0, 12);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::BLACK), weight: None });
+    let src = doc.create(page, NodeKind::Vector { network: net.clone().into() }, "Source", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let mut copy = doc.node(src).unwrap().clone();
+    copy.id = doc.alloc_id();
+    copy.parent = None;
+    copy.source = Some(src);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::TRANSPARENT), weight: None });
+    net.segments[1].stroke = Some(figcraft_doc::SegmentStroke { color: None, weight: Some(5.0) });
+    copy.kind = NodeKind::Vector { network: net.into() };
+    doc.insert(copy, page, None).unwrap();
+    doc.take_dirty();
+    let replica = Replica::new(doc);
+    let decoded = decode_delta_snapshot(&encode_delta_snapshot(&replica).unwrap(), 16 << 20, Limits::default().max_nodes).unwrap();
+    assert_docs_json_eq(replica.document(), decoded.document(), "edge paints and weights on the mirror");
 }
 
 #[test]

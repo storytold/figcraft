@@ -1601,7 +1601,12 @@ pub fn selected_region_fills(s: &Session, id: NodeId) -> Option<Option<Vec<figcr
 /// layer's), `Some(None)` when they differ (mixed), `None` when none of them is selected (the
 /// layers' fills show). The fill commands edit the same regions then (#1875).
 pub fn selected_regions_fills(s: &Session, ids: &[NodeId]) -> Option<Option<Vec<figcraft_color::Paint>>> {
-    let doc = s.doc().ok()?;
+    selected_regions_fills_in(s, s.doc().ok()?, ids)
+}
+
+/// Like [`selected_regions_fills`], reading the fills from `doc` (e.g. the saved document while a
+/// hover preview is active).
+pub fn selected_regions_fills_in(s: &Session, doc: &Document, ids: &[NodeId]) -> Option<Option<Vec<figcraft_color::Paint>>> {
     let mut stacks = selected_regions(s, ids)?.into_iter().flat_map(|(id, regions)| {
         let (node, net) = (doc.node(id), network(doc, id));
         regions

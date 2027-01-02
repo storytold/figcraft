@@ -8,7 +8,8 @@
 //! `Property=Value, …`; component properties (boolean, text, instance swap) are applied through
 //! `prop_refs` on the layers they control.
 //!
-//! Override groups: `fills`, `strokes`, `effects`, `opacity`, `visible`, `name`, `corners`,
+//! Override groups: `fills`, `strokes`, `segmentStrokes` (edge paints and weights on matching
+//! vector networks), `effects`, `opacity`, `visible`, `name`, `corners`,
 //! `characters`, `textStyle` (font, size, spacing, resizing, …), `padding`, `gap` and `alignment`
 //! (of auto layout: its direction and other settings are the main's), `grids`, `exports`,
 //! `interactions`, `size` and `resizing` (hug, fill or fixed, with min and max sizes) of layers
@@ -65,6 +66,7 @@ pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance
 pub(crate) use instances::{copy_group, path_map};
 pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
 pub use multi_edit::{VariantEdit, in_variant, mirror_variant_edits, variant_counterparts};
+pub(crate) use multi_edit::{edited_with, moved_as, place_in_set};
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
 pub use patch::{follow_main, sync_after_edit};
@@ -85,6 +87,7 @@ pub const SLOT: &str = "slot";
 pub const OVERRIDE_GROUPS: &[&str] = &[
     "fills",
     "strokes",
+    "segmentStrokes",
     "effects",
     "opacity",
     "visible",

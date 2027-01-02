@@ -484,7 +484,7 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
     let (r, _) = ui.allocate_exact_size(vec2(w, PREVIEW_H + 8.0), Sense::hover());
     // The section's margins: 16 in from the left, 8 from the right — not 16 on both sides.
     let frame = Rect::from_min_max(pos2(r.min.x + widgets::PAD, r.min.y), pos2(r.max.x - widgets::PAD_RIGHT, r.max.y - 8.0));
-    widgets::checker(&ui.painter().with_clip_rect(frame), frame, 8.0);
+    widgets::checker_rounded(ui.painter(), frame, 8.0, 4.0);
     ui.painter().rect_stroke(frame, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
     if let Some(tex) = tex {
         let [tw, th] = tex.size().map(|v| v.max(1) as f32);
@@ -499,7 +499,7 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
 pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     let mut clicked = false;
-    row(ui, 40.0, |ui| {
+    row(ui, 32.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
         if resp.hovered() {

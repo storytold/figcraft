@@ -308,6 +308,14 @@ impl<'a> Walker<'a> {
     }
 
     fn strokes(&mut self, n: &Node, outline: Option<&BezPath>, closed: bool, xf: Affine, items: &mut Vec<Item>) {
+        if let Some(parts) = figcraft_render::draw::segment_strokes(n) {
+            for (area, paints) in parts {
+                for paint in paints.iter() {
+                    self.fill(n, paint, &area, false, xf, items);
+                }
+            }
+            return;
+        }
         let native = stroke::native(n, xf);
         let mut area: Option<(BezPath, bool)> = None;
         for p in &n.strokes {

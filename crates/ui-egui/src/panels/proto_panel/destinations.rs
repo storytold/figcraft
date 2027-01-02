@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::a11y;
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular, semibold};
@@ -183,7 +184,7 @@ fn header(ui: &mut Ui, field: &Response, id: Id, doc: &Arc<Document>, page: Node
     let (rows, count) = rows(doc, &groups(ui.ctx(), doc, page), page, cur, &search);
     if !search.query.is_empty() || count == 0 {
         let msg = if count == 0 { tr("No matching destinations").to_owned() } else { trf("Matching destinations ({n})", &[("n", &count)]) };
-        let response = ui.label(egui::RichText::new(&msg).font(regular(11.0)).color(Tokens::get(ui.ctx()).text_secondary));
+        let response = ui.caption(egui::RichText::new(&msg).font(regular(11.0)).color(Tokens::get(ui.ctx()).text_secondary));
         a11y::announce(&response, &msg);
     }
     let mut focus = None;

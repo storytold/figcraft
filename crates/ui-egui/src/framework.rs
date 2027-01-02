@@ -17,7 +17,7 @@ use craft_host::{AppInfo, Host};
 use craft_keymap::{Chord, Mods, Overrides};
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
-use craft_ui::runtime::env::{RootEnv, Scale};
+use craft_ui::runtime::env::Scale;
 use craft_ui::runtime::focus::{EditSet, KeepKeys, KeyUse};
 use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, with_window_intents};
@@ -107,13 +107,6 @@ fn command_overrides() -> Arc<Overrides> {
         .clone()
 }
 
-/// The root values every frame starts from, made once: the runtime caches the theme it resolves for a root by its
-/// sizes' allocation, so a new `RootEnv` each frame resolved the whole theme again in every pass (#2778).
-fn base_root() -> RootEnv {
-    static ROOT: OnceLock<RootEnv> = OnceLock::new();
-    ROOT.get_or_init(RootEnv::new).clone()
-}
-
 /// The Alt+digit chords the keymap in force binds: the default panel keys (Alt+1 Layers and the rest) the user left
 /// alone and any they gave a command themselves. On Windows and Linux the runtime's Alt+numpad code entry takes every
 /// Alt+digit a canvas does not claim. Worked out again only when the user's keys change: their bindings are interned
@@ -156,9 +149,16 @@ fn intern_claims(claims: Vec<Chord>) -> &'static [Chord] {
 impl FigApp {
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale and
-    /// direction).
+    /// direction). Call [`Self::before_input_with_system_theme`] from `raw_input_hook` so `raw_input.system_theme`
+    /// applies in the same frame before egui ingests it.
     pub fn before_input(&mut self, ctx: &egui::Context) {
-        embed::before_input(ctx, |output| self.frame_input(output));
+        self.before_input_with_system_theme(ctx, None);
+    }
+
+    /// Like [`Self::before_input`], preferring `system_theme` (from `raw_input.system_theme`) so system theme
+    /// changes and dark-mode startup reach shared Craft controls on the very same frame.
+    pub fn before_input_with_system_theme(&mut self, ctx: &egui::Context, system_theme: Option<egui::Theme>) {
+        embed::before_input(ctx, |output| self.frame_input(ctx, system_theme, output));
     }
 
     /// The root values of this frame. FigCraft registers no commands with the runtime and lets it toggle no chrome, so
@@ -166,11 +166,27 @@ impl FigApp {
     /// ([`crate::ui_scale::plan`], recorded by its last pass): the runtime is the one writer of egui's zoom factor. A
     /// Ctrl+wheel stays a wheel event: FigCraft's canvas reads it itself (Preferences ▸ Scroll wheel zoom swaps it with
     /// the plain wheel).
-    fn frame_input(&mut self, _output: FrameOutput) -> FrameInput {
-        let mode = if self.ui.dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
+    fn frame_input(&mut self, ctx: &egui::Context, system_theme: Option<egui::Theme>, _output: FrameOutput) -> FrameInput {
+        self.ui.dark = self.resolve_dark_for(ctx, system_theme);
         let direction = if self.ui.mirrored { craft_i18n::Direction::Rtl } else { craft_i18n::Direction::Ltr };
-        let root = base_root().mode(mode).scale(Scale::new(self.ui.ui_scale.zoom)).direction(direction).ctrl_wheel_pinch(false);
+        let root = crate::controls::palette::environment(ctx, self.ui.dark, crate::theme::accent_color(&self.session.prefs.accent))
+            .scale(Scale::new(self.ui.ui_scale.zoom))
+            .direction(direction)
+            .pointer_scoped_field_wheel(true)
+            .ctrl_wheel_pinch(false);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
+    }
+
+    /// Resolves dark mode before egui applies `raw_input.system_theme`, preferring `system_theme` over the previous
+    /// frame's `ctx.system_theme()` when the theme preference follows the system.
+    fn resolve_dark_for(&self, ctx: &egui::Context, system_theme: Option<egui::Theme>) -> bool {
+        match self.session.prefs.theme.as_str() {
+            "dark" => true,
+            "system" => {
+                system_theme.or_else(|| ctx.system_theme()).map(|t| t == egui::Theme::Dark).or_else(|| self.services.system_dark()).unwrap_or(false)
+            }
+            _ => false,
+        }
     }
 
     /// The framework's part of `App::logic`, last, after FigCraft's own logic: the main window's close path, decided
@@ -199,6 +215,15 @@ pub(crate) fn host_recorder(ctx: &egui::Context, id: egui::Id) {
     craft_ui::runtime::focus::host_canvas(ctx, id, KeyUse::RECORDER.with_edits(EditSet::ALL).with_claims(claims));
 }
 
+/// Declares a host search field `id` as claiming `Alt+2` so Windows and Linux's Alt+numpad code
+/// entry does not consume `Alt+2` while the search field has keyboard focus.
+pub(crate) fn host_alt_2_field(ctx: &egui::Context, id: egui::Id, keeps_tab: bool) {
+    static ALT_2: OnceLock<Vec<Chord>> = OnceLock::new();
+    let claims = ALT_2.get_or_init(|| Chord::parse("Alt+2").into_iter().collect());
+    let keys = if keeps_tab { KeyUse::TEXT_MULTILINE.with_keep(KeepKeys::Tab) } else { KeyUse::TEXT_MULTILINE };
+    craft_ui::runtime::focus::host_canvas(ctx, id, keys.with_claims(claims));
+}
+
 /// Puts the window's Escape (an Escape while none of FigCraft's widgets and no framework component has the keyboard,
 /// which the runtime routes to the window as its cancel) back into egui's input as a key press, first in the window's
 /// frame, so FigCraft's dialogs, menus, tools and shortcuts read it from egui as they read every other key. While a
@@ -219,4 +244,32 @@ pub(crate) fn return_window_escape(ctx: &egui::Context) {
             i.events.insert(0, egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
         });
     }
+}
+
+/// Consumes a plain Escape press for a FigCraft dialog, including when focus is in a Craft text or
+/// number field inside the dialog (where `with_window_intents` leaves `Cancel` on the focused field
+/// rather than lending it to the window).
+pub(crate) fn consume_dialog_escape(ctx: &egui::Context) -> bool {
+    if egui::Popup::is_any_open(ctx) || overlay::any_open(ctx, OpenFilter::Keys) {
+        return false;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return true;
+    }
+    let Some(rec) = craft_ui::runtime::focus::focused_rec(ctx) else {
+        return false;
+    };
+    if rec.stop.host || !craft_ui::runtime::focus::takes_letters(&rec.stop.keys) {
+        return false;
+    }
+    if craft_ui::runtime::keys::escape_places(ctx).is_empty() || craft_ui::runtime::keys::escape_mods(ctx) != Some(Mods::NONE) {
+        return false;
+    }
+    let id = egui::Id::unique("figcraft.dialog_escape_consumed");
+    let frame = ctx.cumulative_frame_nr();
+    if ctx.data(|d| d.get_temp::<u64>(id)) == Some(frame) {
+        return false;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, frame));
+    true
 }

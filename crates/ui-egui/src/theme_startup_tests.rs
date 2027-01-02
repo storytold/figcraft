@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::{FigApp, NoServices, Services, theme::Tokens};
 
 fn frame(ctx: &Context, app: &mut FigApp, system: Option<Theme>) {
-    app.before_input(ctx);
+    app.before_input_with_system_theme(ctx, system);
     let mut output = ctx.run_ui(RawInput { system_theme: system, ..Default::default() }, |ui| app.ui(ui));
     output.textures_delta.clear();
 }
@@ -69,9 +69,46 @@ fn system_theme_changes_apply_in_the_same_frame() {
     let ctx = crate::framework::headless_context();
     let mut app = FigApp::new(Session::empty(), Box::new(NoServices));
     app.session.execute("view.themeSystem", &json!({})).unwrap();
+    let mut value = 16.0_f64;
     for os in [Theme::Dark, Theme::Light, Theme::Dark] {
-        frame(&ctx, &mut app, Some(os));
-        assert_eq!(Tokens::get(&ctx).dark, os == Theme::Dark);
+        let mut mode = None;
+        let mut field_rect = egui::Rect::NOTHING;
+        app.before_input_with_system_theme(&ctx, Some(os));
+        let input = RawInput {
+            system_theme: Some(os),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.ui(ui);
+            mode = Some(craft_ui::runtime::env::Env::of(ui).view().mode());
+            egui::Area::new(egui::Id::unique("system_theme_probe_field"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(20.0, 20.0))
+                .fade_in(false)
+                .show(ui.ctx(), |ui| {
+                    field_rect = crate::controls::number(ui, "Spacing", &mut value, 1.0..=100.0, 1.0).rect;
+                });
+        });
+        output.textures_delta.clear();
+        let dark = os == Theme::Dark;
+        let expected_mode = if dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
+        let expected_field = if dark { Tokens::dark().field } else { Tokens::light().field };
+        let stale_field = if dark { Tokens::light().field } else { Tokens::dark().field };
+        assert_eq!(Tokens::get(&ctx).dark, dark);
+        assert_eq!(mode, Some(expected_mode), "framework mode must match {os:?} on the very same frame");
+        let shapes = crate::live_tests::flat(&output.shapes);
+        let fills: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect.contains(field_rect.center()) && r.rect.height() <= 32.0 && r.fill != egui::Color32::TRANSPARENT => {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(fills.contains(&expected_field), "shared Craft field must paint {os:?} fill {expected_field:?} on the same frame, got {fills:?}");
+        assert!(!fills.contains(&stale_field), "shared Craft field must not paint stale fill {stale_field:?} on {os:?} frame, got {fills:?}");
         assert_eq!(app.session.prefs.theme, "system");
     }
 }
@@ -161,4 +198,96 @@ fn tests_have_the_explicit_default_and_monochrome_emoji_font_features() {
         assert!(f.has_glyphs(&crate::theme::regular(11.0), "A"), "default Latin fallback");
         assert!(f.has_glyphs(&crate::theme::regular(11.0), "\u{1F600}"), "monochrome emoji fixture glyph");
     });
+}
+
+#[test]
+fn appearance_choices_keep_their_names_and_apply_the_selected_theme_and_accent() {
+    use crate::live_tests::{Harness, has_text, text_center};
+
+    let (mut h, _) = Harness::new();
+    let mut shapes = h.preferences_showing("Automatic");
+    for (name, dark) in [("Dark", true), ("Light", false)] {
+        for label in ["Light", "Dark", "System", "Green", "Blue", "Purple", "Orange", "Automatic"] {
+            assert!(has_text(&shapes, label), "the full label {label} must fit");
+        }
+        h.click(text_center(&shapes, name));
+        h.frame(vec![egui::Event::PointerGone]);
+        shapes = h.frames(3);
+        assert_eq!(h.app.ui.dark, dark);
+        assert_eq!(h.app.session.prefs.theme, name.to_lowercase());
+        let (label_index, label_pos, ink) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(idx, shape)| match shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    let colour = t.galley.job.sections[0].format.color;
+                    let ink = t.override_text_color.unwrap_or(if colour == egui::Color32::PLACEHOLDER { t.fallback_color } else { colour });
+                    let pos = t.pos + t.galley.size() * 0.5;
+                    Some((idx, pos, ink))
+                }
+                _ => None,
+            })
+            .expect("selected theme label");
+        assert_eq!(ink, Tokens::get(&h.ctx).text, "{name} should keep the theme’s label colour while selected");
+        let style = h.ctx.global_style();
+        let mut fill = style.visuals.panel_fill;
+        let mut painted_button = false;
+        for shape in &shapes[..label_index] {
+            if let egui::Shape::Rect(r) = shape
+                && r.rect.contains(label_pos)
+                && r.rect.height() <= 40.0
+                && r.fill != egui::Color32::TRANSPARENT
+            {
+                fill = crate::theme::over(r.fill, fill);
+                painted_button = true;
+            }
+        }
+        assert!(painted_button, "{name} must paint a selected button fill behind its label");
+        assert_ne!(fill, style.visuals.panel_fill, "{name} selected fill must differ from the panel background");
+        assert!(crate::theme::ratio(ink, fill) >= 4.5, "{name} must be readable on its selected fill, {ink:?} on {fill:?}");
+    }
+    h.click(text_center(&shapes, "Blue"));
+    h.frames(3);
+    assert_eq!(h.app.session.prefs.accent, "#0D99FF");
+    assert_eq!(Tokens::get(&h.ctx).accent, crate::theme::accent_color("#0D99FF"));
+}
+
+#[test]
+fn shared_fields_use_the_new_theme_on_the_first_frame_after_switching() {
+    use crate::live_tests::Harness;
+    use egui::accesskit::Role;
+
+    let (mut h, _) = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.session.prefs.theme = "light".into();
+    h.preferences_showing("Spacing");
+    h.skip(0.5);
+    h.frames(3);
+    assert!(!h.app.ui.dark);
+
+    // Switch to dark theme and render ONLY ONE frame: shared Craft number fields must already
+    // draw with dark theme surface colours on that very first frame (no 1-frame lag).
+    h.app.session.execute("view.themeDark", &json!({})).unwrap();
+    let out = h.frame_output(vec![]);
+    let shapes = crate::live_tests::flat(&out.shapes);
+    let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+    let (_, spacing) = tree.nodes.iter().find(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Spacing")).expect("Spacing field");
+    let pos = crate::plugins_browse_tests::centre(spacing);
+    let dark_field = Tokens::dark().field;
+    let light_field = Tokens::light().field;
+    let field_fills: Vec<egui::Color32> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Rect(r) if r.rect.contains(pos) && r.rect.height() <= 32.0 && r.fill != egui::Color32::TRANSPARENT => Some(r.fill),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        field_fills.contains(&dark_field),
+        "first frame after switching to dark should paint Spacing field with dark fill {dark_field:?}, got {field_fills:?} (light was {light_field:?})"
+    );
+    assert!(
+        !field_fills.contains(&light_field),
+        "first frame after switching to dark must not paint stale light fill {light_field:?}, got {field_fills:?}"
+    );
 }

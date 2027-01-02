@@ -1,5 +1,6 @@
 //! The right panel: Design, Prototype and Inspect tabs.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -39,7 +40,7 @@ pub use menu::{
     blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
     menu_row,
 };
-pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect, submenu};
+pub(crate) use menu::{block, menu_check_row, menu_row_lit, menu_style, row, row_menu, row_rect, submenu, submenu_check};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
 pub(crate) use stroke::open_settings as open_stroke_settings;
@@ -176,6 +177,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     // On the side facing the canvas (its right in a mirrored window).
     let x = if app.ui.mirrored { edge.max.x } else { edge.min.x };
     ui.painter().vline(x, edge.y_range(), Stroke::new(1.0, t.border));
+    ui.spacing_mut().item_spacing.y = 0.0;
     let w = ui.available_width();
     // Top bar: people (you and the others in a live session), present, share.
     let (top, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
@@ -211,8 +213,8 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
             ui.close();
         }
     });
-    // Tabs row.
-    let (tabs, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    // Tabs row: 41 pt leaves 40 pt clear between the top and bottom 1 pt hairlines (8 + 24 + 8).
+    let (tabs, _) = ui.allocate_exact_size(vec2(w, 41.0), Sense::hover());
     ui.painter().line_segment([tabs.left_top(), tabs.right_top()], Stroke::new(1.0, t.border));
     let mut x = tabs.min.x + 8.0;
     for (tab, label) in [(RightTab::Design, tr("Design")), (RightTab::Prototype, tr("Prototype"))] {
@@ -261,7 +263,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         let Ok(v) = app.session.ds().map(|d| d.view.clone()) else { return };
         for (label, scale) in [(tr("Pixel preview 1x"), 1u8), (tr("Pixel preview 2x"), 2)] {
             let on = v.pixel_preview && v.pixel_scale == scale;
@@ -292,6 +294,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
             ui.add_space(80.0);
             return;
         }
+        ui.add_space(widgets::SECTION_PAD);
         match app.ui.right_tab {
             // The Frame tool shows the frame presets.
             RightTab::Design if app.session.tool.tool == figcraft_engine::ToolId::Frame => crate::frame_presets::panel(app, ui),
@@ -344,12 +347,12 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     }
     crate::selection_cache::show(&shown, &sel);
     header(app, ui, &shown, &sel);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if crate::mind_outline::section(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     if crate::markdown_panel::section(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     // Editing a vector with points selected, the points' fields stand in for the layer's position
     // and dimensions.
@@ -361,38 +364,38 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
             crate::section_panel::section(app, ui, &shown, &sel);
             if app.session.tool.tool == figcraft_engine::ToolId::Scale {
                 crate::scale_panel::section(app, ui, &shown, &sel);
-                widgets::separator(ui);
+                widgets::section_separator(ui);
             }
             position(app, ui, &doc, &shown, &sel);
         }
     }
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if !points_selected {
         crate::layout_panel::layout_section(app, ui, &shown, &sel);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     if vector_edit_none && arc_section(app, ui, &shown, &sel) || points_section(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     appearance(app, ui, &shown, &sel);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if variable_modes(app, ui, &shown, &sel) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     if crate::selection_cache::with_nodes(&shown, &sel, |it| it.flatten().any(|n| matches!(n.kind, NodeKind::Text(_)))) {
         crate::typography::typography(app, ui, &shown, &sel);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     paints(app, ui, &shown, &sel, true, None);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     paints(app, ui, &shown, &sel, false, None);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     effects(app, ui, &shown, &sel);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     crate::selection_colors::section(app, ui, &shown, &sel);
     if crate::selection_cache::every(&shown, &sel, |n| n.kind.is_frame_like()) {
         grids(app, ui, &shown, &sel);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     crate::export_panel::section(app, ui, &shown, &sel);
 }
@@ -459,9 +462,9 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             }
         }
     }
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     if page_variable_modes(app, ui, doc, page) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     widgets::section_header(ui, tr("Color profile"), &[], false);
     row(ui, 32.0, |ui| {
@@ -477,7 +480,7 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             }
         });
     });
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     // Local variables & styles.
     let vars = doc.variables.variables.iter().filter(|v| !figcraft_engine::library::is_remote_variable(doc, &v.id)).count();
     widgets::section_header(ui, tr("Local variables"), &[], vars == 0);
@@ -489,17 +492,17 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             app.ui.variables.get_or_insert_with(Default::default);
         }
     });
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Local styles"), &[], figcraft_engine::library::local_styles(doc).next().is_none());
     crate::style_picker::local_styles(app, ui, doc);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Check designs"), &[], false);
     row(ui, 32.0, |ui| {
         if widgets::button(ui, tr("Find hard-coded values"), false, true).clicked() {
             crate::check_designs::open(app);
         }
     });
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     crate::export_panel::page_section(app, ui, doc, page);
 }
 
@@ -561,7 +564,8 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         }
     };
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(w, widgets::SECTION_HEADER_H), Sense::hover());
+    widgets::mark_section_header(ui, r.max.y);
     // Laid out left to right, then mirrored inside the header in a right-to-left window.
     let rtl = widgets::rtl(ui);
     let flip = |rect: Rect| widgets::flip_rect(rtl, r, rect);
@@ -645,7 +649,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         let menu = menu_popup(&resp).width(260.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         menu.show(|ui| {
             kind_items(app, ui, true);
-            ui.separator();
+            ui.rule();
             let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
             let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
             let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search presets"));
@@ -667,7 +671,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 for (c, name, pw, ph) in found {
                     if *c != cat {
                         cat = c;
-                        ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
+                        ui.caption(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
                     }
                     if menu_item(ui, name, &format!("{}×{}", pw, ph)) {
                         app.set_props(sel, json!({"width": pw, "height": ph}));
@@ -676,7 +680,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 }
                 if cat.is_empty() {
                     let message = tr("No matching presets");
-                    let row = ui.label(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
+                    let row = ui.caption(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
                     a11y::announce(&row, message);
                 }
             });
@@ -843,7 +847,6 @@ fn position(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, shown: &Arc<Docu
     ui.add_enabled_ui(!nested, |ui| position_fields(app, ui, doc, sel))
         .response
         .on_disabled_hover_text(tr("Layers in an instance take their position from the main component"));
-    ui.add_space(8.0);
 }
 
 /// What the position fields show of the selection (`None`: mixed), kept like [`in_instance`].
@@ -1279,7 +1282,6 @@ fn arc_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) ->
         let e = field(app, ui, "arcInner", Icon::ArcRatio, tr("Arc ratio"), ratio, "%");
         app.field(&ids, "arcInner", e, |v| json!((v / 100.0).clamp(0.0, 0.99)));
     });
-    ui.add_space(8.0);
     true
 }
 
@@ -1315,7 +1317,6 @@ fn points_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId])
             app.field(&ids, "innerRadius", e, |v| json!((v / 100.0).clamp(0.001, 1.0)));
         }
     });
-    ui.add_space(8.0);
     true
 }
 

@@ -532,8 +532,9 @@ whatever FigCraft's settings say, as above.
   Fill section lists them. A presented prototype names each image fill that shows (not hidden, not
   fully transparent, not a mask that only masks, not cut away by a clipping frame or the edge of
   the player; on a text, the fills its characters show) by its alt text for screen readers, one node
-  per fill; an image without any is decoration and isn't read. A board, which isn't presented, is
-  read the same way on its canvas, for the images in view. The Design panel
+  per fill; a layer whose shown images have none is one image named by its layer name (an unnamed
+  layer by its kind). A board, which isn't presented, reads its images in view on its canvas by
+  their alt text only: one without any is decoration and isn't read. The Design panel
   shows it as the Alt text field under an image fill's row.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
@@ -1686,8 +1687,16 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   move by their constraints). Size and place that follow from something else stay each layer's
   own: new text, a vector's points edited (vector edit mode, path commands, a new `path`), a
   parent's resize,
-  hugging or filling. It is
-  the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
+  hugging or filling. The Scale tool and `transform.scale` don't copy fields: they scale each
+  matching layer, with all that is in it, by the same factor, as they would if it was selected
+  (its own size, text sizes, strokes, radii, effects, spacing and tiles, whatever the scaled layer
+  has), and move it as the scaled layer moved (when it matches several selected layers, as the one
+  in the first variant of the set). A layer that is selected and also in a match scales once and
+  goes where the selection's pivot puts it. In an instance, a match and the selected layers in it
+  keep their place, and a grid keeps its fixed tracks unless the instance scales. A match that is
+  or holds an instance whose scale would leave 0.001 to 1000 stays as it is, and scaling a variant
+  itself leaves the others as they are. It is the same undo step as the edit, for commands, canvas
+  drags and resizes, and text typed on the
   canvas (the other variants take the text when the edit ends). A layer inside an instance takes
   only what an instance overrides (its fill, not its place). What changes the tree stays in its
   variant: adding, removing or reordering layers, detaching or swapping an instance, changing a
@@ -1760,6 +1769,14 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
 - `pref.importAssetsAsGroups {on?}` toggles importing SVG artwork as groups. It defaults to off.
+- `pref.importAssetsAtZoom {on?}`: images and SVGs added with `file.import` (dropped, pasted or
+  placed with a click in the window) and SVGs pasted to replace a layer take their own size on the screen at the current zoom (for a drop, the zoom when it was dropped) instead
+  of on the canvas: a 200 px image is 400 px wide on the canvas at 50%. One that would take more than
+  two thirds of the view's width or height is scaled down to that. One that `file.import` puts near the edge
+  of the view is scaled down further so that all of it shows, but not below a tenth of the view. With `room: [w, h]`
+  in canvas units, `file.import` fits such a file in that box instead of the room around its point; two thirds of
+  the view stays the most. A given `width`, `drag` or
+  `target` wins, and `image.place` never scales. Off by default (#4286).
 - `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
@@ -2290,6 +2307,8 @@ most when it can't be reached).
   alignment, layout grids, export settings and prototype interactions; nested instances swap
   (`component`) and take property values (`props`). Each stays when the main changes that property
   and goes with `component.resetOverride {id, group}` or `component.resetInstance`.
+  An imported vector's edge strokes (`segmentStrokes`) reset separately from the layer stroke
+  (`strokes`). They follow the main's points and handles while the edges still match.
 - **What it doesn't**: moving, rotating, resizing or re-constraining a layer inside an instance,
   its resizing (hug / fill / min / max), the auto layout direction and other auto layout settings,
   and adding, removing or reordering layers (outside slots) are refused (nothing changes); resize
@@ -2508,8 +2527,9 @@ everything; File ▸ Export says so in a toast and lists the limits in the expor
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
 {path | data + name, x?, y?, center?}}` adds it to the current page as a frame by default. The SVG viewport
-has its top-left at `x, y`, or is centred there with `center: true`, as pasting does. With `pref.importAssetsAsGroups`
-on, the returned layer is a group fitted to the imported artwork. An SVG with no imported layers
+has its top-left at `x, y`, or is centred there with `center: true`. Without `x` and `y` it is centred in the view, as
+pasting does; images follow the same rules. With `pref.importAssetsAsGroups`
+on, the returned layer is a group fitted to the imported artwork, and the group is what is placed. An SVG with no imported layers
 keeps its frame. It comes in editable: groups named from
 their `id`, transforms baked into the layers, `<rect>`/`<circle>`/`<ellipse>`/`<line>` (and paths
 tracing those outlines) as rectangles with their corner radius, ellipses and lines, everything else
@@ -3793,12 +3813,20 @@ turned off 0°.
   `edit.duplicate` steps out the next one as far again. Copies placed by an auto layout set no
   step; explicit `dx`/`dy` always win.
 - **Adding a frame beside a frame**: `frame.addBeside {id?, empty?}` → `{id}` puts a copy of a frame
-  placed on the page (`edit.duplicate`) to its right, at the gap to its nearest neighbour in its row
-  (the one on its right, else on its left, else 100), and selects it; the layers to its right that
-  share its row move right by its width plus that gap, all one undo step. Hidden layers neither set
-  the gap nor move; a locked layer in the way, or a layer that stays (it starts left of the
-  frame's right edge) but reaches into the new frame's place, refuses it (Disabled). `empty: true`
-  makes an empty frame there instead, with the frame's size and turn. In the app, a
+  placed on the page (`edit.duplicate`) to its right and selects it. It goes in the first clear part
+  of its row that holds it, before the next frame, section or layer at least half its width, at the
+  spacing of the frames around (the least gap; at most 100, unless the gaps are even and
+  narrower than the frame) or in the middle with less, and nothing moves. Without such a part it goes where the least moving makes room, and
+  each layer in its way moves right only as far as it must: the gaps further on shrink to that
+  spacing first, and to less only where a locked layer leaves no more. Up to 10 is kept beside a
+  note. Notes before the copy stay, and with only notes on its right it goes past
+  them. With nothing on its right it goes at the gap to its nearest neighbour on the left, else 100.
+  Layers that stick out of a frame that doesn't clip count too, those of the copy included.
+  Neither the copy nor what moves lands on a layer of another row, unless something would have to go
+  further for it than the frame's width and the gap beside it. It is one undo step. Hidden layers
+  neither set the gap nor move; a locked layer that would have to move, or a layer that stays (it
+  starts left of the frame's right edge) but reaches into the new frame's place, refuses it
+  (Disabled). `empty: true` makes an empty frame there instead, with the frame's size and turn. In the app, a
   "+" right of a hovered, visible, unlocked frame on the page does it with a click, and with Alt
   held the empty frame; Dev Mode shows no "+".
 - **Scale tool** (`tool.scale`, K): dragging a selection handle with `pointer` scales everything by
