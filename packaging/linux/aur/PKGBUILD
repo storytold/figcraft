@@ -1,0 +1,41 @@
+# Stable binaries from the FigCraft GitHub release. Update both architectures together.
+pkgname=figcraft-bin
+pkgver=0.21.0
+pkgrel=1
+pkgdesc='Design and prototype user interfaces'
+arch=(x86_64 aarch64)
+url='https://getartcraft.com/apps/figcraft'
+license=('MIT OR Apache-2.0')
+depends=(glibc gcc-libs hicolor-icon-theme libxkbcommon libxkbcommon-x11 vulkan-icd-loader)
+optdepends=(
+  'alsa-lib: sound support'
+  'pipewire-alsa: audio playback and recording via PipeWire'
+  'pulseaudio: audio playback and recording via PulseAudio'
+  'wayland: native Wayland display support'
+  'libx11: X11 and XWayland display support'
+  'libxcursor: X11 cursor handling'
+  'libxi: X11 input handling'
+  'libxrandr: X11 display resolution handling'
+  'libglvnd: GPU rendering through EGL'
+  'mesa: GPU rendering through EGL'
+  'vulkan-driver: GPU rendering through Vulkan'
+  'xdg-desktop-portal: native desktop integration and file dialogs'
+  'cups: printing support'
+)
+provides=("figcraft=$pkgver")
+conflicts=(figcraft figcraft-git ai.storyteller.figcraft)
+options=(!strip !debug)
+
+_release="https://github.com/storytold/figcraft/releases/download/v$pkgver"
+_archive="figcraft-$pkgver-linux"
+source_x86_64=("$_release/$_archive-x86_64.pkg.tar.zst")
+source_aarch64=("$_release/$_archive-aarch64.pkg.tar.zst")
+sha256sums_x86_64=('c4fb3ced75049c58f1ac4f7400e1843c32be24346e8403e2e7c31c9915b08c0f')
+sha256sums_aarch64=('532bb8c21aea156338dadbf3a0b8bf511ca857ace2f062368acd2e497d16d522')
+noextract=("$_archive-x86_64.pkg.tar.zst" "$_archive-aarch64.pkg.tar.zst")
+
+package() {
+  # Only the payload belongs in the new package. makepkg writes its own metadata.
+  bsdtar -xf "$srcdir/$_archive-$CARCH.pkg.tar.zst" -C "$pkgdir" usr
+  mv "$pkgdir/usr/share/licenses/ai.storyteller.figcraft" "$pkgdir/usr/share/licenses/$pkgname"
+}
