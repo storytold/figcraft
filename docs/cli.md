@@ -411,6 +411,16 @@ figcraft-cli run start.json --out dashboard.figcraft
 figcraft-cli export dashboard.figcraft -o dashboard.png
 ```
 
+A step can also turn an HTML page with CSS into editable layers. `path` is read like any other file
+the script names, `warnings` in the step's result names what was left out, and the details are under
+Creating layers from HTML in [MCP server](mcp.md):
+
+```sh
+echo '[{"command": "node.createFromHtml", "params": {"path": "poster.html", "width": 794}}]' > poster.json
+figcraft-cli run poster.json --out poster.figcraft
+figcraft-cli export poster.figcraft -o poster.png
+```
+
 A step can export too. This writes the first page's Motion timeline as JSON for developers (the
 format is under Motion as JSON in [MCP server](mcp.md)):
 

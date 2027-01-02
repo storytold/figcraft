@@ -2,11 +2,11 @@
 //! tree. A named block becomes one layer, with a child text layer if both text and a box are styled.
 //! References: <https://www.w3.org/TR/css-syntax-3/>, <https://www.w3.org/TR/css-flexbox-1/>,
 //! <https://www.w3.org/TR/css-backgrounds-3/> and <https://www.w3.org/TR/css-images-3/>.
-mod blocks;
-mod paint;
+pub(super) mod blocks;
+pub(super) mod paint;
 #[cfg(test)]
 mod tests;
-mod typography;
+pub(super) mod typography;
 
 use std::collections::BTreeMap;
 
@@ -102,11 +102,11 @@ pub fn looks_like_design_css(text: &str) -> bool {
     blocks::read(text).is_some()
 }
 
-fn number(value: &str) -> Option<f64> {
+pub(super) fn number(value: &str) -> Option<f64> {
     value.parse::<f64>().ok().filter(|n| n.is_finite() && n.abs() <= 10_000_000.0)
 }
 
-fn css_color(value: &str) -> Option<Color> {
+pub(super) fn css_color(value: &str) -> Option<Color> {
     // The design panel also takes bare hex or a single hex digit. CSS requires a # and three,
     // four, six or eight digits. In a shadow, bare 0 is an offset, never black.
     if let Some(hex) = value.strip_prefix('#') {
@@ -119,11 +119,11 @@ fn css_color(value: &str) -> Option<Color> {
     Color::parse_css(value)
 }
 
-fn px(value: &str) -> Option<f64> {
+pub(super) fn px(value: &str) -> Option<f64> {
     value.strip_suffix("px").and_then(number).or_else(|| number(value).filter(|n| *n == 0.0))
 }
 
-fn quoted(value: &str) -> &str {
+pub(super) fn quoted(value: &str) -> &str {
     for q in ['\'', '"'] {
         if let Some(inner) = value.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
             return inner;

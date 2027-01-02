@@ -1,0 +1,34 @@
+/* What a browser gives HTML before the page's own rules, for the elements laid out here. */
+html, body, address, article, aside, blockquote, details, dd, div, dl, dt, fieldset, figcaption, figure, footer, form,
+h1, h2, h3, h4, h5, h6, header, hgroup, hr, li, main, menu, nav, ol, p, pre, search, section, summary, ul,
+table, caption, tbody, thead, tfoot, tr, td, th { display: block }
+body { margin: 8px }
+h1 { font-size: 2em; margin: .67em 0 }
+h2 { font-size: 1.5em; margin: .83em 0 }
+h3 { font-size: 1.17em; margin: 1em 0 }
+h4 { margin: 1.33em 0 }
+h5 { font-size: .83em; margin: 1.67em 0 }
+h6 { font-size: .67em; margin: 2.33em 0 }
+h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
+p, dl, ul, ol, menu, pre { margin: 1em 0 }
+blockquote, figure { margin: 1em 40px }
+dd { margin-left: 40px }
+ul, menu { padding-left: 40px; list-style-type: disc }
+ol { padding-left: 40px; list-style-type: decimal }
+ul ul, ul ol, ol ul, ol ol { margin: 0 }
+i, em, cite, dfn, var, address { font-style: italic }
+u, ins, a:link { text-decoration-line: underline }
+a:link { color: #0000ee }
+s, del, strike { text-decoration-line: line-through }
+small { font-size: .83em }
+code, kbd, samp, pre, tt { font-family: monospace; font-size: .8125em }
+pre { white-space: pre }
+sup { vertical-align: super }
+sub { vertical-align: sub }
+mark { background-color: #ffff00; color: #000000 }
+center { text-align: center }
+hr { border-top: 1px solid #808080; margin: .5em 0 }
+button { display: inline-block; padding: 1px 6px; text-align: center; background-color: #efefef; border: 1px solid #767676; border-radius: 3px; font-size: 13.333px }
+tr { display: flex }
+td, th { flex: 1 1 0; padding: 1px }
+th { text-align: center }

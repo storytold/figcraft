@@ -83,11 +83,11 @@ pub(super) fn fills(value: &str, doc: &mut Document, size: (f64, f64), notes: &m
     fills
 }
 
-pub(super) fn function<'a>(value: &'a str, name: &str) -> Option<&'a str> {
+pub(in crate::cmd::edit) fn function<'a>(value: &'a str, name: &str) -> Option<&'a str> {
     value.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')').map(str::trim)
 }
 
-fn linear(value: &str, (w, h): (f64, f64)) -> Option<Gradient> {
+pub(in crate::cmd::edit) fn linear(value: &str, (w, h): (f64, f64)) -> Option<Gradient> {
     let mut args = parts(value, b',').peekable();
     let first = *args.peek()?;
     let angle = first.strip_suffix("deg").and_then(number).or(match first {
@@ -95,6 +95,11 @@ fn linear(value: &str, (w, h): (f64, f64)) -> Option<Gradient> {
         "to right" => Some(90.0),
         "to bottom" => Some(180.0),
         "to left" => Some(270.0),
+        // Towards a corner: the middle colour runs through the two corners beside it.
+        "to top right" | "to right top" => Some(h.atan2(w).to_degrees()),
+        "to bottom right" | "to right bottom" => Some(180.0 - h.atan2(w).to_degrees()),
+        "to bottom left" | "to left bottom" => Some(180.0 + h.atan2(w).to_degrees()),
+        "to top left" | "to left top" => Some(360.0 - h.atan2(w).to_degrees()),
         _ => None,
     });
     if angle.is_some() {
@@ -143,7 +148,7 @@ fn linear(value: &str, (w, h): (f64, f64)) -> Option<Gradient> {
     Some(gradient)
 }
 
-pub(super) fn shadow(value: &str, current_color: Color) -> Option<Effect> {
+pub(in crate::cmd::edit) fn shadow(value: &str, current_color: Color) -> Option<Effect> {
     let mut lengths = Vec::new();
     let mut color = current_color;
     let mut inset = false;
