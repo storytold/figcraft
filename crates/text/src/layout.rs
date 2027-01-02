@@ -1297,15 +1297,16 @@ struct LayoutFinish<'a> {
     faces: &'a [Option<Arc<Face>>],
     first_cap: f64,
     flow_height: f64,
+    keep_spaces: bool,
     /// The file's saved lines, drawn in a stand-in font ([`STAND_IN_HEIGHT_SLACK`]).
     stand_in_saved: bool,
     /// The size the file saved for this auto-size text, while it holds and a stand-in draws it.
     saved_box: Option<(f64, f64)>,
 }
 
-fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Option<Glyph> {
+fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64, keep_spaces: bool) -> Option<Glyph> {
     let size = styles.get(item.style).map(|st| sanitize_size(st.font_size)).unwrap_or(12.0) * item.scale;
-    (item.gid != 0 || !(item.is_space() || item.is_hidden())).then(|| Glyph {
+    (item.gid != 0 || !(item.is_space() || item.is_hidden()) || (keep_spaces && item.is_space())).then(|| Glyph {
         face: item.face.clone(),
         coords: item.coords.clone(),
         gid: item.gid,
@@ -1421,7 +1422,7 @@ fn shift_glyph(g: &mut Glyph, dx: f64) {
 }
 
 fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64) {
-    let LayoutFinish { text, box_height, wrap, lines, items, styles, saved_box, .. } = *finish;
+    let LayoutFinish { text, box_height, wrap, lines, items, styles, saved_box, keep_spaces, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
     let bottom = |line: &Line| if trim { line.baseline } else { line.top + line.height };
     // Truncation by height.
@@ -1458,7 +1459,7 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64
                 }
                 // (Not the hyphen that line ends with: the ellipsis stands for it too.)
                 if !is_line_break(it.ch) && it.ch != SOFT_HYPHEN {
-                    out.glyphs.extend(glyph_at(styles, it, pen, baseline));
+                    out.glyphs.extend(glyph_at(styles, it, pen, baseline, keep_spaces));
                     pen += it.adv;
                 }
             }
@@ -1653,6 +1654,15 @@ fn condense_glyphs(glyphs: &mut [Glyph], x0: f64, k: f64) {
 /// Lay out `text` for a box of `box_width` (used when the text wraps or aligns; for auto width
 /// pass `None`). `box_height` is used for truncation only.
 pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
+    layout_inner(text, box_width, box_height, false)
+}
+
+/// Keep unrenderable spaces as positioned advances; callers must not draw their glyph-zero outlines.
+pub fn layout_with_spaces(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
+    layout_inner(text, box_width, box_height, true)
+}
+
+fn layout_inner(text: &TextData, box_width: Option<f64>, box_height: Option<f64>, keep_spaces: bool) -> TextLayout {
     let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in } = shape_text(text);
     let rtl_para_at = |i: usize| bidi.as_ref().and_then(|b| b.rtl_para.get(i)).copied().unwrap_or(false);
 
@@ -1890,7 +1900,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             if is_line_break(it.ch) {
                 continue;
             }
-            out.glyphs.extend(glyph_at(&styles, it, pen, baseline));
+            out.glyphs.extend(glyph_at(&styles, it, pen, baseline, keep_spaces));
             pen += it.adv;
             if gaps_at.get(i).copied().unwrap_or(false) {
                 pen += justify_extra;
@@ -1932,6 +1942,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             faces: &faces,
             first_cap,
             flow_height: y,
+            keep_spaces,
             stand_in_saved: followed && stand_in,
             saved_box: stand_in.then(|| saved_box(text, box_width)).flatten(),
         },

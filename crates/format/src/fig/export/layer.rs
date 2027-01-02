@@ -19,8 +19,9 @@ impl<'d> Exporter<'d> {
         if self.board && (self.is_carried_label(n) || self.mind.lines.contains(&id)) {
             return;
         }
+        let layer_guid = self.layer_guid(local);
         let mut f: Fields = vec![
-            ("guid", guid(LAYERS, local)),
+            ("guid", layer_guid.clone()),
             ("phase", e("CREATED")),
             ("parentIndex", o(vec![("guid", parent_guid), ("position", s(&position(index)))])),
         ];
@@ -48,8 +49,32 @@ impl<'d> Exporter<'d> {
         self.nodes.push(o(f));
         if children {
             for (i, c) in n.children.iter().enumerate() {
-                self.emit(*c, guid(LAYERS, local), i, Some(n), depth + 1);
+                self.emit(*c, layer_guid.clone(), i, Some(n), depth + 1);
             }
+        }
+    }
+
+    /// A helper page of a clipboard payload: a hidden internal-only canvas whose layers (main
+    /// components the copied instances need) travel with the paste but are not part of it.
+    pub(super) fn emit_internal_page(&mut self, id: NodeId, parent_guid: Kv<'static>, index: usize) {
+        let doc = self.doc;
+        let (Some(&local), Some(n)) = (self.ids.get(&id), doc.node(id)) else { return };
+        if !matches!(n.kind, NodeKind::Page { .. }) {
+            return;
+        }
+        let mut f: Fields = vec![
+            ("guid", guid(LAYERS, local)),
+            ("phase", e("CREATED")),
+            ("parentIndex", o(vec![("guid", parent_guid), ("position", s(&position(index)))])),
+            ("type", e("CANVAS")),
+            ("name", s(&n.name)),
+        ];
+        f.extend(root_fields().into_iter().map(|(k, v)| if k == "visible" { (k, b(false)) } else { (k, v) }));
+        f.push(("internalOnly", b(true)));
+        self.nodes.push(o(f));
+        let page_guid = guid(LAYERS, local);
+        for (i, c) in n.children.iter().enumerate() {
+            self.emit(*c, page_guid.clone(), i, Some(n), 1);
         }
     }
 
@@ -124,7 +149,7 @@ impl<'d> Exporter<'d> {
             NodeKind::Star { count, inner_ratio } => f.extend([("count", u(*count)), ("starInnerScale", fl(*inner_ratio))]),
             NodeKind::Vector { network } => self.vector(n, network, f),
             NodeKind::Text(td) => {
-                self.text(td, &n.fills, f);
+                self.text(td, &n.fills, f, Some((n.width, n.height)));
                 if let Some(path) = on_path {
                     // Text on a path has no box to align in: it is written as top, which is how it draws.
                     if let Some(entry) = f.iter_mut().find(|(k, _)| *k == "textAlignVertical") {
@@ -233,7 +258,12 @@ impl<'d> Exporter<'d> {
             };
             f.extend([("mask", b(true)), ("maskType", e(ty))]);
         }
-        let bound = self.bound(n);
+        let mut bound = self.bound(n);
+        if self.clipboard {
+            // ponytail: foreign paste can hide solid paints with local aliases. Keep literal colors
+            // until those aliases can be made portable. Styles, regions and gradient stops stay linked.
+            bound.paints.clear();
+        }
         // Text whose own style sets fills paints with them (the layer's fills only show through
         // runs); a variable bound to the layer's fill colours the layer's.
         let fills = match &n.kind {

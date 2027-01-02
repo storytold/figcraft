@@ -988,6 +988,7 @@ pub struct UiState {
     /// copy changes the engine clipboard without writing the OS clipboard; the generation then
     /// no longer matches, so the stale mirror is not mistaken for the user's own copy.
     pub last_copy_generation: u64,
+    pub(crate) last_design_copy: Option<[u8; 32]>,
     /// The formatting of the characters last copied as text: a paste into a text edit of those
     /// same characters keeps it.
     pub text_copy: Option<figcraft_engine::textedit::RichText>,
@@ -1192,6 +1193,7 @@ impl Default for UiState {
 
             last_copy: None,
             last_copy_generation: 0,
+            last_design_copy: None,
             text_copy: None,
             property_row: None,
             property_copy: None,

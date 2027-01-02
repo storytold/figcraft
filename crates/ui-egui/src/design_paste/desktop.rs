@@ -31,7 +31,7 @@ struct Pending {
     clipboard_generation: u64,
     window: u64,
     params: Value,
-    text: String,
+    text: Option<String>,
     result: Receiver<Fetch>,
 }
 
@@ -43,7 +43,7 @@ pub(super) fn start(
     source: figcraft_engine::cmd::edit::DesignClipboardMetadata,
     bytes: Vec<u8>,
     params: Value,
-    text: String,
+    text: Option<String>,
 ) {
     // A brand-new profile needs neither preflight nor a worker for ordinary vector-only paste.
     if source.images.is_empty()
@@ -176,24 +176,29 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
         }
     };
     let mut budget = design_images::RecoveryBudget::new(budget);
-    let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, &mut budget);
-    absent.retain(|k| !direct.contains_key(k));
-    accept(direct);
-    let token = dir.and_then(|d| file_access::read_capped(d.join(TOKEN), 2048).ok()).and_then(|b| String::from_utf8(b).ok());
+    // FigCraft's own copies carry a synthetic file key no remote service knows: never look it up.
+    let remote = !design_images::is_synthetic_file_key(&source.file);
+    let token =
+        if remote { dir.and_then(|d| file_access::read_capped(d.join(TOKEN), 2048).ok()).and_then(|b| String::from_utf8(b).ok()) } else { None };
     let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    if !absent.is_empty() && budget.exhausted() {
-        problem = problem.or(Some("The paste reached its download limit."));
-    } else if !absent.is_empty() {
-        if let Some(t) = token {
-            let (images, note) = design_images::fetch(&source.file, &absent, t, &mut budget);
-            problem = problem.or(note);
-            accept(images);
-        } else {
-            problem = problem.or(direct_issue).or(Some(SETUP));
+    if remote {
+        let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, &mut budget);
+        absent.retain(|k| !direct.contains_key(k));
+        accept(direct);
+        if !absent.is_empty() && budget.exhausted() {
+            problem = problem.or(Some("The paste reached its download limit."));
+        } else if !absent.is_empty() {
+            if let Some(t) = token {
+                let (images, note) = design_images::fetch(&source.file, &absent, t, &mut budget);
+                problem = problem.or(note);
+                accept(images);
+            } else {
+                problem = problem.or(direct_issue).or(Some(SETUP));
+            }
         }
-    }
-    if let (Some(dir), Some(token)) = (dir, token) {
-        super::remote_appearances::complete(dir, source, token, &mut doc, &map, &mut renditions, &mut budget);
+        if let (Some(dir), Some(token)) = (dir, token) {
+            super::remote_appearances::complete(dir, source, token, &mut doc, &map, &mut renditions, &mut budget);
+        }
     }
     (Value::Object(map), renditions, problem)
 }
@@ -285,7 +290,7 @@ mod tests {
                 window: 0,
                 clipboard_generation: app.session.clipboard.layers_generation,
                 params: json!({"data":archive}),
-                text: String::new(),
+                text: Some("Clipboard text".into()),
                 result,
             });
             if change {
@@ -307,6 +312,7 @@ mod tests {
                 assert!(app.design_paste.pending.is_none());
             } else {
                 assert!(app.session.doc().unwrap().nodes().count() > count);
+                assert_eq!(app.ui.last_copy.as_deref(), Some("Clipboard text"));
                 app.session.execute("edit.undo", &json!({})).unwrap();
                 assert_eq!(app.session.doc().unwrap().nodes().count(), count);
             }

@@ -22,7 +22,7 @@ pub fn paste(
     app: &mut FigApp,
     bytes: Vec<u8>,
     source: Option<figcraft_engine::cmd::edit::DesignClipboardMetadata>,
-    text: String,
+    text: Option<String>,
     at: Option<(f64, f64)>,
 ) {
     let mut params = json!({"data": STANDARD.encode(&bytes)});
@@ -40,10 +40,12 @@ pub fn paste(
     finish(app, params, text, Some("The clipboard has no usable source file or image connection."));
 }
 
-fn finish(app: &mut FigApp, params: Value, text: String, issue: Option<&str>) {
+fn finish(app: &mut FigApp, params: Value, text: Option<String>, issue: Option<&str>) {
     let Some(r) = app.run_user("edit.pasteDesignLayers", params) else { return };
-    app.ui.last_copy = Some(text);
+    let count = r["ids"].as_array().map_or(0, Vec::len);
+    app.ui.last_copy = Some(text.unwrap_or_else(|| format!("figcraft://clipboard/{count}")));
     app.ui.last_copy_generation = app.session.clipboard.layers_generation;
+    app.ui.last_design_copy = None;
     let missing: Vec<_> = r["missingImages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !missing.is_empty() {
         let mut note = trf("Pasted design layers; the clipboard didn't carry the images of: {layers}", &[("layers", &missing.join(", "))]);

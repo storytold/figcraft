@@ -20,6 +20,8 @@ mp4-encode = ["craft-video/h264-encode", "craft-audio/aac-encode"]
 figcraft-doc = { workspace = true }
 figcraft-pathops = { workspace = true }
 figcraft-layout = { workspace = true }
+# Text layout and glyph outlines, for the `derivedTextData` a Figma paste needs (#1917).
+figcraft-text = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 flate2 = { workspace = true }

@@ -83,6 +83,14 @@ pub trait Services {
     fn clipboard_set_svg(&mut self, svg: &str, _name: &str) {
         self.clipboard_set_text(svg);
     }
+    /// Whether Copy/Cut should build the native design payload at all.
+    fn clipboard_supports_design(&self) -> bool {
+        false
+    }
+    /// Write the design HTML and its text/SVG fallback as one clipboard item.
+    fn clipboard_set_design(&mut self, _html: &str, _text: &str, _svg: Option<(&str, &str)>) -> bool {
+        false
+    }
     /// Give native services access to the window context for platform clipboard output.
     fn set_egui_context(&mut self, _ctx: &egui::Context) {}
     fn clipboard_get_text(&mut self) -> Option<String> {

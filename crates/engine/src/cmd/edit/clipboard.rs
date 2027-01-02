@@ -132,16 +132,192 @@ fn clip_base64(text: &str) -> Option<Vec<u8>> {
 /// base64 between [`CLIP_OPEN`] and [`CLIP_CLOSE`]. This gives those bytes, or `None` when the HTML
 /// holds no readable design data (it may just mention the marker).
 pub fn design_clipboard_buffer(html: &str) -> Option<Vec<u8>> {
-    let start = html.find(CLIP_OPEN)? + CLIP_OPEN.len();
-    let len = html.get(start..)?.find(CLIP_CLOSE)?;
-    let bytes = clip_base64(html.get(start..start + len)?)?;
+    let bytes = clip_base64(clipboard_canvas_span(html)?)?;
     figcraft_format::fig::is_fig(&bytes).then_some(bytes)
+}
+
+fn clipboard_canvas_span(html: &str) -> Option<&str> {
+    Some(html.split_once(CLIP_OPEN)?.1.split_once(CLIP_CLOSE)?.0)
+}
+
+/// Match the design payload without depending on clipboard bridges' HTML wrappers.
+pub fn design_clipboard_fingerprint(html: &str) -> Option<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    let canvas = clipboard_canvas_span(html)?;
+    let metadata = html.split_once(META_OPEN)?.1.split_once(META_CLOSE)?.0;
+    if canvas.len() > MAX_CLIP_BASE64 || metadata.len() > MAX_CLIP_METADATA {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(metadata);
+    hash.update([0]);
+    hash.update(canvas);
+    Some(hash.finalize().into())
 }
 
 /// The markers around the copy's metadata (base64 of a JSON object) in the clipboard's HTML.
 const META_OPEN: &str = "(figmeta)";
 
 const META_CLOSE: &str = "(/figmeta)";
+
+const MAX_CLIP_METADATA: usize = 8 * 1024 * 1024;
+
+/// The clipboard's HTML for a FigCraft copy, as Figma's own copy writes it (#1917): the metadata
+/// span (the file key the layer ids belong to) and the canvas span (a `.fig` message with the
+/// copied layers and Figma's paste fields), so a paste in Figma lands as editable layers. The
+/// plain text (`text`) travels alongside for apps that only read text.
+///
+/// `doc` is the scratch document holding only the copied layers and the components, styles and
+/// variables they need; `layers` are the top-level layers it was built from. Returns `None` when
+/// the canvas can't be built, in which case the copy falls back to the SVG mirror.
+pub fn design_clipboard_html(doc: &Document, layers: &[NodeId], text: &str) -> Option<String> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    if layers.is_empty() {
+        return None;
+    }
+    // ponytail: layer GUIDs are local to each export. Reuse source-file keys only with stable GUIDs.
+    let file_key = format!("figcraft{}", figcraft_doc::NodeGuid::fresh());
+    let paste_id = figcraft_format::fig::clipboard_paste_id();
+    let export = figcraft_format::fig::export_clipboard(doc, &file_key, paste_id).ok()?;
+    let meta = serde_json::json!({
+        "fileKey": file_key,
+        "pasteID": paste_id,
+        "dataType": "scene",
+        "editorType": "design",
+        "environment": "www.figma.com",
+        "selectedNodeData": export.selected_node_data,
+        "imageHashes": {},
+    });
+    let meta = b64.encode(meta.to_string());
+    let canvas = b64.encode(export.canvas);
+    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    Some(format!(
+        r#"<meta charset="utf-8"><span data-metadata="<!--{META_OPEN}{meta}{META_CLOSE}-->"></span><span data-buffer="<!--{CLIP_OPEN}{canvas}{CLIP_CLOSE}-->"></span><p>{}</p>"#,
+        escape(text)
+    ))
+}
+
+/// [`design_clipboard_html`] for the layers on the engine clipboard, with the component mains,
+/// styles and variables they need and their image fills embedded in the canvas. `None` when
+/// nothing was copied or the canvas can't be built.
+pub fn clipboard_design_html(s: &Session) -> Option<String> {
+    let (scratch, top) = clipboard_design_document(s)?;
+    let text = clipboard_plain_text(&scratch, &top);
+    design_clipboard_html(&scratch, &top, &text)
+}
+
+pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<NodeId>)> {
+    let (nodes, images) = (&s.clipboard.nodes, &s.clipboard.images);
+    if nodes.is_empty() {
+        return None;
+    }
+    let source = s.clipboard.source.as_deref().or_else(|| s.doc().ok())?;
+    let mut scratch = Document::new("Clipboard");
+    scratch.color_profile = source.color_profile;
+    let page = scratch.current_page?;
+    let helpers = clipboard_components(source, nodes)?;
+    let mut clip_images = images.clone();
+    for (_, sub) in &helpers {
+        collect_images(source, sub, &mut clip_images);
+    }
+    scratch.images.extend(clip_images);
+    let linked = || nodes.iter().chain(&helpers).flat_map(|(_, sub)| sub);
+    // One map also covers references between selected roots and hidden component subtrees.
+    let map: BTreeMap<_, _> = linked().map(|n| (n.id, scratch.alloc_id())).collect();
+    let style_ids: BTreeSet<&String> = linked().flat_map(crate::library::style_links).collect();
+    scratch.styles = source.styles.iter().filter(|st| style_ids.contains(&st.id)).cloned().collect();
+    let bound = linked().flat_map(Node::bound_variables).chain(scratch.styles.iter().flat_map(|st| st.bound.values()));
+    let action_vars = || linked().flat_map(crate::library::action_variables);
+    let mut seeds: Vec<_> = bound.cloned().collect();
+    seeds.extend(action_vars().map(str::to_owned));
+    let var_ids = crate::library::alias_closure(&source.variables, seeds);
+    scratch.variables.variables = source.variables.variables.iter().filter(|v| var_ids.contains(&v.id)).cloned().collect();
+    let variable_collections: BTreeSet<_> = scratch.variables.variables.iter().map(|v| &v.collection).collect();
+    let action_modes = linked().flat_map(|n| &n.interactions).flat_map(|it| figcraft_doc::proto::walk(&it.actions)).filter_map(|a| match a {
+        figcraft_doc::proto::Action::SetVariableMode { collection, .. } => Some(collection),
+        _ => None,
+    });
+    let collections: BTreeSet<_> =
+        variable_collections.iter().copied().chain(linked().flat_map(|n| n.var_modes.keys())).chain(action_modes).cloned().collect();
+    scratch.variables.collections = source.variables.collections.iter().filter(|c| collections.contains(&c.id)).cloned().collect();
+
+    let helper = if helpers.is_empty() { page } else { scratch.add_page("Internal Only Canvas") };
+    let mut top: Vec<NodeId> = Vec::new();
+    for ((root, sub), parent) in nodes.iter().map(|tree| (tree, page)).chain(helpers.iter().map(|tree| (tree, helper))) {
+        let mut sub = sub.clone();
+        for n in &mut sub {
+            if n.id == *root {
+                if parent == page {
+                    n.var_modes = source.modes_for(*root);
+                }
+                n.var_modes.retain(|collection, _| collections.contains(collection));
+            }
+            crate::library::localize(n, source, &map, None, None, false);
+        }
+        let placed = scratch.paste_nodes(&sub, &map, *root, parent, None).ok()?;
+        if parent == page {
+            top.push(placed);
+        }
+    }
+    Some((scratch, top))
+}
+
+/// Mains reachable from the copy, including nested instances and component swap targets.
+fn clipboard_components(source: &Document, nodes: &[(NodeId, Vec<Node>)]) -> Option<Vec<(NodeId, Vec<Node>)>> {
+    let selected: BTreeSet<_> = nodes.iter().flat_map(|(_, sub)| sub.iter().map(|n| n.id)).collect();
+    let selection_ancestors: BTreeSet<_> = nodes.iter().flat_map(|(root, _)| source.ancestors(*root)).collect();
+    let mut seen = selected.clone();
+    let mut pending = BTreeSet::new();
+    for n in nodes.iter().flat_map(|(_, sub)| sub) {
+        crate::library::component_refs(source, n, &mut pending);
+    }
+    let mut helpers = BTreeMap::new();
+    while let Some(main) = pending.pop_first() {
+        if seen.contains(&main) || !source.node(main).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })) {
+            continue;
+        }
+        let root = crate::library::asset_root(source, main).unwrap_or(main);
+        let root = if selection_ancestors.contains(&root) { main } else { root };
+        let ids = source.subtree(root);
+        if ids.iter().any(|id| selected.contains(id)) {
+            // The main is already among selected roots; reuse that single editable copy.
+            if ids.iter().all(|id| selected.contains(id)) {
+                continue;
+            }
+            // ponytail: use the clipboard fallback for partial overlap; it needs two ID maps.
+            return None;
+        }
+        let sub: Vec<_> = ids.into_iter().filter_map(|id| source.node(id).cloned()).collect();
+        for n in &sub {
+            if seen.insert(n.id) {
+                crate::library::component_refs(source, n, &mut pending);
+            }
+        }
+        let nested: Vec<_> = helpers.keys().copied().filter(|id| source.is_ancestor(root, *id)).collect();
+        for id in nested {
+            helpers.remove(&id);
+        }
+        helpers.insert(root, sub);
+    }
+    Some(helpers.into_iter().collect())
+}
+
+/// The text mirror of a copy: the text layers' characters, else the layer names, else "figcraft".
+fn clipboard_plain_text(doc: &Document, ids: &[NodeId]) -> String {
+    let text: Vec<String> = ids
+        .iter()
+        .flat_map(|i| doc.subtree(*i))
+        .filter_map(|i| doc.node(i))
+        .filter_map(|n| n.kind.text().map(|t| t.characters.clone()))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !text.is_empty() {
+        return text.join("\n");
+    }
+    let names: Vec<&str> = ids.iter().filter_map(|i| doc.node(*i)).map(|n| n.name.as_str()).filter(|n| !n.is_empty()).collect();
+    if names.is_empty() { "figcraft".into() } else { names.join("\n") }
+}
 
 /// The key of the file the layers were copied from, from the metadata span of the clipboard's
 /// HTML; a copy's layer ids are only unique within that file. `None` when the HTML has none.
@@ -163,7 +339,7 @@ pub fn design_clipboard_metadata(html: &str) -> Option<DesignClipboardMetadata> 
     let len = html.get(start..)?.find(META_CLOSE)?;
     let span = html.get(start..start + len)?;
     // Checked before the span is copied: the HTML may be hundreds of megabytes.
-    if span.len() > 8 * 1024 * 1024 {
+    if span.len() > MAX_CLIP_METADATA {
         return None;
     }
     let b64: String = span.chars().filter(|c| !c.is_ascii_whitespace()).collect();
